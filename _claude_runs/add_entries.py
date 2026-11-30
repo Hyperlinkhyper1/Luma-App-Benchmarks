@@ -8,6 +8,7 @@ manifest at the same time.
     python -X utf8 _claude_runs/add_entries.py          # dry run
     python -X utf8 _claude_runs/add_entries.py --write  # update manifest.json
 """
+import hashlib
 import json
 import pathlib
 import re
@@ -18,6 +19,20 @@ MANIFEST = ROOT / "manifest.json"
 ENTRIES = ROOT / "_claude_runs" / "entries"
 ID = re.compile(r"^[a-z0-9_]{1,80}$")
 KEYS = {"id", "kind", "model", "vendor", "description"}
+
+
+def runner_made(sid: str) -> bool:
+    runs = {r["id"]: r for r in json.loads((ROOT / "_claude_runs" / "runs.json").read_text(encoding="utf-8"))}
+    log = ROOT / "_claude_runs" / "logs" / f"{sid}.json"
+    if sid not in runs or not log.exists():
+        return False
+    meta = json.loads(log.read_text(encoding="utf-8"))
+    want = runs[sid]["modelId"]
+    return (bool(meta.get("responseModels")) and not meta.get("isError")
+            and all(m.startswith(want) for m in meta["responseModels"])
+            and meta.get("requestedEffort") == runs[sid]["effort"]
+            and meta.get("sceneSha256") == hashlib.sha256(
+                (ROOT / "scenes" / f"{sid}.html").read_bytes()).hexdigest())
 
 
 def main() -> None:
@@ -35,6 +50,8 @@ def main() -> None:
             problems.append(f"{sid}: scene file missing")
         elif not scene.read_text(encoding="utf-8", errors="replace").rstrip().lower().endswith("</html>"):
             problems.append(f"{sid}: scene does not end with </html> (truncated?)")
+        elif not runner_made(sid):
+            problems.append(f"{sid}: no matching run_claude.py log (not made by the runner?)")
         elif sid in ids:
             continue
         else:
