@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3D PC Build Bench</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{width:100%;height:100%;overflow:hidden;background:#07080c;font-family:'Segoe UI',system-ui,sans-serif;user-select:none}
+  #canvas{position:fixed;inset:0;z-index:1}
+  #hud{position:fixed;right:18px;bottom:18px;z-index:10;width:240px;background:rgba(10,12,18,.72);
+    backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,.08);border-radius:16px;padding:16px;
+    box-shadow:0 10px 30px rgba(0,0,0,.5)}
+  .t{color:#dbe4f6;font-size:11px;letter-spacing:.12em;text-transform:uppercase;margin-bottom:6px;font-weight:600}
+  .row{margin:10px 0}
+  label{display:flex;justify-content:space-between;color:#aab6cf;font-size:11px}
+  input[type=range]{width:100%;accent-color:#5ea2ff;cursor:pointer;margin-top:5px}
+  .power{display:flex;gap:10px;align-items:center;margin-top:2px}
+  #pbtn{width:44px;height:44px;border:none;border-radius:12px;color:#0b0d12;font-weight:800;font-size:20px;
+    background:linear-gradient(#3a4152,#20242e);box-shadow:inset 0 2px 0 rgba(255,255,255,.18),0 6px 14px rgba(0,0,0,.45);
+    transition:transform .08s,box-shadow .2s}
+  #pbtn:active{transform:translateY(2px) scale(.96)}
+  #pbtn.on{background:linear-gradient(#46ef9a,#28b567);color:#06130b;box-shadow:0 0 24px rgba(46,234,120,.45)}
+  .status{font-size:12px;color:#e8f1ff;font-weight:700;letter-spacing:.1em}
+  .readout{margin-top:10px;padding:9px 10px;border-radius:10px;background:rgba(0,0,0,.28);color:#9fb1ff;font-size:11px;
+    letter-spacing:.06em;display:flex;justify-content:space-between}
+  .bar{height:6px;background:rgba(255,255,255,.08);border-radius:4px;margin-top:6px;overflow:hidden}
+  .bar>i{display:block;height:100%;width:40%;background:linear-gradient(90deg,#4a6cf7,#8b5cf6);transition:width .2s linear}
+  .note{font-size:9px;color:#71809a;margin-top:10px;line-height:1.4}
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="hud">
+  <div class="t">PC Control</div>
+  <div class="power"><button id="pbtn">OFF</button><div><div class="status" id="st">POWERED OFF</div><div style="font-size:9px;color:#70809a" id="msg">press to boot</div></div></div>
+  <div class="row"><label>RGB Hue <span id="hv">220</span></label><input id="hue" type="range" min="0" max="360" value="220"></div>
+  <div class="row"><label>Fan Speed <span id="sv">60</span></label><input id="fs" type="range" min="10" max="100" value="60"></div>
+  <div class="readout"><span>CPU TEMP</span><span id="t1">--°C</span><span>GPU TEMP</span><span id="t2">--°C</span></div>
+  <div class="bar"><i id="load"></i></div>
+  <div class="note">Drag to orbit &bull; Scroll to zoom • RGB + fans update live</div>
+</div>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js",
+"three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js';
+
+const canvas=document.getElementById('canvas');
+const scene=new THREE.Scene();
+const camera=new THREE.PerspectiveCamera(38,innerWidth/innerHeight,.1,50);
+camera.position.set(1.9,1.1,2.6);
+const renderer=new THREE.WebGLRenderer({canvas,antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.setSize(innerWidth,innerHeight);
+renderer.shadowMap.enabled=true;
+renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+renderer.toneMapping=THREE.ACESFilmicToneMapping;
+const pmrem=new THREE.PMREMGenerator(renderer);
+scene.environment=pmrem.fromScene(new RoomEnvironment(),.04).texture;
+const envTex=scene.environment;
+
+const ambient=new THREE.AmbientLight(0x404860,.8); scene.add(ambient);
+const key=new THREE.DirectionalLight(0xffffff,2.2); key.position.set(3,5,4); key.castShadow=true;
+key.shadow.mapSize.set(1024,1024); key.shadow.bias=-0.002; scene.add(key);
+const rim=new THREE.DirectionalLight(0x7aa3ff,.7); rim.position.set(-4,2,-4); scene.add(rim);
+const floor=new THREE.Mesh(new THREE.PlaneGeometry(12,12),new THREE.MeshStandardMaterial({color:0x10131a,roughness:.9,metalness:.2}));
+floor.rotation.x=-Math.PI/2; floor.receiveShadow=true; scene.add(floor);
+
+let hue=220/360, power=false, powerT=0, fanMult=1, spin=[];
+const leds=[];
+function hsl(h,s,l){return new THREE.Color().setHSL(h,s,l)}
+function box(w,h,d,color,m=0.4,r=0.5,emis=0){const mtl=new THREE.MeshStandardMaterial({color,roughness:m,metalness:.3,emissive:hsl(hue,.8,.25),emissiveIntensity:emis||0});
+const o=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),mtl);o.castShadow=true;o.receiveShadow=true;return {mesh:o,mat:mtl}}
+function panel(w,h,d,color,m=.45,emis=0){const mtl=new THREE.MeshStandardMaterial({color,roughness:m,metalness:.5,emissive:hsl(hue,.8,.25),emissiveIntensity:emis});
+const o=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),mtl);o.castShadow=true;return {mesh:o,mat:mtl}}
+function cyl(rt,rb,h,color,m=.3,side=THREE.DoubleSide,emis=0){const mtl=new THREE.MeshStandardMaterial({color,roughness:m,metalness:.4,emissive:hsl(hue,.8,.25),emissiveIntensity:emis,side});
+return new THREE.Mesh(new THREE.CylinderGeometry(rt,rb,h,24),mtl)}
+
+const PC=new THREE.Group(); scene.add(PC);
+const M=box(0.56,1.48,0.56,0x2a2f38,.35,0); PC.add(M.mesh);
+const bezel=box(0.58,0.12,0.58,0x1b1f26,.5,0); bezel.mesh.position.y=-0.7+0.06; PC.add(bezel.mesh);
+const glass=panel(0.5,1.3,0.02,0x20242d,.12,0); glass.mesh.position.x=-0.29; glass.mesh.castShadow=false; PC.add(glass.mesh);
+const glassFrame=[panel(.5,0.03,.02,0x2c323c,.5,0),panel(.5,0.03,.02,0x2c323c,.5,0),panel(.03,1.3,.02,0x2c323c,.5,0),panel(.03,1.3,.02,0x2c323c,.5,0)];
+glassFrame.forEach(f=>{f.mesh.position.copy(glass.mesh.position);PC.add(f.mesh)});
+const moboMat=new THREE.MeshStandardMaterial({color:0x3a4356,roughness:.4,metalness:.6});
+const mobo=box(0.3,0.2,0.02,0x3a4356,.4); mobo.mesh.rotation.z=-Math.PI/2; mobo.mesh.position.set(-0.05,0.18,-0.14); PC.add(mobo.mesh);
+const pciSlot=box(0.27,0.006,0.012,0x505a70,.3); pciSlot.mesh.rotation.z=-Math.PI/2; pciSlot.mesh.position.set(-0.05,0.18,-0.115); PC.add(pciSlot.mesh);
+const slotStrip=box(0.26,0.012,0.002,0x33415e,.35); slotStrip.mesh.rotation.z=-Math.PI/2; slotStrip.mesh.position.set(-0.05,0.18,-0.132); slotStrip.mat.emissive=hsl(hue,.9,.55); slotStrip.mat.emissiveIntensity=0; PC.add(slotStrip.mesh);
+const cpuCooler=box(0.16,0.06,0.16,0x4a5568,.35); cpuCooler.mesh.position.set(-0.05,0.32,-0.02); PC.add(cpuCooler.mesh);
+const cpuPlate=box(0.09,0.008,0.09,0x8b98ad,.2,0); cpuPlate.mesh.position.set(-0.05,0.35,-0.02); cpuPlate.mat.emissive=hsl(hue,.9,.6); cpuPlate.mat.emissiveIntensity=0; PC.add(cpuPlate.mesh);
+const ram1=box(0.012,0.06,0.12,0x55607a,.4); ram1.mesh.position.set(-0.22,0.18,-0.16); PC.add(ram1.mesh);
+const ram2=box(0.012,0.06,0.12,0x55607a,.4); ram2.mesh.position.set(-0.22,0.18,-0.06); PC.add(ram2.mesh);
+const gpu=box(0.3,0.12,0.12,0x3d4554,.3); gpu.mesh.position.set(-0.02,0.02,-0.25); gpu.mesh.rotation.y=Math.PI/2; PC.add(gpu.mesh);
+const gpuFans=[cyl(.05,.05,.008,0x2c3340,.4),cyl(.05,.05,.008,0x2c3340,.4)]; gpuFans.forEach((f,i)=>{f.position.set(-0.12+i*0.24,0.08,-0.25);f.rotation.z=Math.PI/2;PC.add(f)});
+const psu=box(0.16,0.14,0.42,0x333a45,.4); psu.mesh.position.set(0.15,0.1,-0.02); PC.add(psu.mesh);
+const fans=[]; const fanPos=[[-0.28,-0.25,0.25],[0.28,-0.25,0.25],[0.28,-0.25,-0.25],[-0.28,-0.25,-0.25]];
+fanPos.forEach(p=>{const f=cyl(.09,.09,.018,0x2b323d,.4); f.rotation.x=Math.PI/2; f.position.set(...p); PC.add(f); fans.push(f)});
+const fanRing=[cyl(.095,.095,.02,0x2c3340,.3),cyl(.03,.03,.022,0xffffff,.3)]; fanRing.forEach(f=>{f.position.set(0,0,0);f.rotation.x=Math.PI/2;});
+const ledMat=box(0.012,0.012,0.008,hsl(hue,.9,.6),.2,0); ledMat.mesh.position.set(0.18,0.355,-0.25); ledMat.mat.emissive=hsl(hue,.9,.6); ledMat.mat.emissiveIntensity=0; PC.add(ledMat.mesh);
+const stripMat=new THREE.MeshStandardMaterial({color:0x40506a,roughness:.4,metalness:.5,emissive:hsl(hue,.9,.5),emissiveIntensity:0});
+const strips=[[0.48,0.008,0.01],[0.56,0.008,0.44],[0.48,0.008,0.44]];
+strips.forEach((s,i)=>{const m=box(...s,0x2a313d,.4,0);m.mesh.position.set(i===0?0.28:-0.28,i===0?-0.63:-0.17,i===0?0:-0.28);m.mat.emissive=hsl(hue,.9,.5);m.mat.emissiveIntensity=0;PC.add(m.mesh)});
+const logoMat=new THREE.MeshStandardMaterial({color:0xccddee,roughness:.3,metalness:.6,emissive:hsl(hue,.9,.6),emissiveIntensity:0});
+const logo=box(0.02,0.02,0.02,0xccddee,.3,0); logo.mesh.position.set(0.2,0.355,0.25); PC.add(logo.mesh);
+
+[ledMat,logoMat,slotStrip].forEach(m=>leds.push({m:m.mat,i:0}));
+mobo.mesh.children.length=0; const slots=[0.06,0.09,0.12,0.15,0.18,0.21,0.24];
+slots.forEach(y=>{const s=box(0.02,0.006,0.18,0x4b5770,.3); s.position.y=y; mobo.mesh.add(s)});
+const ramSticks=[box(.012,.06,.12,0x55607a,.4),box(.012,.06,.12,0x5d6a85,.4)];
+ramSticks.forEach((r,i)=>{r.rotation.z=-Math.PI/2;r.position.set(-.22,.18,-.16+i*.1);mobo.mesh.add(r)});
+
+function setLed(i,target){leds[i].i=THREE.MathUtils.clamp(leds[i].i,0,1);}
+const clock=new THREE.Clock(); let bootLights=[],bootIdx=0;
+const pbtn=document.getElementById('pbtn'); const st=document.getElementById('st'); const msg=document.getElementById('msg');
+const hueSlider=document.getElementById('hue'); const fsSlider=document.getElementById('fs');
+hueSlider.oninput=e=>{hue=+e.target.value/360;const c=hsl(hue,.9,.5);leds.forEach(l=>l.m.emissive.copy(c));};
+fsSlider.oninput=e=>{fanMult=+e.target.value/60;document.getElementById('sv').textContent=e.target.value};
+pbtn.addEventListener('click',()=>{power=!power;pbtn.classList.toggle('on',power);pbtn.textContent=power?'ON':'OFF';
+st.textContent=power?'BOOTING…':'POWERED OFF';msg.textContent=power?'initializing': 'press to boot';
+if(power){bootLights=[0,1,2,3,4].map(i=>leds[i].i);bootIdx=0;}});
+
+const controls=new OrbitControls(camera,canvas); controls.enableDamping=true; controls.target.set(0,0.35,0);
+window.addEventListener('resize',()=>{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight)});
+const load=document.getElementById('load'), t1=document.getElementById('t1'), t2=document.getElementById('t2');
+function animate(){
+const dt=Math.min(clock.getDelta(),.05); const t=clock.elapsedTime;
+controls.update();
+const target=power?1:0; const rate=dt*(power?3:1.5);
+leds.forEach(l=>{l.i+=((target)-l.i)*rate;const v=l.i*(l.m.emissiveIntensity===0?1:l.m.emissiveIntensity);l.m.emissiveIntensity=v;});
+if(power&&bootIdx<bootLights.length){bootLights[bootIdx]+=rate*2;if(bootLights[bootIdx]>=1)bootIdx++;}
+spin.forEach((s,i)=>{const speed=power?(fanMult*.5):0;s.current=(s.current||0)+dt*speed;fans[i].rotation.y=s.current;});
+gpuFans.forEach(f=>{f.rotation.z+=dt*(power?fanMult*.7:0)});
+const tr=power?Math.min(1,t*.5):0; ambient.intensity+=((power?1.2:.8)-ambient.intensity)*rate;
+const temp1=power?48+Math.sin(t*1.7)*8+fanMult*6:38; const temp2=power?62+Math.sin(t*2.1)*10:50;
+t1.textContent=Math.round(temp1)+'°C'; t2.textContent=Math.round(temp2)+'°C';
+load.style.width=(power?35+Math.sin(t*3)*15:20)+'%';
+if(power&&bootIdx>=bootLights.length){st.textContent='SYSTEM ACTIVE';msg.textContent='all systems nominal';}
+renderer.render(scene,camera); requestAnimationFrame(animate);}
+
+spin=fans.map(()=>({current:0})); animate();
+</script>
+</body>
+</html>
