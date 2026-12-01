@@ -89,7 +89,7 @@ def run_one(cli: str, run: dict, timeout: int) -> str:
            "--disable-slash-commands", "--no-session-persistence",
            "--system-prompt", SYSTEM]
     env = dict(os.environ)
-    env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = "64000"  # the dashboard's default cap
+    env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = "128000"  # model max; 64k left Haiku stuck thinking
     env["CLAUDE_CODE_DISABLE_ADVISOR_TOOL"] = "1"  # no Opus advisor helping smaller models
     t0 = time.time()
     LOGS.mkdir(exist_ok=True)
@@ -140,7 +140,7 @@ def run_one(cli: str, run: dict, timeout: int) -> str:
     entry = {
         "id": sid, "kind": run["kind"], "model": run["model"], "vendor": "anthropic",
         "description": f"Generated with Claude Code (headless CLI): {run['modelId']} · {run['effort']} effort"
-                       + (" (continued after hitting the 64k output cap)" if resumed else "") + ".",
+                       + (" (continued after hitting the output cap)" if resumed else "") + ".",
     }
     (KIT / "entries" / f"{sid}.json").write_text(json.dumps(entry, ensure_ascii=False, indent=1), encoding="utf-8")
     out = (meta["usage"] or {}).get("output_tokens")
