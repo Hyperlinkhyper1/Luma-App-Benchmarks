@@ -1,0 +1,730 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>3D Fluid Simulation Benchmark — Water in a Glass Tank</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#12161d;font-family:system-ui,-apple-system,sans-serif;color:#e6edf3}
+#c{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+#ui{position:fixed;left:10px;top:10px;width:262px;max-height:calc(100vh - 20px);overflow:auto;background:rgba(13,17,23,.8);border:1px solid #30363d;border-radius:8px;padding:10px 12px;font-size:12px;z-index:2;backdrop-filter:blur(4px)}
+#ui h1{font-size:14px;margin:0 0 2px}
+#ui .sub{color:#8b949e;font-size:11px;margin-bottom:4px;line-height:1.35}
+#ui label{display:block;margin-top:7px;color:#8b949e}
+#ui label b{color:#e6edf3;font-weight:600}
+#ui input[type=range]{width:100%;margin:2px 0 0 0}
+#ui select{width:100%;background:#21262d;color:#e6edf3;border:1px solid #30363d;border-radius:5px;padding:4px;margin-top:3px}
+#ui .row{display:flex;gap:6px;margin-top:8px}
+#ui .row button,#ui .row select{flex:1}
+#ui button{background:#21262d;color:#e6edf3;border:1px solid #30363d;border-radius:5px;padding:5px 8px;cursor:pointer;font-size:12px}
+#ui button:hover{background:#30363d}
+#ui .chk{display:flex;align-items:center;gap:6px;color:#e6edf3;margin-top:8px}
+#stats{font-family:ui-monospace,Consolas,monospace;color:#7ee787;white-space:pre;margin-top:8px;line-height:1.4;font-size:11px}
+#hideBtn{position:fixed;right:10px;top:10px;z-index:3;background:rgba(13,17,23,.8);color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:5px 10px;cursor:pointer;font-size:12px}
+#overlay{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#12161d;z-index:5;font-size:16px;color:#8b949e;text-align:center;padding:20px}
+.hidden{display:none!important}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="overlay">Building simulation…</div>
+<button id="hideBtn">Hide UI</button>
+<div id="ui">
+  <h1>Water in a Glass Tank</h1>
+  <div class="sub">Position-Based Fluids: 3D particle solver with density constraints. Drag the water to stir. Arrow keys tilt the tank.</div>
+  <label>Scenario</label>
+  <select id="scen">
+    <option value="dam">1. Dam break</option>
+    <option value="double">2. Double dam</option>
+    <option value="drop">3. Drop into pool</option>
+    <option value="faucet">4. Faucet</option>
+    <option value="wave">5. Wave machine</option>
+  </select>
+  <label>Particles: <b id="nVal"></b></label>
+  <input id="n" type="range" min="1500" max="12000" step="100" value="6000">
+  <label>Viscosity: <b id="viscVal"></b></label>
+  <input id="visc" type="range" min="0" max="0.2" step="0.005" value="0.03">
+  <label>Gravity: <b id="gravVal"></b></label>
+  <input id="grav" type="range" min="0" max="30" step="0.5" value="9.8">
+  <label>Time step per substep: <b id="dtVal"></b></label>
+  <input id="dt" type="range" min="2" max="12" step="0.5" value="8">
+  <label>Tilt side: <b id="tiltZVal"></b></label>
+  <input id="tiltZ" type="range" min="-30" max="30" step="0.5" value="0">
+  <label>Tilt front: <b id="tiltXVal"></b></label>
+  <input id="tiltX" type="range" min="-30" max="30" step="0.5" value="0">
+  <div class="row">
+    <button id="pause">Pause</button>
+    <button id="step">Step</button>
+    <button id="reset">Reset</button>
+  </div>
+  <div class="row">
+    <select id="mat">
+      <option value="light">Light ball (floats)</option>
+      <option value="heavy">Heavy ball (sinks)</option>
+    </select>
+    <button id="drop">Drop object</button>
+  </div>
+  <label class="chk"><input id="raw" type="checkbox"> Show raw particles coloured by speed</label>
+  <div id="stats"></div>
+</div>
+
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+
+const $ = id => document.getElementById(id);
+const overlay = $('overlay');
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const PI = Math.PI;
+
+if (!document.createElement('canvas').getContext('webgl2')) {
+  overlay.textContent = 'WebGL 2 is not available in this browser, so the 3D simulation cannot run.';
+  throw new Error('WebGL 2 unavailable');
+}
+
+// ---------------- Renderer, scene, camera ----------------
+const canvas = $('c');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x12161d);
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+
+const camera = new THREE.PerspectiveCamera(38, window.innerWidth / window.innerHeight, 0.05, 100);
+camera.position.set(3.1, 2.4, 4.2);
+const controls = new OrbitControls(camera, canvas);
+controls.target.set(0, 0.6, 0);
+controls.enableDamping = true;
+controls.maxPolarAngle = PI * 0.48;
+controls.update();
+
+scene.add(new THREE.HemisphereLight(0xcfe3ff, 0x3a2c1e, 0.5));
+const key = new THREE.DirectionalLight(0xfff3e0, 1.6);
+key.position.set(3, 6, 4);
+scene.add(key);
+
+// Bench (rounded box, top surface at y = 0)
+const bench = new THREE.Mesh(
+  new RoundedBoxGeometry(6, 0.4, 3.4, 4, 0.06),
+  new THREE.MeshStandardMaterial({ color: 0x6b5a46, roughness: 0.65 })
+);
+bench.position.y = -0.2;
+scene.add(bench);
+
+// ---------------- Tank (local frame: x[-1,1], y[0,1.4], z[-0.5,0.5]) ----------------
+const tank = new THREE.Group();
+scene.add(tank);
+
+const glassMat = new THREE.MeshPhysicalMaterial({
+  color: 0xcfefff, transparent: true, opacity: 0.12, roughness: 0.03,
+  metalness: 0, side: THREE.DoubleSide, depthWrite: false, clearcoat: 1
+});
+function glassPlane(w, h, pos, rotY) {
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), glassMat);
+  m.position.set(pos[0], pos[1], pos[2]);
+  m.rotation.y = rotY;
+  tank.add(m);
+}
+glassPlane(2, 1.4, [0, 0.7, -0.5], 0);
+glassPlane(2, 1.4, [0, 0.7, 0.5], 0);
+glassPlane(1, 1.4, [-1, 0.7, 0], PI / 2);
+glassPlane(1, 1.4, [1, 0.7, 0], PI / 2);
+
+const floorGlass = new THREE.Mesh(new RoundedBoxGeometry(2.04, 0.05, 1.04, 3, 0.02),
+  new THREE.MeshPhysicalMaterial({ color: 0xcfefff, transparent: true, opacity: 0.35, roughness: 0.05, clearcoat: 1 }));
+floorGlass.position.y = -0.025;
+tank.add(floorGlass);
+
+const edges = new THREE.LineSegments(
+  new THREE.EdgesGeometry(new THREE.BoxGeometry(2, 1.4, 1)),
+  new THREE.LineBasicMaterial({ color: 0x9ad8ff, transparent: true, opacity: 0.7 })
+);
+edges.position.y = 0.7;
+tank.add(edges);
+
+const rimCurve = new THREE.CatmullRomCurve3(
+  [[-1, 1.4, -0.5], [1, 1.4, -0.5], [1, 1.4, 0.5], [-1, 1.4, 0.5]].map(p => new THREE.Vector3(...p)),
+  true, 'centripetal'
+);
+tank.add(new THREE.Mesh(
+  new THREE.TubeGeometry(rimCurve, 96, 0.012, 8, true),
+  new THREE.MeshStandardMaterial({ color: 0xbfe9ff, roughness: 0.1, metalness: 0.2 })
+));
+
+// Moving paddle wall (wave machine)
+const paddle = new THREE.Mesh(
+  new RoundedBoxGeometry(0.06, 1.36, 0.98, 3, 0.02),
+  new THREE.MeshStandardMaterial({ color: 0x9aa4b2, metalness: 0.7, roughness: 0.3 })
+);
+paddle.visible = false;
+tank.add(paddle);
+
+// Water rendered as instanced spheres (overlapping spheres form a continuous surface)
+const MAXN = 12000;
+const waterMat = new THREE.MeshPhysicalMaterial({
+  color: 0xffffff, roughness: 0.04, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.02,
+  transparent: true, opacity: 0.88, ior: 1.33
+});
+const water = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 10, 8), waterMat, MAXN);
+water.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+water.frustumCulled = false;
+water.count = 0;
+const WHITE = new THREE.Color(1, 1, 1);
+for (let i = 0; i < MAXN; i++) water.setColorAt(i, WHITE);
+water.instanceColor.setUsage(THREE.DynamicDrawUsage);
+tank.add(water);
+
+// Object (ball)
+const ballGeo = new THREE.SphereGeometry(0.12, 32, 24);
+let obj = null, ballMesh = null;
+
+// ---------------- Solver state ----------------
+const K = 72;          // max neighbours stored per particle
+const ITER = 4;        // PBF constraint iterations per step
+const SCORR_K = 0.1;   // artificial pressure (anti-clumping)
+const EPS = 1e-6;
+
+const X = new Float32Array(3 * MAXN), V = new Float32Array(3 * MAXN);
+const PR = new Float32Array(3 * MAXN), VT = new Float32Array(3 * MAXN), DP = new Float32Array(3 * MAXN);
+const GI = new Float32Array(3 * MAXN), LAM = new Float32Array(MAXN), RHO = new Float32Array(MAXN);
+const G2 = new Float32Array(MAXN), NB = new Int32Array(MAXN * K), NBN = new Int32Array(MAXN);
+const CID = new Int32Array(MAXN), ORD = new Int32Array(MAXN);
+
+const GOX = -1.3, GOY = -0.3, GOZ = -0.8; // neighbour grid origin
+let N = 6000, active = 0, cursor = 0;
+let S = 0.05, h = 0.1, h2 = 0.01, c6 = 0, cS = 0, dqW = 1, rho0 = 1;
+let GX = 1, GY = 1, GZ = 1, CSTART = new Int32Array(2), FILLP = new Int32Array(1);
+
+let scenario = 'dam', gravity = 9.8, gLocal = [0, -9.8, 0], visc = 0.03, dtMs = 8;
+let paused = false, stepReq = 0, simTime = 0, emitAcc = 0;
+let tiltX = 0, tiltZ = 0, paddleX = -1;
+let stirOn = false, stirP = [0, 0, 0], stirVel = [0, 0, 0];
+let raw = false;
+let errVal = 0, simMs = 0, fps = 0;
+
+function setKernel(s) {
+  S = s; h = 2 * s; h2 = h * h;
+  c6 = 315 / (64 * PI * Math.pow(h, 9));
+  cS = 45 / (PI * Math.pow(h, 6));
+  const dq = 0.2 * h;
+  dqW = c6 * Math.pow(h2 - dq * dq, 3);
+  GX = Math.ceil(2.6 / h) + 1; GY = Math.ceil(2.4 / h) + 1; GZ = Math.ceil(1.8 / h) + 1;
+  CSTART = new Int32Array(GX * GY * GZ + 1);
+  FILLP = new Int32Array(GX * GY * GZ);
+  // Rest density from a perfect lattice with this spacing
+  let sum = 0;
+  const R = Math.ceil(h / s) + 1;
+  for (let a = -R; a <= R; a++) for (let b = -R; b <= R; b++) for (let c = -R; c <= R; c++) {
+    const r2 = (a * a + b * b + c * c) * s * s;
+    if (r2 < h2) sum += c6 * Math.pow(h2 - r2, 3);
+  }
+  rho0 = sum;
+}
+
+function cellIndex(x, y, z) {
+  const cx = clamp(Math.floor((x - GOX) / h), 0, GX - 1);
+  const cy = clamp(Math.floor((y - GOY) / h), 0, GY - 1);
+  const cz = clamp(Math.floor((z - GOZ) / h), 0, GZ - 1);
+  return cx + GX * (cy + GY * cz);
+}
+
+function buildNeighbors(n) {
+  const nc = GX * GY * GZ;
+  CSTART.fill(0);
+  for (let i = 0; i < n; i++) {
+    const c = cellIndex(PR[3 * i], PR[3 * i + 1], PR[3 * i + 2]);
+    CID[i] = c; CSTART[c + 1]++;
+  }
+  for (let c = 0; c < nc; c++) CSTART[c + 1] += CSTART[c];
+  FILLP.set(CSTART.subarray(0, nc));
+  for (let i = 0; i < n; i++) ORD[FILLP[CID[i]]++] = i;
+
+  for (let i = 0; i < n; i++) {
+    const c = CID[i], cx = c % GX, cy = ((c / GX) | 0) % GY, cz = (c / (GX * GY)) | 0;
+    const xi = PR[3 * i], yi = PR[3 * i + 1], zi = PR[3 * i + 2];
+    let cnt = 0; const base = i * K;
+    for (let dz = -1; dz <= 1; dz++) {
+      const z = cz + dz; if (z < 0 || z >= GZ) continue;
+      for (let dy = -1; dy <= 1; dy++) {
+        const y = cy + dy; if (y < 0 || y >= GY) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const x = cx + dx; if (x < 0 || x >= GX) continue;
+          const cc = x + GX * (y + GY * z);
+          for (let k = CSTART[cc]; k < CSTART[cc + 1]; k++) {
+            const j = ORD[k]; if (j === i) continue;
+            const ex = xi - PR[3 * j], ey = yi - PR[3 * j + 1], ez = zi - PR[3 * j + 2];
+            const d2 = ex * ex + ey * ey + ez * ez;
+            if (d2 < h2 && cnt < K) NB[base + cnt++] = j;
+          }
+        }
+      }
+    }
+    NBN[i] = cnt;
+  }
+}
+
+// Keep a predicted particle inside the tank (walls, floor, moving paddle, ball)
+function clampP(i) {
+  const k = 3 * i, R = 0.5 * S;
+  let x = PR[k], y = PR[k + 1], z = PR[k + 2];
+  const xl = paddleX + R, xh = 1 - R;
+  if (x < xl) x = xl; else if (x > xh) x = xh;
+  if (y < R) y = R;
+  const zl = -0.5 + R, zh = 0.5 - R;
+  if (z < zl) z = zl; else if (z > zh) z = zh;
+  if (obj) {
+    const c = obj.c, rr = obj.r + R;
+    const dx = x - c[0], dy = y - c[1], dz = z - c[2];
+    const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    if (d < rr && d > 1e-6) {
+      const pen = rr - d, nx = dx / d, ny = dy / d, nz = dz / d;
+      x += nx * pen; y += ny * pen; z += nz * pen;
+      obj.imp[0] += nx * pen; obj.imp[1] += ny * pen; obj.imp[2] += nz * pen;
+    }
+  }
+  PR[k] = x; PR[k + 1] = y; PR[k + 2] = z;
+}
+
+function physicsStep(dt) {
+  const n = active;
+  if (obj) obj.imp.fill(0);
+  const gx = gLocal[0], gy = gLocal[1], gz = gLocal[2];
+
+  // Gravity, stirring and prediction
+  const stirR = 0.22, stirR2 = stirR * stirR;
+  for (let i = 0; i < n; i++) {
+    const k = 3 * i;
+    V[k] += gx * dt; V[k + 1] += gy * dt; V[k + 2] += gz * dt;
+    if (stirOn) {
+      const dx = X[k] - stirP[0], dy = X[k + 1] - stirP[1], dz = X[k + 2] - stirP[2];
+      const d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 < stirR2) {
+        const f = Math.pow(1 - Math.sqrt(d2) / stirR, 2) * 0.25;
+        V[k] += (stirVel[0] - V[k]) * f;
+        V[k + 1] += (stirVel[1] - V[k + 1]) * f;
+        V[k + 2] += (stirVel[2] - V[k + 2]) * f;
+      }
+    }
+    PR[k] = X[k] + V[k] * dt; PR[k + 1] = X[k + 1] + V[k + 1] * dt; PR[k + 2] = X[k + 2] + V[k + 2] * dt;
+    clampP(i);
+  }
+
+  if (n > 0) {
+    buildNeighbors(n);
+
+    for (let it = 0; it < ITER; it++) {
+      // Densities and constraint gradients
+      for (let i = 0; i < n; i++) {
+        const k = 3 * i, xi = PR[k], yi = PR[k + 1], zi = PR[k + 2];
+        let rho = c6 * h2 * h2 * h2; // self contribution W(0)
+        let gx2 = 0, gy2 = 0, gz2 = 0, g2 = 0;
+        const base = i * K, cnt = NBN[i];
+        for (let q = 0; q < cnt; q++) {
+          const kj = 3 * NB[base + q];
+          const ex = xi - PR[kj], ey = yi - PR[kj + 1], ez = zi - PR[kj + 2];
+          const r2 = ex * ex + ey * ey + ez * ez;
+          if (r2 >= h2) continue;
+          const d = h2 - r2;
+          rho += c6 * d * d * d;
+          const rl = Math.sqrt(r2) + 1e-9;
+          const gk = cS * (h - rl) * (h - rl) / rl;
+          gx2 += gk * ex; gy2 += gk * ey; gz2 += gk * ez;
+          g2 += gk * gk * r2;
+        }
+        RHO[i] = rho;
+        GI[k] = gx2; GI[k + 1] = gy2; GI[k + 2] = gz2; G2[i] = g2;
+      }
+
+      // Lagrange multipliers
+      for (let i = 0; i < n; i++) {
+        const k = 3 * i;
+        const C = RHO[i] / rho0 - 1;
+        const gi2 = GI[k] * GI[k] + GI[k + 1] * GI[k + 1] + GI[k + 2] * GI[k + 2];
+        LAM[i] = -C / ((G2[i] + gi2) / (rho0 * rho0) + EPS);
+      }
+
+      // Position corrections (Jacobi style, applied after all are computed)
+      for (let i = 0; i < n; i++) {
+        const k = 3 * i, xi = PR[k], yi = PR[k + 1], zi = PR[k + 2], li = LAM[i];
+        const base = i * K, cnt = NBN[i];
+        let dx = 0, dy = 0, dz = 0;
+        for (let q = 0; q < cnt; q++) {
+          const j = NB[base + q], kj = 3 * j;
+          const ex = xi - PR[kj], ey = yi - PR[kj + 1], ez = zi - PR[kj + 2];
+          const r2 = ex * ex + ey * ey + ez * ez;
+          if (r2 >= h2) continue;
+          const rl = Math.sqrt(r2) + 1e-9;
+          const gk = cS * (h - rl) * (h - rl) / rl;
+          const wr = c6 * Math.pow(h2 - r2, 3) / dqW;
+          const sc = -SCORR_K * wr * wr * wr * wr;
+          const coef = (li + LAM[j] + sc) * gk;
+          dx -= coef * ex; dy -= coef * ey; dz -= coef * ez;
+        }
+        DP[k] = dx / rho0; DP[k + 1] = dy / rho0; DP[k + 2] = dz / rho0;
+      }
+      for (let i = 0; i < n; i++) {
+        const k = 3 * i;
+        PR[k] += DP[k]; PR[k + 1] += DP[k + 1]; PR[k + 2] += DP[k + 2];
+        clampP(i);
+      }
+    }
+
+    // Velocities from positions, then XSPH viscosity
+    for (let i = 0; i < n; i++) {
+      const k = 3 * i;
+      V[k] = (PR[k] - X[k]) / dt; V[k + 1] = (PR[k + 1] - X[k + 1]) / dt; V[k + 2] = (PR[k + 2] - X[k + 2]) / dt;
+    }
+    VT.set(V.subarray(0, 3 * n));
+    for (let i = 0; i < n; i++) {
+      const k = 3 * i, xi = PR[k], yi = PR[k + 1], zi = PR[k + 2];
+      const base = i * K, cnt = NBN[i];
+      let ax = 0, ay = 0, az = 0;
+      for (let q = 0; q < cnt; q++) {
+        const j = NB[base + q], kj = 3 * j;
+        const ex = xi - PR[kj], ey = yi - PR[kj + 1], ez = zi - PR[kj + 2];
+        const r2 = ex * ex + ey * ey + ez * ez;
+        if (r2 >= h2) continue;
+        const d = h2 - r2;
+        const w = c6 * d * d * d / RHO[j];
+        ax += w * (VT[kj] - VT[k]); ay += w * (VT[kj + 1] - VT[k + 1]); az += w * (VT[kj + 2] - VT[k + 2]);
+      }
+      V[k] += visc * ax; V[k + 1] += visc * ay; V[k + 2] += visc * az;
+    }
+    X.set(PR.subarray(0, 3 * n));
+  }
+
+  if (obj) stepObject(n, dt);
+}
+
+function stepObject(n, dt) {
+  const o = obj, r = o.r, c = o.c;
+  let surf = -1;
+  for (let i = 0; i < n; i++) {
+    const k = 3 * i;
+    const dx = X[k] - c[0], dz = X[k + 2] - c[2];
+    if (dx * dx + dz * dz < 4 * r * r && X[k + 1] > surf) surf = X[k + 1];
+  }
+  const f = surf < 0 ? 0 : clamp((surf - (c[1] - r)) / (2 * r), 0, 1);
+  o.f = f;
+  const drag = 0.4 + 3 * f;
+  for (let a = 0; a < 3; a++) {
+    // Net acceleration: gravity minus buoyancy of the submerged fraction, plus water drag
+    const acc = gLocal[a] * (1 - f / o.ratio) - o.v[a] * drag;
+    o.v[a] += acc * dt;
+    o.v[a] -= o.imp[a] * 0.0015; // reaction from particles pushed out of the ball
+  }
+  for (let a = 0; a < 3; a++) c[a] += o.v[a] * dt;
+  const lo = [-1 + r, r, -0.5 + r], hi = [1 - r, 1e9, 0.5 - r];
+  for (let a = 0; a < 3; a++) {
+    if (c[a] < lo[a]) { c[a] = lo[a]; o.v[a] *= -0.3; }
+    if (c[a] > hi[a]) { c[a] = hi[a]; o.v[a] *= -0.3; }
+  }
+  ballMesh.position.set(c[0], c[1], c[2]);
+}
+
+// ---------------- Scenarios ----------------
+const REG = {
+  dam:    [{ b: [-1, -0.4, 0, 1.0, -0.5, 0.5] }],
+  double: [{ b: [-1, -0.7, 0, 1.0, -0.5, 0.5] }, { b: [0.7, 1, 0, 1.0, -0.5, 0.5] }],
+  drop:   [{ b: [-1, 1, 0, 0.35, -0.5, 0.5] }, { s: [0, 0.9, 0, 0.28] }],
+  faucet: [],
+  wave:   [{ b: [-1, 0.2, 0, 0.6, -0.5, 0.5] }]
+};
+
+function genParticles() {
+  const regs = REG[scenario];
+  let vol = 0;
+  for (const reg of regs) {
+    if (reg.b) { const b = reg.b; vol += (b[1] - b[0]) * (b[3] - b[2]) * (b[5] - b[4]); }
+    else vol += 4 / 3 * PI * Math.pow(reg.s[3], 3);
+  }
+  if (vol <= 0) vol = 0.3; // faucet: capacity-based spacing
+  setKernel(Math.cbrt(vol / N));
+  active = 0; cursor = 0;
+  const jit = 0.05 * S;
+  const add = (x, y, z) => {
+    if (active >= N) return;
+    const k = 3 * active;
+    X[k] = x + (Math.random() - 0.5) * jit;
+    X[k + 1] = y + (Math.random() - 0.5) * jit;
+    X[k + 2] = z + (Math.random() - 0.5) * jit;
+    V[k] = 0; V[k + 1] = 0; V[k + 2] = 0;
+    active++;
+  };
+  for (const reg of regs) {
+    if (reg.b) {
+      const b = reg.b;
+      for (let x = b[0] + S / 2; x < b[1]; x += S)
+        for (let y = b[2] + S / 2; y < b[3]; y += S)
+          for (let z = b[4] + S / 2; z < b[5]; z += S) add(x, y, z);
+    } else {
+      const [cx, cy, cz, r] = reg.s;
+      for (let x = cx - r; x <= cx + r; x += S)
+        for (let y = cy - r; y <= cy + r; y += S)
+          for (let z = cz - r; z <= cz + r; z += S) {
+            const dx = x - cx, dy = y - cy, dz = z - cz;
+            if (dx * dx + dy * dy + dz * dz < r * r) add(x, y, z);
+          }
+    }
+  }
+}
+
+function emit(dt) {
+  emitAcc += 400 * dt;
+  while (emitAcc >= 1) {
+    emitAcc -= 1;
+    let idx;
+    if (active < N) idx = active++;
+    else { cursor = (cursor + 1) % N; idx = cursor; }
+    const k = 3 * idx;
+    X[k] = (Math.random() - 0.5) * 0.04; X[k + 1] = 1.45; X[k + 2] = (Math.random() - 0.5) * 0.04;
+    V[k] = 0; V[k + 1] = -0.8; V[k + 2] = 0;
+  }
+}
+
+function removeObj() {
+  if (ballMesh) tank.remove(ballMesh);
+  ballMesh = null; obj = null;
+}
+
+function dropObject() {
+  removeObj();
+  const heavy = $('mat').value === 'heavy';
+  obj = {
+    c: [(Math.random() - 0.5) * 0.4, 1.7, 0], v: [0, 0, 0], r: 0.12,
+    ratio: heavy ? 2.2 : 0.5, f: 0, imp: [0, 0, 0]
+  };
+  ballMesh = new THREE.Mesh(ballGeo, new THREE.MeshStandardMaterial({
+    color: heavy ? 0x2a2f3a : 0xe04848, roughness: 0.35, metalness: heavy ? 0.5 : 0
+  }));
+  ballMesh.position.set(...obj.c);
+  tank.add(ballMesh);
+}
+
+function reset() {
+  N = +$('n').value;
+  scenario = $('scen').value;
+  simTime = 0; emitAcc = 0; stirOn = false;
+  genParticles();
+  removeObj();
+  paddle.visible = scenario === 'wave';
+  paddleX = -1;
+}
+
+// ---------------- Tank orientation ----------------
+const CORNERS = [[-1, 0, -0.5], [1, 0, -0.5], [-1, 0, 0.5], [1, 0, 0.5]].map(p => new THREE.Vector3(...p));
+const tmpV = new THREE.Vector3();
+function updateTank() {
+  tank.rotation.set(tiltX * PI / 180, 0, tiltZ * PI / 180);
+  let minY = 0;
+  for (const c of CORNERS) { tmpV.copy(c).applyEuler(tank.rotation); minY = Math.min(minY, tmpV.y); }
+  tank.position.set(0, -minY, 0); // rests on its lowest corner
+  tank.updateMatrixWorld(true);
+  const g = new THREE.Vector3(0, -gravity, 0).applyQuaternion(tank.quaternion.clone().invert());
+  gLocal = [g.x, g.y, g.z];
+}
+
+// ---------------- UI wiring ----------------
+function syncLabels() {
+  $('nVal').textContent = N;
+  $('viscVal').textContent = visc.toFixed(3);
+  $('gravVal').textContent = gravity.toFixed(1) + ' m/s²';
+  $('dtVal').textContent = dtMs.toFixed(1) + ' ms';
+  $('tiltZVal').textContent = tiltZ.toFixed(1) + '°';
+  $('tiltXVal').textContent = tiltX.toFixed(1) + '°';
+  $('tiltZ').value = tiltZ; $('tiltX').value = tiltX;
+}
+$('scen').onchange = reset;
+$('n').oninput = () => { $('nVal').textContent = $('n').value; };
+$('n').onchange = reset;
+$('visc').oninput = e => { visc = +e.target.value; syncLabels(); };
+$('grav').oninput = e => { gravity = +e.target.value; syncLabels(); };
+$('dt').oninput = e => { dtMs = +e.target.value; syncLabels(); };
+$('tiltZ').oninput = e => { tiltZ = +e.target.value; syncLabels(); };
+$('tiltX').oninput = e => { tiltX = +e.target.value; syncLabels(); };
+$('pause').onclick = () => { paused = !paused; $('pause').textContent = paused ? 'Resume' : 'Pause'; };
+$('step').onclick = () => { paused = true; $('pause').textContent = 'Resume'; stepReq++; };
+$('reset').onclick = reset;
+$('drop').onclick = dropObject;
+$('raw').onchange = e => {
+  raw = e.target.checked;
+  waterMat.transparent = !raw;
+  waterMat.opacity = raw ? 1 : 0.88;
+  waterMat.needsUpdate = true;
+};
+$('hideBtn').onclick = () => {
+  const ui = $('ui'), hidden = ui.classList.toggle('hidden');
+  $('hideBtn').textContent = hidden ? 'Show UI' : 'Hide UI';
+};
+
+// Arrow keys tilt the tank
+const held = new Set();
+addEventListener('keydown', e => {
+  if (e.key.startsWith('Arrow') && !(e.target instanceof HTMLInputElement) && !(e.target instanceof HTMLSelectElement)) {
+    held.add(e.key); e.preventDefault();
+  }
+});
+addEventListener('keyup', e => held.delete(e.key));
+function handleKeys(dt) {
+  const r = 25 * dt;
+  let changed = false;
+  if (held.has('ArrowLeft')) { tiltZ += r; changed = true; }
+  if (held.has('ArrowRight')) { tiltZ -= r; changed = true; }
+  if (held.has('ArrowUp')) { tiltX += r; changed = true; }
+  if (held.has('ArrowDown')) { tiltX -= r; changed = true; }
+  if (changed) {
+    tiltX = clamp(tiltX, -30, 30); tiltZ = clamp(tiltZ, -30, 30);
+    syncLabels();
+  }
+}
+
+// Stir: drag inside the water to push it (window capture so orbit controls step aside)
+const ray = new THREE.Raycaster();
+const ndc = new THREE.Vector2();
+const invM = new THREE.Matrix4();
+function localHit(ev) {
+  const rect = canvas.getBoundingClientRect();
+  ndc.set(((ev.clientX - rect.left) / rect.width) * 2 - 1, -((ev.clientY - rect.top) / rect.height) * 2 + 1);
+  ray.setFromCamera(ndc, camera);
+  invM.copy(tank.matrixWorld).invert();
+  const o = ray.ray.origin.clone().applyMatrix4(invM);
+  const d = ray.ray.direction.clone().transformDirection(invM);
+  if (Math.abs(d.z) < 1e-6) return null;
+  const t = -o.z / d.z;
+  if (t < 0) return null;
+  const p = o.addScaledVector(d, t);
+  if (p.x < -1 || p.x > 1 || p.y < 0 || p.y > 1.4) return null;
+  return p;
+}
+let lastHit = null, lastStirT = 0;
+addEventListener('pointerdown', e => {
+  if (e.target !== canvas) return;
+  const p = localHit(e);
+  if (!p) return;
+  stirOn = true; controls.enabled = false;
+  stirP = [p.x, p.y, p.z]; stirVel = [0, 0, 0];
+  lastHit = p; lastStirT = performance.now();
+  canvas.setPointerCapture(e.pointerId);
+}, { capture: true });
+addEventListener('pointermove', e => {
+  if (!stirOn) return;
+  const p = localHit(e);
+  if (!p) return;
+  const now = performance.now();
+  const dtS = Math.max(1e-3, (now - lastStirT) / 1000);
+  lastStirT = now;
+  const v = [(p.x - lastHit.x) / dtS, (p.y - lastHit.y) / dtS, (p.z - lastHit.z) / dtS];
+  const sp = Math.hypot(...v), cap = sp > 3 ? 3 / sp : 1;
+  for (let a = 0; a < 3; a++) stirVel[a] += (v[a] * cap - stirVel[a]) * 0.5;
+  stirP = [p.x, p.y, p.z];
+  lastHit = p;
+}, { capture: true });
+const endStir = () => { stirOn = false; controls.enabled = true; };
+addEventListener('pointerup', endStir);
+addEventListener('pointercancel', endStir);
+
+addEventListener('resize', () => {
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+});
+
+// ---------------- Rendering sync ----------------
+const dummy = new THREE.Object3D();
+const COLD = new THREE.Color(0x2f6bff), HOT = new THREe.Color(0xff4d4d),
+  DEEP = new THREE.Color(0x0c5a9e), FOAM = new THREE.Color(0xbfefff), tmpC = new THREE.Color();
+
+function syncInstances() {
+  const rad = raw ? S * 0.3 : S * 0.85;
+  for (let i = 0; i < active; i++) {
+    const k = 3 * i;
+    dummy.position.set(X[k], X[k + 1], X[k + 2]);
+    dummy.scale.setScalar(rad);
+    dummy.updateMatrix();
+    water.setMatrixAt(i, dummy.matrix);
+    const t = Math.min(1, Math.hypot(V[k], V[k + 1], V[k + 2]) / 2.5);
+    if (raw) tmpC.lerpColors(COLD, HOT, t);
+    else tmpC.lerpColors(DEEP, FOAM, t * 0.8);
+    water.setColorAt(i, tmpC);
+  }
+  water.count = active;
+  water.instanceMatrix.needsUpdate = true;
+  water.instanceColor.needsUpdate = true;
+}
+
+// ---------------- Stats ----------------
+function updateStats() {
+  if (active > 0) {
+    let s = 0;
+    for (let i = 0; i < active; i++) s += Math.abs(RHO[i] / rho0 - 1);
+    errVal = s / active;
+  }
+  const objState = obj ? (obj.f > 0.5 ? 'mostly submerged' : obj.f > 0 ? 'partly submerged' : 'in air') : 'none';
+  $('stats').textContent =
+    `Solver     PBF, JavaScript (CPU fallback)\n` +
+    `Scenario   ${scenario}\n` +
+    `Particles  ${active} / ${N}\n` +
+    `FPS        ${fps.toFixed(0)}\n` +
+    `Sim        ${simMs.toFixed(2)} ms / substep\n` +
+    `Density err ${(errVal * 100).toFixed(2)} %\n` +
+    `Object     ${objState}`;
+}
+
+// ---------------- Main loop ----------------
+let lastFrame = performance.now(), frameCount = 0, fpsTimer = 0;
+function loop(now) {
+  requestAnimationFrame(loop);
+  const dtR = Math.min(0.05, (now - lastFrame) / 1000);
+  lastFrame = now;
+  handleKeys(dtR);
+  overlay.classList.add('hidden');
+
+  paddleX = scenario === 'wave' ? -0.75 + 0.25 * Math.sin(simTime * 2 * PI * 0.6) : -1;
+  paddle.position.set(paddleX, 0.7, 0);
+
+  const dt = dtMs / 1000;
+  const steps = paused ? stepReq : Math.min(3, Math.max(1, Math.round(dtR / dt)));
+  stepReq = 0;
+  if (steps > 0) {
+    const t0 = performance.now();
+    for (let s = 0; s < steps; s++) {
+      if (scenario === 'faucet') emit(dt);
+      physicsStep(dt);
+      simTime += dt;
+    }
+    simMs = (performance.now() - t0) / steps;
+  }
+  if (stirOn) stirVel = stirVel.map(v => v * 0.92);
+
+  updateTank();
+  syncInstances();
+  controls.update();
+  renderer.render(scene, camera);
+
+  frameCount++;
+  fpsTimer += dtR;
+  if (fpsTimer >= 0.5) {
+    fps = frameCount / fpsTimer;
+    frameCount = 0; fpsTimer = 0;
+    updateStats();
+  }
+}
+
+// ---------------- Boot ----------------
+$('nVal').textContent = N;
+$('dt').value = dtMs;
+syncLabels();
+reset();
+updateTank();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
