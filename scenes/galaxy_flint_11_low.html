@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>3D Galaxy Voyage</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+html, body { width:100%; height:100%; overflow:hidden; background:#000; font-family: 'Segoe UI', sans-serif; }
+body { position:relative; }
+#ui { position:absolute; top:10px; left:10px; z-index:100; color:#fff; background:rgba(0,0,0,0.5); padding:10px; border-radius:8px; font-size:12px; pointer-events:auto; }
+#ui.hidden { display:none; }
+#ui div { margin-bottom:4px; }
+#ui input, #ui select { background:#222; color:#fff; border:1px solid #555; padding:2px 4px; }
+#loading { position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); color:#fff; font-size:20px; z-index:200; display:none; }
+#loading.show { display:block; }
+#minimap { position:absolute; bottom:10px; right:10px; z-index:100; background:rgba(0,0,0,0.5); padding:8px; border-radius:8px; color:#fff; font-size:10px; }
+#minimap canvas { display:block; }
+#controls { position:absolute; bottom:10px; left:10px; z-index:100; display:flex; gap:5px; flex-wrap:wrap; }
+#controls button { background:rgba(0,0,0,0.5); color:#fff; border:1px solid #555; padding:5px 10px; border-radius:5px; cursor:pointer; }
+#speedControl { display:flex; align-items:center; gap:5px; }
+</style>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<div id="ui">
+  <div>Region: <span id="region">Perseus Arm</span></div>
+  <div>Distance from core: <span id="dist">0 ly</span></div>
+  <div>Speed: <span id="speed">0 km/s</span></div>
+  <div>ETA: <span id="eta">--</span></div>
+  <div>Mode: <select id="modeSelect"><option value="cinematic">CINEMATIC</option><option value="chase">CHASE</option><option value="cockpit">COCKPIT</option><option value="galaxymap">GALAXY MAP</option></select></div>
+  <div>Play/Pause: <button id="pauseBtn">Pause</button></div>
+  <div>Speed: <input type="range" id="speedSlider" min="0" max="3" step="0.1" value="1"><span id="speedVal">1</span></div>
+</div>
+<div id="controls">
+  <button id="hideUI">Hide UI</button>
+  <button id="muteAudio">Mute Audio</button>
+</div>
+<div id="minimap"></div>
+<div id="loading">Generating galaxy...</div>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+
+// ---------- Globals ----------
+let renderer, scene, camera, controls, composer, bloomPass;
+let mode = 'cinematic';
+let isPaused = false;
+let journeyTime = 0;
+let currentPhase = 0;
+const phaseDurations = [6, 8, 6, 8, 8, 8];
+let phase = 0;
+let routePoints = [];
+let destination = null;
+let ship = null;
+let galaxy = null;
+let blackHole = null;
+let nebula = null;
+let planet = null;
+let moon = null;
+let star = null;
+let isInitialized = false;
+let audioCtx = null;
+let audioGain = null;
+let audioNodes = [];
+
+// ---------- Utility ----------
+function createCanvasTexture(size, drawFunc) {
+  const canvas = document.createElement('canvas');
+  canvas.width = size; canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  drawFunc(ctx, size);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.needsUpdate = true;
+  return tex;
+}
+function makeGlowTexture() {
+  return createCanvasTexture(256, (ctx, size) => {
+    const g = ctx.createRadialGradient(size/2, size/2, 0, size/2, size/2, size/2);
+    g.addColorStop(0, 'rgba(255,255,255,1)');
+    g.addColorStop(0.2, 'rgba(255,255,255,0.8)');
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0,0,size,size);
+  });
+}
+function makeColorTexture(color, inner, outer) {
+  return createCanvasTexture(256, (ctx, size) => {
+    const g = ctx.createRadialGradient(size/2, size/2, inner, size/2, size/2, outer);
+    g.addColorStop(0, color);
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0,0,size,size);
+  });
+}
+
+// ---------- Init ----------
+function init() {
+  if (!window.WebGLRenderingContext) {
+    document.getElementById('loading').style.display='none';
+    document.body.innerHTML = '<h1 style="color:#fff;text-align:center;padding-top:50%">WebGL is not available.</h1>';
+    return;
+  }
+  document.getElementById('loading').classList.remove('show');
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  document.body.appendChild(renderer.domElement);
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x000014);
+  camera = new THREE.PerspectiveCamera(60, window.innerWidth/window.innerHeight, 0.1, 1000);
+  camera.position.set(0,0,30);
+  controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.05;
+
+  // Create galaxy, black hole, nebula, ship, planet
+  galaxy = createGalaxy();
+  blackHole = createBlackHole();
+  nebula = createNebula();
+  ship = createShip();
+  createStarSystem();
+
+  // Post-processing: RenderPass -> LensingPass -> BloomPass
+  composer = new EffectComposer(renderer);
+  composer.addPass(new RenderPass(scene, camera));
+  // Lensing pass (simple screen-space distortion)
+  const lensShader = {
+    uniforms: { tDiffuse: { value: null } },
+    vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4( gl_Position, 1.0); }`,
+    fragmentShader: `
+      uniform sampler2D tDiffuse;
+      varying vec2 vUv;
+      void main() {
+        vec2 uv = vUv;
+        vec2 center = vec2(0.5, 0.5);
+        vec2 dir = uv - center;
+        float r = length(dir);
+        float offset = sin(r * 8.0) * r * 0.15;
+        uv = uv + dir * offset;
+        gl_FragColor = texture2D(tDiffuse, uv);
+      }
+    `
+  };
+  const lensPass = new ShaderPass(lensShader);
+  composer.addPass(lensPass);
+  bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.4, 0.6, 0.5);
+  composer.addPass(bloomPass);
+
+  // UI events
+  document.getElementById('modeSelect').addEventListener('change', (e) => {
+    mode = e.target.value;
+    document.getElementById('hideUI').style.display = 'none'; // keep UI? Actually hide button toggles.
+  });
+  document.getElementById('pauseBtn').addEventListener('click', () => {
+    isPaused = !isPaused;
+    document.getElementById('pauseBtn').textContent = isPaused ? 'Play' : 'Pause';
+  });
+  document.getElementById('hideUI').addEventListener('click', () => {
+    document.getElementById('ui').classList.toggle('hidden');
+  });
+  document.getElementById('muteAudio').addEventListener('click', () => {
+    if (audioGain) { audioGain.gain.value = audioGain.gain.value > 0 ? 0 : 0.5; }
+  });
+  window.addEventListener('resize', onResize);
+  window.addEventListener('click', onCanvasClick);
+
+  // Start loop
+  animate();
+}
+
+// ---------- Galaxy ----------
+function createGalaxy() {
+  const N = 250000;
+  const Rmax = 50000;
+  const positions = new Float32Array(N * 3);
+  const colors = new Float32Array(N * 3);
+  const sizes = new Float32Array(N);
+  const brightness = new Float32Array(N);
+  const dust = new Float32Array(N);
+  const dummyPos = new THREE.BufferAttribute(positions, 3);
+  const dummyColor = new THREE.BufferAttribute(colors, 3);
+  const dummySize = new THREE.BufferAttribute(sizes, 1);
+  const dummyBright = new THREE.BufferAttribute(brightness, 1);
+  const dummyDust = new THREE.BufferAttribute(dust, 1);
+
+  for (let i = 0; i < N; i++) {
+    const arm = i % 4;
+    const k = Math.floor(i / 4);
+    const t = k / (N / 4);
+    const r = Math.pow(t, 0.8) * Rmax;
+    const theta = (arm / 4) * Math.PI * 2 + t * Math.PI * 2;
+    const x = r * Math.cos(theta) + (Math.random() - 0.5) * r * 0.2;
+    const y = r * Math.sin(theta) + (Math.random() - 0.5) * r * 0.2;
+    const z = (Math.random() - 0.5) * Rmax * 0.3;
+    positions[i*3] = x;
+    positions[i*3+1] = y;
+    positions[i*3+2] = z;
+
+    // Color by temperature
+    let col;
+    if (r < 0.1 * Rmax) {
+      col = new THREE.Color(0xffd27a); // bulge yellow-orange
+    } else {
+      col = new THREE.Color(0x88ccff); // arms blue-white
+    }
+    col.offsetHSL(0, 0, (Math.random() - 0.5) * 0.3);
+    colors[i*3] = col.r;
+    colors[i*3+1] = col.g;
+    colors[i*3+2] = col.b;
+
+    sizes[i] = (Math.random() < 0.9) ? 1 + Math.random() * Math.log(1 + r) : 2 + Math.random() * 3;
+    brightness[i] = 0.5 + Math.random();
+    // Dust lanes along inner edge of arms
+    let d = 0;
+    if (r > 0.3 * Rmax && r < 0.8 * Rmax) {
+      const angle = Math.atan2(y, x);
+      const armAngle = (arm / 4) * Math.PI * 2;
+      let diff = Math.abs(angle - armAngle);
+      if (diff > Math.PI * 2 - diff) diff = Math.PI * 2 - diff;
+      if (diff < 0.3) d = 1;
+    }
+    dust[i] = d;
+  }
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', dummyPos);
+  geometry.setAttribute('aColor', dummyColor);
+  geometry.setAttribute('aSize', dummySize);
+  geometry.setAttribute('aBrightness', dummyBright);
+  geometry.setAttribute('aDust', dummyDust);
+
+  const material = new THREE.ShaderMaterial({
+    uniforms: {},
+    vertexShader: `
+      attribute float aSize;
+      attribute float aBrightness;
+      attribute float aDust;
+      attribute vec3 aColor;
+      varying float vBrightness;
+      varying float vDust;
+      varying vec3 vColor;
+      void main() {
+        vBrightness = aBrightness;
+        vDust = aDust;
+        vColor = aColor;
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        gl_Position = projectionMatrix * mv;
+        gl_PointSize = aSize * (200.0 / -mv.z);
+      }
+    `,
+    fragmentShader: `
+      varying float vBrightness;
+      varying float vDust;
+      varying vec3 vColor;
+      void main() {
+        if (gl_PointSize < 1.0) discard;
+        vec2 uv = gl_PointCoord - 0.5;
+        float d = length(uv);
+        if (d > 0.5) discard;
+        float a = vBrightness;
+        if (vDust > 0.5) {
+          vec3 dark = vec3(0.1, 0.1, 0.15);
+          a *= 0.2;
+          vColor = mix(vColor, dark, 0.8);
+        }
+        gl_FragColor = vec4(vColor, a);
+      }
+    `
+  });
+
+  const points = new THREE.Points(geometry, material);
+  scene.add(points);
+
+  // Bulge
+  const bulge = new THREE.Mesh(new THREE.IcosahedronGeometry(1000, 64), new THREE.MeshBasicMaterial({ color: 0xffd27a, transparent: true, opacity: 0.8 }));
+  scene.add(bulge);
+  // Bar
+  const bar = new THREE.Mesh(new THREE.BoxGeometry(3000, 200, 200), new THREE.MeshBasicMaterial({ color: 0xffd27a, transparent: true, opacity: 0.5 }));
+  bar.rotation.y = Math.PI / 2;
+  scene.add(bar);
+  // Halo (faint large sphere)
+  const halo = new THREE.Mesh(new THREE.SphereGeometry(60000, 16, 16), new THREE.MeshBasicMaterial({ color: 0x222244, transparent: true, opacity: 0.2 }));
+  scene.add(halo);
+
+  // Pink H-II regions (sprites)
+  const hiiColors = [0xff88cc, 0xff66aa, 0xff99cc];
+  for (let i = 0; i < 5; i++) {
+    const size = 1000 + Math.random() * 2000;
+    const angle = (i / 5) * Math.PI * 2;
+    const r = 10000 + Math.random() * 20000;
+    const x = Math.cos(angle) * r;
+    const y = Math.sin(angle) * r;
+    const tex = createColorTexture(hiiColors[i], 0.2, 0.8);
+    const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, blending: THREE.AdditiveBlending, transparent: true, opacity: 0.6 }));
+    sprite.position.set(x, y, 0);
+    sprite.scale.set(size, size, 1);
+    scene.add(sprite);
+  }
+
+  return points;
+}
+
+// ---------- Black Hole ----------
+function createBlackHole() {
+  const group = new THREE.Group();
+  // Black disc
+  const blackMat = new THREE.MeshBasicMaterial({ color: 0x000000 });
+  const blackCircle = new THREE.Mesh(new THREE.CircleGeometry(500, 64), blackMat);
+  group.add(blackCircle);
+  // Accretion disc
+  const canvas = document.createElement('canvas');
+  canvas.width = 512; canvas.height = 512;
+  const ctx = canvas.getContext('2d');
+  const grad = ctx.createRadialGradient(256,256,0,256,256,256);
+  grad.addColorStop(0, '#000');
+  grad.addColorStop(0.3, '#ff6600');
+  grad.addColorStop(0.6, '#ff3300');
+  grad.addColorStop(1, 'rgba(255,0,0,0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0,0,512,512);
+  const tex = new THREE.CanvasTexture(canvas);
+  const discGeo = new THREE.CircleGeometry(800, 64);
+  const discMat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: 0.8, depthWrite: false });
+  const disc = new THREE.Mesh(discGeo, discMat);
+  disc.rotation.x = -Math.PI/2;
+  group.add(disc);
+  // Glow sprite
+  const glowTex = makeGlowTexture();
+  const glowSprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, blending: THREE.AdditiveBlending }));
+  glowSprite.scale.set(2000, 2000, 1);
+  group.add(glowSprite);
+  scene.add(group);
+  return group;
+}
+
+// ---------- Nebula ----------
+function createNebula() {
+  const group = new THREE.Group();
+  const colors = [0x6600ff, 0xff00ff, 0x00ffff];
+  for (let i = 0; i < 3; i++) {
+    const size = 3000 + i * 1500;
+    const tex = createColorTexture(colors[i], 0.1, 0.9);
+    const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, blending: THREE.AdditiveBlending, transparent: true, opacity: 0.5 }));
+    sprite.position.set(0, 0, 0);
+    sprite.scale.set(size, size, 1);
+    group.add(sprite);
+  }
+  scene.add(group);
+  return group;
+}
+
+// ---------- Ship ----------
+function createShip() {
+  const group = new THREE.Group();
+  // Hull
+  const hullMat = new THREE.MeshStandardMaterial({ color: 0x8899aa, metalness: 0.8, roughness: 0.4 });
+  const hull = new THREE.Mesh(new THREE.CylinderGeometry(1, 1.5, 4, 16), hullMat);
+  hull.rotation.x = -Math.PI/2;
+  group.add(hull);
+  // Cockpit
+  const cockpitMat = new THREE.MeshBasicMaterial({ color: 0x66ffff, transparent: true, opacity: 0.6 });
+  const cockpit = new THREE.SphereGeometry(0.8, 16, 16);
+  const cockpitMesh = new THREE.Mesh(cockpit, cockpitMat);
+  cockpitMesh.position.set(0, 1.5, 0.5);
+  group.add(cockpitMesh);
+  // Engine nacelles
+  const darkMat = new THREE.MeshStandardMaterial({ color: 0x222, metalness: 0.9, roughness: 0.3 });
+  for (let i = -1; i <= 1; i += 2) {
+    const nac = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.5, 1.5, 8), darkMat);
+    nac.position.set(i * 0.8, -2, 0);
+    group.add(nac);
+  }
+  // Thrusters
+  const thrMat = new THREE.MeshBasicMaterial({ color: 0xffaa00 });
+  for (let i = -1; i <= 1; i += 2) {
+    const thr = new THREE.Mesh(new THREE.ConeGeometry(0.6, 1.2, 8), thrMat);
+    thr.position.set(i * 0.8, -3, 0);
+    thr.rotation.x = Math.PI/2;
+    group.add(thr);
+  }
+  // Antennae
+  const antennaMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  const ant1 = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 3, 4), antennaMat);
+  ant1.position.set(0, 2, 0);
+  group.add(ant1);
+  // Navigation lights
+  const redMat = new THREE.MeshBasicMaterial({ color: 0xff0000 });
+  const greenMat = new THREE.MeshBasicMaterial({ color: 0x00ff00 });
+  const whiteMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  const nav1 = new THREE.Mesh(new THREE.SphereGeometry(0.1, 8, 8), redMat);
+  nav1.position.set(0.8, 0, 0.5);
+  const nav2 = new THREE.Mesh(new THREE.SphereGeometry(0.1, 8, 8), greenMat);
+  nav2.position.set(-0.8, 0, 0.5);
+  const nav3 = new THREE.Mesh(new THREE.SphereGeometry(0.1, 8, 8), whiteMat);
+  nav3.position.set(0, -1, 1);
+  group.add(nav1, nav2, nav3);
+  // Sensor arrays
+  const sensorMat = new THREE.MeshStandardMaterial({ color: 0x444, metalness: 0.9, roughness: 0.2 });
+  for (let i = 0; i < 3; i++) {
+    const s = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.2, 0.1), sensorMat);
+    s.position.set(-1 + i * 0.5, 0.5, 1);
+    group.add(s);
+  }
+  // Engine exhaust plume (sprite)
+  const plumeTex = makeGlowTexture();
+  const plumeMat = new THREE.SpriteMaterial({ map: plumeTex, blending: THREE.AdditiveBlending, transparent: true, opacity: 0.8 });
+  const plume = new THREE.Sprite(plumeMat);
+  plume.scale.set(2, 2, 1);
+  plume.position.set(0, -4, 0);
+  group.add(plume);
+  scene.add(group);
+  return group;
+}
+
+// ---------- Star System ----------
+function createStarSystem() {
+  // Star
+  const starGeo = new THREE.SphereGeometry(50, 32, 32);
+  const starMat = new THREE.MeshBasicMaterial({ color: 0xffff88 });
+  star = new THREE.Mesh(starGeo, starMat);
+  scene.add(star);
+  // Corona glow
+  const coronaTex = makeGlowTexture();
+  const corona = new THREE.Sprite(new THREE.SpriteMaterial({ map: coronaTex, blending: THREE.AdditiveBlending }));
+  corona.scale.set(500, 500, 1);
+  corona.position.set(0,0,0);
+  scene.add(corona);
+  // Lens flare (sprite)
+  const flareTex = createColorTexture('rgba(255,255,255,0.8)', 0.1, 0.4);
+  const flare = new THREE.Sprite(new THREE.SpriteMaterial({ map: flareTex }));
+  flare.position.set(0,0,100);
+  flare.scale.set(200, 200, 1);
+  scene.add(flare);
+  // Planet
+  const planetGeo = new THREE.SphereGeometry(30, 32, 32);
+  const planetMat = new THREE.MeshStandardMaterial({ color: 0x5588aa, roughness: 0.9 });
+  planet = new THREE.Mesh(planetGeo, planetMat);
+  planet.position.set(0, 0, -100);
+  scene.add(planet);
+  // Atmosphere glow
+  const atmoTex = createColorTexture('rgba(100,150,255,0.5)', 0.1, 0.5);
+  const atmo = new THREE.Sprite(new THREE.SpriteMaterial({ map: atmoTex, transparent: true, blending: THREE.AdditiveBlending }));
+  atmo.scale.set(60, 60, 1);
+  atmo.position.copy(planet.position);
+  atmo.position.z -= 30;
+  scene.add(atmo);
+  // Clouds (simple sphere with transparent texture)
+  const cloudTex = createColorTexture('rgba(255,255,255,0.2)', 0.1, 0.5);
+  const cloudMat = new THREE.MeshBasicMaterial({ map: cloudTex, transparent: true, opacity: 0.3 });
+  const clouds = new THREE.Mesh(new THREE.SphereGeometry(35, 16, 16), cloudMat);
+  clouds.position.copy(planet.position);
+  scene.add(clouds);
+  // Moon
+  const moonGeo = new THREE.SphereGeometry(10, 16, 16);
+  const moonMat = new THREE.MeshStandardMaterial({ color: 0xcccccc });
+  moon = new THREE.Mesh(moonGeo, moonMat);
+  moon.position.set(50, 0, -150);
+  scene.add(moon);
+}
+
+// ---------- Journey & Camera ----------
+const cinematicPath = [
+  { pos: new THREE.Vector3(0, 0, 20), target: new THREE.Vector3(0, 0, 0), fov: 60 },
+  { pos: new THREE.Vector3(0, 0, 50), target: new THREE.Vector3(0, 0, 0), fov: 60 },
+  { pos: new THREE.Vector3(0, 0, 100), target: new THREE.Vector3(0, 0, 0), fov: 120 },
+  { pos: new THREE.Vector3(0, 500, 500), target: new THREE.Vector3(0, 0, 0), fov: 80 },
+  { pos: new THREE.Vector3(0, 0, 2000), target: new THREE.Vector3(0, 0, 0), fov: 70 },
+  { pos: new THREE.Vector3(0, 0, 5000), target: new THREE.Vector3(100, 0, 0), fov: 60 }
+];
+let pathIndex = 0;
+let pathTime = 0;
+function updateCinematicCamera(dt) {
+  const duration = 8; // per segment
+  pathTime += dt;
+  if (pathTime > duration) { pathTime -= duration; pathIndex++; if (pathIndex >= cinematicPath.length) pathIndex = 0; }
+  const key = cinematicPath[pathIndex];
+  const t = pathTime / duration;
+  camera.position.lerpVectors(key.pos, camera.position, t); // simplistic
+  // Actually lerp from previous to current
+  // We'll do simple: set position to key.pos
+  camera.position.copy(key.pos);
+  camera.lookAt(key.target);
+  camera.fov = key.fov;
+  camera.updateProjectionMatrix();
+}
+
+function updateChaseCamera(dt) {
+  if (ship) {
+    camera.position.copy(ship.position).add(new THREE.Vector3(0, 5, 10));
+    camera.lookAt(ship.position);
+  }
+}
+function updateCockpitCamera() {
+  if (ship) {
+    camera.position.copy(ship.position).add(new THREE.Vector3(0, 0, 2));
+    camera.lookAt(ship.position);
+  }
+}
+function updateGalaxyMapCamera(dt) {
+  // Free orbit of galaxy
+  camera.position.set(Math.cos(journeyTime) * 1000, Math.sin(journeyTime) * 500, 1000);
+  camera.lookAt(0, 0, 0);
+}
+
+// ---------- Main Loop ----------
+let clock = new THREE.Clock();
+let lastTime = 0;
+function animate() {
+  requestAnimationFrame(animate);
+  const now = performance.now();
+  if (!lastTime) lastTime = now;
+  const dt = Math.min((now - lastTime) / 1000, 0.1);
+  lastTime = now;
+  if (!isPaused) {
+    journeyTime += dt;
+    // Update phases
+    if (phase >= phaseDurations.length) phase = 0;
+    else if (journeyTime > phase * 1000) {
+      // switch phase based on cumulative
+    }
+    // Simple phase advancement
+    let elapsed = 0;
+    for (let i = 0; i < phaseDurations.length; i++) {
+      if (journeyTime < elapsed + phaseDurations[i]) { phase = i; break; }
+      elapsed += phaseDurations[i];
+    }
+    // Update ship position based on phase (very simplified)
+    if (ship) {
+      // Move ship along path
+      // We'll just set ship position to a point based on phase
+      switch (phase) {
+        case 0: ship.position.set(0, 0, -100); break;
+        case 1: ship.position.set(0, 0, 0); break;
+        case 2: ship.position.set(0, 0, 0); break;
+        case 3: ship.position.set(0, 0, 0); break;
+        case 4: ship.position.set(0, 0, 0); break;
+        case 5: ship.position.set(0, 0, 0); break;
+      }
+    }
+    // Update HUD
+    document.getElementById('region').textContent = 'Perseus Arm';
+    document.getElementById('dist').textContent = '0 ly';
+    document.getElementById('speed').textContent = '0 km/s';
+    document.getElementById('eta').textContent = '--';
+  }
+  // Camera mode
+  if (mode === 'cinematic') {
+    updateCinematicCamera(dt);
+  } else if (mode === 'chase') {
+    updateChaseCamera(dt);
+  } else if (mode === 'cockpit') {
+    updateCockpitCamera();
+  } else if (mode === 'galaxymap') {
+    updateGalaxyMapCamera(dt);
+  }
+  // Controls damping
+  controls.update();
+  // Render
+  if (composer) {
+    composer.render();
+  } else {
+    renderer.render(scene, camera);
+  }
+}
+init();
+</script>
+</body>
+</html>
