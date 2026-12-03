@@ -20,6 +20,7 @@
   canvas { display: block; width: 100% !important; height: 100% !important; }
   #hud {
     position: fixed; left: 18px; top: 18px; z-index: 100;
+    width: min(230px, calc(100% - 36px));
     background: rgba(8, 10, 18, 0.86); border: 1px solid rgba(255,255,255,0.07);
     border-radius: 10px; padding: 16px 18px; backdrop-filter: blur(10px);
     box-shadow: 0 8px 32px rgba(0,0,0,0.45);
@@ -142,8 +143,8 @@ scene.background = new THREE.Color(0x0a0c12);
 scene.fog = new THREE.FogExp2(0x0a0c12, 0.014);
 
 const camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.01, 300);
-const TARGET = new THREE.Vector3(0, 0.02, 0);
-camera.position.set(20, 12, 24);
+const TARGET = new THREE.Vector3(0, 3.5, 0);
+camera.position.set(15, 11, 18);
 
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.target.copy(TARGET);
@@ -513,15 +514,27 @@ function createVoxelGroup(worldSize = 64) {
     thickLine(fx2, 5.5 + 1.6 + 0.3 + t * 0.1, fz, 0.02, 0.02, 0.15, 0xE8B86D, 1, 1);
   }
 
-  // Store pagoda voxels
+  // Batch the snapped pagoda voxels by material and skip overlapping copies.
+  const positionsByMaterial = new Map();
+  const occupied = new Set();
   for (const v of pagodaVoxels) {
-    const m = pvMat(v.x % 3 === 0 ? 0xC73E1D : (v.z % 3 === 0 ? 0x40916C : 0x4A2C1A));
-    const mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), m);
-    mesh.position.copy(v);
+    const key = `${v.x},${v.y},${v.z}`;
+    if (occupied.has(key)) continue;
+    occupied.add(key);
+    const color = v.x % 3 === 0 ? 0xC73E1D : (v.z % 3 === 0 ? 0x40916C : 0x4A2C1A);
+    if (!positionsByMaterial.has(color)) positionsByMaterial.set(color, []);
+    positionsByMaterial.get(color).push(v);
+  }
+  const voxelGeometry = new THREE.BoxGeometry(1, 1, 1);
+  const matrix = new THREE.Matrix4();
+  for (const [color, positions] of positionsByMaterial) {
+    const mesh = new THREE.InstancedMesh(voxelGeometry, pvMat(color), positions.length);
+    positions.forEach((v, i) => mesh.setMatrixAt(i, matrix.makeTranslation(v.x, v.y, v.z)));
+    mesh.instanceMatrix.needsUpdate = true;
     mesh.castShadow = true;
     mesh.receiveShadow = true;
     group.add(mesh);
-    voxelCount++;
+    voxelCount += positions.length;
   }
 
   // ---- Trees (8, exactly) ----
@@ -892,43 +905,9 @@ function createVoxelGroup(worldSize = 64) {
 }
 
 // ───────────────────────────── BUILD ALL ─────────────────────────────
-const pagodaResult = createVoxelGroup(64);
+let pagodaResult = createVoxelGroup(64);
 scene.add(pagodaResult.group);
-const allMaterials = pagodaResult.materials;
-const allMeshes = pagodaResult.group.children;
-
-// Light shading per material index (voxel AO-ish)
-for (let i = 0; i < allMeshes.length; i++) {
-  const mesh = allMeshes[i];
-  if (!mesh.isMesh || !mesh.material || !mesh.material.color) continue;
-  const idx = Math.floor(i % 9);
-  const light = 0.7 + 0.3 * Math.sin(i * 0.7);
-  mesh.material = new THREE.MeshStandardMaterial({
-    color: mesh.material.color,
-    roughness: 0.55,
-    metalness: 0.05,
-    flatShading: true,
-    emissive: mesh.material.emissive,
-    emissiveIntensity: 0,
-  });
-  mesh.userData.light = light;
-  mesh.userData.pagoda = idx < 9;
-}
-
-// Merge all meshes into single draw calls is not possible with differing materials;
-// keep InstancedMesh approach next to simple meshes.
-
-// For true InstancedMesh grouping, re-render pagoda voxels into instances
-const pagodaInstances = new Map();
-for (let i = 0; i < allMeshes.length; i++) {
-  const mesh = allMeshes[i];
-  if (mesh.material && mesh.material.color) {
-    const key = mesh.material.color.getHexString();
-    if (!pagodaInstances.has(key)) pagodaInstances.set(key, []);
-    pagodaInstances.get(key).push(mesh);
-  }
-}
-console.log('Pagoda voxel meshes:', allMeshes.length);
+let allMeshes = pagodaResult.group.children;
 
 // ───────────────────────────── LIGHTING ─────────────────────────────
 scene.add(new THREE.HemisphereLight(0x87CEEB, 0x3a1a0a, 0.6));
@@ -1020,9 +999,10 @@ koi2.position.set(0.5, 0.4, -2.8);
 koiGroup2.add(koi2);
 
 const petals = [];
+const petalMaterials = allMeshes.filter(mesh => mesh.isMesh).map(mesh => mesh.material);
 for (let i = 0; i < 60; i++) {
-  const m = allMeshes.find(m => m.userData?.light !== undefined) || allMeshes[i % allMeshes.length];
-  const p = new THREE.Mesh(new THREE.SphereGeometry(0.015, 3, 3), allMeshes[i % allMeshes.length].material);
+  const material = petalMaterials[i % petalMaterials.length].clone();
+  const p = new THREE.Mesh(new THREE.SphereGeometry(0.015, 3, 3), material);
   p.position.set((Math.random() - 0.5) * 10, 2 + Math.random() * 3, (Math.random() - 0.5) * 8);
   p.userData = {
     vy: (Math.random() - 0.5) * 0.5,
@@ -1041,31 +1021,22 @@ let lastTime = performance.now();
 let frameCount = 0;
 let fpsTime = 0;
 let frameTimer = 0;
-const voxelCountDisplay = voxelCountEl;
-let computedVoxelCount = 0;
-
 function rebuildVoxels() {
-  // Dispose old meshes
-  for (let i = 0; i < allMeshes.length; i++) {
-    const m = allMeshes[i];
-    if (m.parent) m.parent.remove(m);
-    if (m.geometry) m.geometry.dispose();
-    if (m.material) m.material.dispose();
-    m.geometry = null;
-    m.material = null;
-  }
-  const result = createVoxelGroup(64);
-  allMaterials = result.materials;
-  allMeshes = result.group.children;
-  voxelsEl.textContent = result.voxelCount;
-  // Recompute pagoda floor count
-  let floors = 0;
-  for (let i = 0; i < allMeshes.length; i++) {
-    const m = allMeshes[i];
-    if (m.userData?.pagoda) floors++;
-  }
-  floorCountEl.textContent = floors;
-  console.log('Rebuilt scene with', allMeshes.length, 'meshes');
+  const next = createVoxelGroup(64);
+  const geometries = new Set();
+  const materials = new Set();
+  scene.remove(pagodaResult.group);
+  pagodaResult.group.traverse(mesh => {
+    if (!mesh.isMesh) return;
+    if (mesh.isInstancedMesh) mesh.dispose();
+    geometries.add(mesh.geometry);
+    materials.add(mesh.material);
+  });
+  geometries.forEach(geometry => geometry.dispose());
+  materials.forEach(material => material.dispose());
+  pagodaResult = next;
+  allMeshes = next.group.children;
+  scene.add(next.group);
 }
 
 function updateScene(time) {
@@ -1082,17 +1053,18 @@ function updateScene(time) {
   skyMat.uniforms.uSun.value.copy(sun);
 
   // Night: sky darker, more blue; Day: warmer
-  const dayFrac = state.daylight;
+  const sunHeight = Math.sin((t - 0.25) * Math.PI * 2);
+  const dayFrac = state.daylight * THREE.MathUtils.smoothstep(sunHeight, -0.15, 0.7);
   const nightScale = 1 - dayFrac;
-  skyMat.uniforms.uTop.value.multiplyScalar(Math.max(0.1, nightScale * 0.4));
-  skyMat.uniforms.uMid.value.multiplyScalar(Math.max(0.2, nightScale * 0.5));
-  skyMat.uniforms.uBot.value.multiplyScalar(Math.max(0.8, 1 - dayFrac * 0.6));
+  skyMat.uniforms.uTop.value.lerp(new THREE.Color(0x87BFE0), dayFrac);
+  skyMat.uniforms.uMid.value.lerp(new THREE.Color(0xA6C8DF), dayFrac);
+  skyMat.uniforms.uBot.value.lerp(new THREE.Color(0xD6DDDE), dayFrac);
 
   // Sun orbit
   const sunAngle = t * Math.PI * 2;
   sunPos.position.set(
     Math.cos(sunAngle) * 30,
-    4 + Math.sin(t * Math.PI * 2) * 2,
+    8 + Math.max(0, sunHeight) * 21,
     Math.sin(sunAngle * 0.7) * 14
   );
   sunLight.position.copy(sunPos.position);
@@ -1109,8 +1081,7 @@ function updateScene(time) {
     sunColor.setHSL(0.05, 0.9, 0.7 + nightScale * 0.2);
   }
   sunLight.color.copy(sunColor);
-  sunLight.intensity = 0.2 + 1.4 * Math.max(0, Math.sin((t - 0.25) * Math.PI * 2));
-  sunLight.intensity = Math.max(0.05, sunLight.intensity);
+  sunLight.intensity = 0.2 + 2.4 * dayFrac;
 
   // Hemisphere light
   const hemi = scene.children.find(c => c instanceof THREE.HemisphereLight);
@@ -1121,7 +1092,7 @@ function updateScene(time) {
     scol.setHSL(0.05, 0.9, 0.1 + nightScale * 0.4);
     hemi.color.copy(hcol);
     hemi.groundColor.copy(scol);
-    hemi.intensity = 0.2 + 0.8 * dayFrac;
+    hemi.intensity = 0.25 + 1.7 * dayFrac;
   }
 
   // Lanterns: glow at dusk/night
@@ -1201,7 +1172,7 @@ function updateScene(time) {
     frameCount = 0;
     frameTimer = 0;
   }
-  voxelCountEl.textContent = allMeshes.length;
+  voxelCountEl.textContent = pagodaResult.voxelCount;
   floorCountEl.textContent = 5; // pagoda floors
   const clockHour = ((t * 24) % 24);
   timeTextEl.textContent = clockHour < 6 ? 'Night' : (clockHour < 9 ? 'Dawn' : (clockHour < 15 ? 'Day' : (clockHour < 18 ? 'Dusk' : 'Night')));
@@ -1258,6 +1229,7 @@ function resize() {
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
 }
+resize();
 window.addEventListener('resize', resize);
 
 // ───────────────────────────── UI BINDINGS ─────────────────────────────
@@ -1295,7 +1267,7 @@ btnSun.addEventListener('click', () => {
 });
 btnRebuild.addEventListener('click', rebuildVoxels);
 btnReset.addEventListener('click', () => {
-  camera.position.set(20, 12, 24);
+  camera.position.set(15, 11, 18);
   controls.target.copy(TARGET);
   controls.update();
 });
@@ -1310,7 +1282,7 @@ btnSun.addEventListener('click', () => {
 
 // ───────────────────────────── SELF-REPORTING ─────────────────────────────
 window.__VOXEL__ = {
-  voxelCount: () => allMeshes.length,
+  voxelCount: () => pagodaResult.voxelCount,
   fps: () => fpsEl.textContent,
   pagodaFloors: () => 5,
   timeOfDay: () => state.time,
@@ -1321,7 +1293,7 @@ function animate(now) {
   requestAnimationFrame(animate);
   const dt = Math.min((now - lastTime) / 1000, 0.05);
   lastTime = now;
-  state.time = (state.time + dt) % 1;
+  state.time = (state.time + dt / TOTAL_TIME) % 1;
   updateScene(now / 1000);
   if (state.rotationSpeed > 0) {
     controls.target.x += Math.sin(state.rotationSpeed * now * 0.01) * 0.001;
