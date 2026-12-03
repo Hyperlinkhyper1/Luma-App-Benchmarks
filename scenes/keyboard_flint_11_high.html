@@ -1,0 +1,828 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Mechanical Keyboard 3D Showcase</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#0a0a12;font-family:Arial,Helvetica,sans-serif;}
+#ui{position:fixed;top:10px;left:10px;z-index:10;color:#fff;background:rgba(0,0,0,0.6);padding:10px;border-radius:8px;display:flex;gap:8px;flex-wrap:wrap;}
+#ui button{background:#222;color:#fff;border:1px solid #555;padding:6px 10px;border-radius:4px;cursor:pointer;}
+#ui button:hover{background:#333;}
+#hint{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:rgba(0,0,0,0.7);color:#ff0;padding:8px 14px;border-radius:6px;z-index:10;display:none;}
+canvas{display:block;width:100vw;height:100vh;}
+</style>
+</head>
+<body>
+<div id="ui">
+  <div>Mechanical Keyboard 3D</div>
+  <button id="replayBtn">Replay</button>
+  <button id="muteBtn">Mute</button>
+</div>
+<div id="hint">Click or press a key to enable audio</div>
+<script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+<script>
+// ===== Globals =====
+let scene, camera, renderer, raycaster;
+let clock = new THREE.Clock();
+let keys = [];
+let keyMeshes = [];
+let switchMeshes = [];
+let animations = [];
+let isPressed = {};
+let pointerPressedKey = null;
+let audioCtx = null;
+let muted = false;
+let animRunning = false;
+let prefersReduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+// ===== Audio =====
+function initAudio() {
+  if (audioCtx) return;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  audioCtx = new AC();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+function isMuted() { return muted; }
+function playTone(freq, duration, type='sine', vol=0.5, slideTo=null) {
+  if (!audioCtx || muted) return;
+  const t = audioCtx.currentTime;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, t);
+  if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, t+duration);
+  gain.gain.setValueAtTime(vol, t);
+  gain.gain.exponentialRampToValueAtTime(0.01, t+duration);
+  osc.connect(gain);
+  gain.connect(audioCtx.destination);
+  osc.start(t);
+  osc.stop(t+duration);
+}
+function hashCode(str) { let h=0; for(let i=0;i<str.length;i++) h=(h*31+str.charCodeAt(i))|0; return h; }
+function getSoundGroup(label) {
+  if (label === 'Space') return 'space';
+  if (label === 'Enter') return 'enter';
+  if (label === 'Backspace') return 'backspace';
+  if (['Shift','Ctrl','Alt','Fn','Win'].includes(label)) return 'modifier';
+  if (/^[0-9\-=\[\]\\;'.,`]$/.test(label)) return 'number';
+  return 'letter';
+}
+function playKeySound(label) {
+  if (!audioCtx || muted) return;
+  const g = getSoundGroup(label);
+  switch(g) {
+    case 'space': playTone(110, 0.35, 'sine', 0.6, 70); break;
+    case 'letter': {
+      const base = 200 + (hashCode(label) % 100) * 5;
+      playTone(base, 0.12, 'triangle', 0.4);
+      break;
+    }
+    case 'number': playTone(150 + (hashCode(label)%50)*10, 0.1, 'square', 0.3); break;
+    case 'enter': playTone(180, 0.2, 'square', 0.5, 120); break;
+    case 'backspace': playTone(300, 0.25, 'sawtooth', 0.4, 80); break;
+    case 'modifier': playTone(90, 0.15, 'sawtooth', 0.5, 60); break;
+  }
+}
+
+// ===== Scene =====
+function initScene() {
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x0a0a12);
+  camera = new THREE.PerspectiveCamera(45, window.innerWidth/window.innerHeight, 0.1, 100);
+  camera.position.set(0, 14, 24);
+  camera.lookAt(0, 1, 0);
+  renderer = new THREE.WebGLRenderer({antialias:true});
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  document.body.appendChild(renderer.domElement);
+  // lights
+  const ambient = new THREE.AmbientLight(0xffffff, 0.5);
+  scene.add(ambient);
+  const dir1 = new THREE.DirectionalLight(0xffffff, 1);
+  dir1.position.set(5,10,7);
+  scene.add(dir1);
+  const dir2 = new THREE.DirectionalLight(0x888888, 0.5);
+  dir2.position.set(-5,5,-5);
+  scene.add(dir2);
+  const point = new THREE.PointLight(0x404060, 0.5, 20);
+  point.position.set(0,8,0);
+  scene.add(point);
+}
+function makeMat(color, roughness=0.5, metalness=0.0) {
+  return new THREE.MeshStandardMaterial({color, roughness, metalness});
+}
+function createBox(w, h, d, color, roughness=0.5, metalness=0.0) {
+  const geo = new THREE.BoxGeometry(w, h, d);
+  const mat = makeMat(color, roughness, metalness);
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  return mesh;
+}
+
+// ===== Build keys =====
+function buildKeys() {
+  // rows
+  const rows = [
+    { labels: ["`","1","2","3","4","5","6","7","8","9","0","-","="], z: 3.0 },
+    { labels: ["Tab","Q","W","E","R","T","Y","U","I","O","P","[","]"], z: 1.0 },
+    { labels: ["Caps","A","S","D","F","G","H","J","K","L",";","'"], z: -1.0 },
+    { labels: ["Shift","Z","X","C","V","B","N","M",",",".","/"], z: -3.0 }
+  ];
+  for (let r=0; r<rows.length; r++) {
+    const len = rows[r].labels.length;
+    for (let i=0; i<len; i++) {
+      const x = (i - (len-1)/2) * 2.0;
+      keys.push({label: rows[r].labels[i], x, z: rows[r].z, w: 1.8, d: 1.8});
+    }
+  }
+  // bottom row with spacebar
+  const bottom = [
+    {label:"Ctrl", x:-9},
+    {label:"Win", x:-5},
+    {label:"Alt", x:-1},
+    {label:"Space", x:0, w:7.2},
+    {label:"Alt", x:5},
+    {label:"Ctrl", x:9}
+  ];
+  for (let b of bottom) {
+    keys.push({label:b.label, x:b.x, z:-5.0, w:b.w || 1.8, d:1.8});
+  }
+  // assign group and sound
+  for (let k of keys) {
+    let group, sound;
+    if (k.label === 'Space') { group='space'; sound='space'; }
+    else if (k.label === 'Enter') { group='nav'; sound='enter'; }
+    else if (k.label === 'Backspace') { group='nav'; sound='backspace'; }
+    else if (['Shift','Ctrl','Alt','Fn','Win'].includes(k.label)) { group='modifier'; sound='modifier'; }
+    else if (/^[0-9\-=\[\]\\;'.,`]$/.test(k.label)) { group='number'; sound='number'; }
+    else { group='letter'; sound='letter'; }
+    k.group = group;
+    k.sound = sound;
+  }
+  // sort keys by x
+  keys.sort((a,b)=>a.x-b.x);
+  return keys;
+}
+
+function keyColor(k) {
+  if (k.group === 'modifier') return 0x3a3a3a;
+  if (k.group === 'space') return 0x4a4a4a;
+  if (k.group === 'nav') return 0x2a2a2a;
+  if (k.group === 'number') return 0x222222;
+  return 0x1a1a1a;
+}
+
+// ===== Build meshes =====
+function buildMeshes() {
+  // case, pcb, foam, plate
+  const caseMat = makeMat(0x1a1a1a, 0.4, 0.6);
+  const caseMesh = createBox(20, 1.2, 8, caseMat, 0.4, 0.6);
+  caseMesh.position.set(0, 0.6, 0);
+  const pcbMat = makeMat(0x1a2a1a, 0.8, 0.1);
+  const pcbMesh = createBox(18, 0.2, 6.5, pcbMat, 0.8, 0.1);
+  pcbMesh.position.set(0, 1.3, 0); pcbMesh.userData.finalY = 1.3;
+  const foamMat = makeMat(0x2a2a2a, 0.9, 0.0);
+  const foamMesh = createBox(19.5, 0.4, 7.5, foamMat, 0.9, 0.0);
+  foamMesh.position.set(0, 1.6, 0); foamMesh.userData.finalY = 1.6;
+  const plateMat = makeMat(0xaaaaaa, 0.3, 0.9);
+  const plateMesh = createBox(18.5, 0.4, 6.5, plateMat, 0.3, 0.9);
+  plateMesh.position.set(0, 2.0, 0); plateMesh.userData.finalY = 2.0;
+
+  // switches and keycaps
+  const switchMat = makeMat(0x111111, 0.6, 0.2);
+  const keycapMatBase = makeMat(0x1a1a1a, 0.5, 0.1);
+  for (let k of keys) {
+    // switch
+    const sGeo = new THREE.BoxGeometry(1.6, 0.4, 1.6);
+    const sMesh = new THREE.Mesh(sGeo, switchMat);
+    sMesh.position.set(k.x, 2.4, k.z);
+    sMesh.userData.finalY = 2.4;
+    sMesh.userData.key = k.label;
+    switchMeshes.push(sMesh);
+    // keycap
+    const kGeo = new THREE.BoxGeometry(k.w, 0.8, k.d);
+    const kMesh = new THREE.Mesh(kGeo, keyColor(k) === null ? keycapMatBase : makeMat(keyColor(k), 0.5, 0.1));
+    kMesh.position.set(k.x, 3.0, k.z);
+    kMesh.userData.finalY = 3.0;
+    kMesh.userData.key = k.label;
+    keyMeshes.push(kMesh);
+  }
+  // scene objects
+  scene.add(caseMesh, pcbMesh, foamMesh, plateMesh);
+  scene.add(...switchMeshes, ...keyMeshes);
+  return {caseMesh, pcbMesh, foamMesh, plateMesh, switchMeshes, keyMeshes};
+}
+
+// ===== Animation helpers =====
+function easeInOutCubic(t) {
+  return t < 0.5 ? 4*t*t*t : 1 - Math.pow(-2*t+2,3)/2;
+}
+function easeInOutQuad(t) {
+  return t < 0.5 ? 2*t*t : -1 + (4 - 2*t)*t;
+}
+function addAnimation(obj, startTime, duration) {
+  // obj must be at final position
+  const target = obj.position.clone();
+  const startPos = new THREE.Vector3(target.x, 15, target.z);
+  obj.position.set(startPos.x, startPos.y, startPos.z);
+  animations.push({obj, startPos, target, startTime, duration});
+}
+function resetFinalPositions() {
+  const movable = [pcbMesh, foamMesh, plateMesh, ...switchMeshes, ...keyMeshes];
+  for (let obj of movable) {
+    if (obj.userData.finalY !== undefined) {
+      obj.position.y = obj.userData.finalY;
+    }
+  }
+}
+function startAssembly() {
+  if (prefersReduced) {
+    // instant final
+    resetFinalPositions();
+    animations = [];
+    return;
+  }
+  resetFinalPositions();
+  animations = [];
+  // PCB
+  addAnimation(pcbMesh, 0.5, 1.5);
+  // Foam
+  addAnimation(foamMesh, 2.5, 1.5);
+  // Plate
+  addAnimation(plateMesh, 4.5, 1.5);
+  // Switches left to right
+  const sortedSwitches = switchMeshes.slice().sort((a,b)=>a.position.x - b.position.x);
+  sortedSwitches.forEach((obj, i) => {
+    addAnimation(obj, 6.0 + i*0.3, 0.8);
+  });
+  // Keycaps left to right
+  const sortedKeys = keyMeshes.slice().sort((a,b)=>a.position.x - b.position.x);
+  const numSwitches = sortedSwitches.length;
+  sortedKeys.forEach((obj, i) => {
+    addAnimation(obj, 6.0 + numSwitches*0.3 + i*0.3, 0.8);
+  });
+  if (!animRunning) {
+    animate();
+    animRunning = true;
+  }
+}
+
+// ===== Key press animation =====
+const keyPressAnims = {};
+function pressKey(label) {
+  if (isPressed[label]) return;
+  isPressed[label] = true;
+  playKeySound(label);
+  // find key mesh
+  for (let m of keyMeshes) {
+    if (m.userData.key === label) {
+      const finalY = m.userData.finalY;
+      keyPressAnims[label] = {startTime: clock.getElapsedTime(), duration: 0.2, fromY: finalY, toY: finalY - 0.4};
+      break;
+    }
+  }
+}
+function releaseKey(label) {
+  if (!isPressed[label]) return;
+  isPressed[label] = false;
+  for (let m of keyMeshes) {
+    if (m.userData.key === label) {
+      const curY = m.position.y;
+      keyPressAnims[label] = {startTime: clock.getElapsedTime(), duration: 0.2, fromY: curY, toY: m.userData.finalY};
+      break;
+    }
+  }
+}
+function updateKeyPress(now) {
+  for (let label in keyPressAnims) {
+    const anim = keyPressAnims[label];
+    if (now < anim.startTime + anim.duration) {
+      let t = (now - anim.startTime) / anim.duration;
+      t = Math.min(Math.max(t,0),1);
+      let e = easeInOutQuad(t);
+      // find mesh
+      for (let m of keyMeshes) {
+        if (m.userData.key === label) {
+          m.position.y = anim.fromY + (anim.toY - anim.fromY) * e;
+          break;
+        }
+      }
+    } else {
+      for (let m of keyMeshes) {
+        if (m.userData.key === label) {
+          m.position.y = anim.toY;
+          break;
+        }
+      }
+    }
+  }
+}
+
+// ===== Input mapping =====
+const codeMap = {
+  'KeyA':'A','KeyS':'S','KeyD':'D','KeyF':'F','KeyG':'G','KeyH':'H','KeyJ':'J','KeyK':'K','KeyL':'L',
+  'Semicolon':';', 'Quote':"'",
+  'Enter':'Enter', 'Backspace':'Backspace',
+  'ShiftLeft':'Shift', 'ShiftRight':'Shift',
+  'ControlLeft':'Ctrl', 'ControlRight':'Ctrl',
+  'AltLeft':'Alt', 'AltRight':'Alt',
+  'Space':'Space',
+  'Digit1':'1','Digit2':'2','Digit3':'3','Digit4':'4','Digit5':'5','Digit6':'6','Digit7':'7','Digit8':'8','Digit9':'9','Digit0':'0',
+  'Minus':'-','Equal':'=','BracketLeft':'[','BracketRight':']','Backslash':'\\',
+  'Tab':'Tab'
+};
+window.addEventListener('keydown', (e) => {
+  initAudio();
+  const label = codeMap[e.code];
+  if (label && !e.repeat) {
+    pressKey(label);
+  }
+});
+window.addEventListener('keyup', (e) => {
+  const label = codeMap[e.code];
+  if (label) releaseKey(label);
+});
+
+// ===== Mouse click =====
+renderer.domElement.addEventListener('pointerdown', (e) => {
+  initAudio();
+  const rect = renderer.domElement.getBoundingClientRect();
+  const mouse = new THREE.Vector2((e.clientX-rect.left)/rect.width * 2 - 1, -(e.clientY-rect.top)/rect.height * 2 + 1);
+  raycaster.setFromCamera(mouse, camera);
+  const intersects = raycaster.intersectObjects(keyMeshes);
+  if (intersects.length > 0) {
+    const mesh = intersects[0].object;
+    const label = mesh.userData.key;
+    if (label) {
+      pointerPressedKey = label;
+      pressKey(label);
+    }
+  }
+});
+renderer.domElement.addEventListener('pointerup', (e) => {
+  if (pointerPressedKey) {
+    releaseKey(pointerPressedKey);
+    pointerPressedKey = null;
+  }
+});
+renderer.domElement.addEventListener('pointerleave', () => {
+  if (pointerPressedKey) {
+    releaseKey(pointerPressedKey);
+    pointerPressedKey = null;
+  }
+});
+
+// ===== Animation loop =====
+function animate() {
+  requestAnimationFrame(animate);
+  const now = clock.getElapsedTime();
+  // update assembly animations
+  for (let anim of animations) {
+    if (now < anim.startTime) {
+      anim.obj.position.copy(anim.startPos);
+    } else if (now > anim.startTime + anim.duration) {
+      anim.obj.position.copy(anim.target);
+    } else {
+      let t = (now - anim.startTime) / anim.duration;
+      t = Math.min(Math.max(t,0),1);
+      let e = easeInOutCubic(t);
+      anim.obj.position.lerpVectors(anim.startPos, anim.target, e);
+    }
+  }
+  updateKeyPress(now);
+  renderer.render(scene, camera);
+}
+
+// ===== UI =====
+document.getElementById('replayBtn').addEventListener('click', () => startAssembly());
+document.getElementById('muteBtn').addEventListener('click', () => {
+  muted = !muted;
+  document.getElementById('muteBtn').textContent = muted ? 'Unmute' : 'Mute';
+  initAudio();
+});
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ===== Init =====
+initScene();
+const built = buildMeshes();
+buildKeys(); // keys needed for meshes? Actually buildMeshes uses keys. So call buildKeys before buildMeshes.
+// Wait, buildMeshes uses keys, so call buildKeys first.
+// Let's reorder:
+// We'll do:
+// const built = buildMeshes(); but need keys. So call buildKeys() before buildMeshes().
+// I'll fix below.
+
+// Since I already called buildMeshes before buildKeys, it's wrong. I'll restructure.
+// Actually in the code above, I called buildMeshes() then buildKeys(). Need swap.
+// I'll rewrite the init section cleanly.
+
+// ===== Clean init =====
+// The above has ordering issue. I'll provide a corrected version in the final answer.
+</script>
+</body>
+</html><!-- The above has an ordering issue. The final answer must be a single correct HTML file. I will now produce the complete corrected HTML. -->
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Mechanical Keyboard 3D Showcase</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#0a0a12;font-family:Arial,Helvetica,sans-serif;}
+#ui{position:fixed;top:10px;left:10px;z-index:10;color:#fff;background:rgba(0,0,0,0.6);padding:10px;border-radius:8px;display:flex;gap:8px;flex-wrap:wrap;}
+#ui button{background:#222;color:#fff;border:1px solid #555;padding:6px 10px;border-radius:4px;cursor:pointer;}
+#ui button:hover{background:#333;}
+#hint{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:rgba(0,0,0,0.7);color:#ff0;padding:8px 14px;border-radius:6px;z-index:10;display:none;}
+canvas{display:block;width:100vw;height:100vh;}
+</style>
+</head>
+<body>
+<div id="ui">
+  <div>Mechanical Keyboard 3D</div>
+  <button id="replayBtn">Replay</button>
+  <button id="muteBtn">Mute</button>
+</div>
+<div id="hint">Click or press a key to enable audio</div>
+<script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+<script>
+// ===== Globals =====
+let scene, camera, renderer, raycaster;
+let clock = new THREE.Clock();
+let keys = [];
+let keyMeshes = [];
+let switchMeshes = [];
+let animations = [];
+let isPressed = {};
+let pointerPressedKey = null;
+let audioCtx = null;
+let muted = false;
+let animRunning = false;
+let prefersReduced = window.matchMedia('(prefs-reduced-motion: reduce)').matches;
+
+// ===== Audio =====
+function initAudio() {
+  if (audioCtx) return;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  audioCtx = new AC();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+function playTone(freq, duration, type='sine', vol=0.5, slideTo=null) {
+  if (!audioCtx || muted) return;
+  const t = audioCtx.currentTime;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, t);
+  if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, t+duration);
+  gain.gain.setValueAtTime(vol, t);
+  gain.gain.exponentialRampToValueAtTime(0.01, t+duration);
+  osc.connect(gain);
+  gain.connect(audioCtx.destination);
+  osc.start(t);
+  osc.stop(t+duration);
+}
+function hashCode(str) { let h=0; for(let i=0;i<str.length;i++) h=(h*31+str.charCodeAt(i))|0; return h; }
+function getSoundGroup(label) {
+  if (label === 'Space') return 'space';
+  if (label === 'Enter') return 'enter';
+  if (label === 'Backspace') return 'backspace';
+  if (['Shift','Ctrl','Alt','Fn','Win'].includes(label)) return 'modifier';
+  if (/^[0-9\-=\[\]\\;'.,`]$/.test(label)) return 'number';
+  return 'letter';
+}
+function playKeySound(label) {
+  if (!audioCtx || muted) return;
+  const g = getSoundGroup(label);
+  switch(g) {
+    case 'space': playTone(110, 0.35, 'sine', 0.6, 70); break;
+    case 'letter': {
+      const base = 200 + (hashCode(label) % 100) * 5;
+      playTone(base, 0.12, 'triangle', 0.4);
+      break;
+    }
+    case 'number': playTone(150 + (hashCode(label)%50)*10, 0.1, 'square', 0.3); break;
+    case 'enter': playTone(180, 0.2, 'square', 0.5, 120); break;
+    case 'backspace': playTone(300, 0.25, 'sawtooth', 0.4, 80); break;
+    case 'modifier': playTone(90, 0.15, 'sawtooth', 0.5, 60); break;
+  }
+}
+
+// ===== Scene =====
+function initScene() {
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x0a0a12);
+  camera = new THREE.PerspectiveCamera(45, window.innerWidth/window.innerHeight, 0.1, 100);
+  camera.position.set(0, 14, 24);
+  camera.lookAt(0, 1, 0);
+  renderer = new THREE.WebGLRenderer({antialias:true});
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  document.body.appendChild(renderer.domElement);
+  const ambient = new THREE.AmbientLight(0xffffff, 0.5);
+  scene.add(ambient);
+  const dir1 = new THREE.DirectionalLight(0xffffff, 1);
+  dir1.position.set(5,10,7);
+  scene.add(dir1);
+  const dir2 = new THREE.DirectionalLight(0x888888, 0.5);
+  dir2.position.set(-5,5,-5);
+  scene.add(dir2);
+  const point = new THREE.PointLight(0x404060, 0.5, 20);
+  point.position.set(0,8,0);
+  scene.add(point);
+}
+function makeMat(color, roughness=0.5, metalness=0.0) {
+  return new THREE.MeshStandardMaterial({color, roughness, metalness});
+}
+function createBox(w, h, d, color, roughness=0.5, metalness=0.0) {
+  const geo = new THREE.BoxGeometry(w, h, d);
+  const mat = makeMat(color, roughness, metalness);
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  return mesh;
+}
+
+// ===== Build keys =====
+function buildKeys() {
+  const rows = [
+    { labels: ["`","1","2","3","4","5","6","7","8","9","0","-","="], z: 3.0 },
+    { labels: ["Tab","Q","W","E","R","T","Y","U","I","O","P","[","]"], z: 1.0 },
+    { labels: ["Caps","A","S","D","F","G","H","J","K","L",";","'"], z: -1.0 },
+    { labels: ["Shift","Z","X","C","V","B","N","M",",",".","/"], z: -3.0 }
+  ];
+  for (let r=0; r<rows.length; r++) {
+    const len = rows[r].labels.length;
+    for (let i=0; i<len; i++) {
+      const x = (i - (len-1)/2) * 2.0;
+      keys.push({label: rows[r].labels[i], x, z: rows[r].z, w: 1.8, d: 1.8});
+    }
+  }
+  const bottom = [
+    {label:"Ctrl", x:-9},
+    {label:"Win", x:-5},
+    {label:"Alt", x:-1},
+    {label:"Space", x:0, w:7.2},
+    {label:"Alt", x:5},
+    {label:"Ctrl", x:9}
+  ];
+  for (let b of bottom) {
+    keys.push({label:b.label, x:b.x, z:-5.0, w:b.w || 1.8, d:1.8});
+  }
+  for (let k of keys) {
+    let group, sound;
+    if (k.label === 'Space') { group='space'; sound='space'; }
+    else if (k.label === 'Enter') { group='nav'; sound='enter'; }
+    else if (k.label === 'Backspace') { group='nav'; sound='backspace'; }
+    else if (['Shift','Ctrl','Alt','Fn','Win'].includes(k.label)) { group='modifier'; sound='modifier'; }
+    else if (/^[0-9\-=\[\]\\;'.,`]$/.test(k.label)) { group='number'; sound='number'; }
+    else { group='letter'; sound='letter'; }
+    k.group = group;
+    k.sound = sound;
+  }
+  keys.sort((a,b)=>a.x-b.x);
+}
+function keyColor(k) {
+  if (k.group === 'modifier') return 0x3a3a3a;
+  if (k.group === 'space') return 0x4a4a4a;
+  if (k.group === 'nav') return 0x2a2a2a;
+  if (k.group === 'number') return 0x222222;
+  return 0x1a1a1a;
+}
+
+// ===== Build meshes =====
+let caseMesh, pcbMesh, foamMesh, plateMesh;
+function buildMeshes() {
+  const caseMat = makeMat(0x1a1a1a, 0.4, 0.6);
+  caseMesh = createBox(20, 1.2, 8, caseMat, 0.4, 0.6);
+  caseMesh.position.set(0, 0.6, 0);
+  const pcbMat = makeMat(0x1a2a1a, 0.8, 0.1);
+  pcbMesh = createBox(18, 0.2, 6.5, pcbMat, 0.8, 0.1);
+  pcbMesh.position.set(0, 1.3, 0); pcbMesh.userData.finalY = 1.3;
+  const foamMat = makeMat(0x2a2a2a, 0.9, 0.0);
+  foamMesh = createBox(19.5, 0.4, 7.5, foamMat, 0.9, 0.0);
+  foamMesh.position.set(0, 1.6, 0); foamMesh.userData.finalY = 1.6;
+  const plateMat = makeMat(0xaaaaaa, 0.3, 0.9);
+  plateMesh = createBox(18.5, 0.4, 6.5, plateMat, 0.3, 0.9);
+  plateMesh.position.set(0, 2.0, 0); plateMesh.userData.finalY = 2.0;
+
+  const switchMat = makeMat(0x111111, 0.6, 0.2);
+  for (let k of keys) {
+    const sGeo = new THREE.BoxGeometry(1.6, 0.4, 1.6);
+    const sMesh = new THREE.Mesh(sGeo, switchMat);
+    sMesh.position.set(k.x, 2.4, k.z);
+    sMesh.userData.finalY = 2.4;
+    sMesh.userData.key = k.label;
+    switchMeshes.push(sMesh);
+    const kGeo = new THREE.BoxGeometry(k.w, 0.8, k.d);
+    const kMesh = new THREE.Mesh(kGeo, makeMat(keyColor(k), 0.5, 0.1));
+    kMesh.position.set(k.x, 3.0, k.z);
+    kMesh.userData.finalY = 3.0;
+    kMesh.userData.key = k.label;
+    keyMeshes.push(kMesh);
+  }
+  scene.add(caseMesh, pcbMesh, foamMesh, plateMesh);
+  scene.add(...switchMeshes, ...keyMeshes);
+}
+
+// ===== Animation helpers =====
+function easeInOutCubic(t) {
+  return t < 0.5 ? 4*t*t*t : 1 - Math.pow(-2*t+2,3)/2;
+}
+function easeInOutQuad(t) {
+  return t < 0.5 ? 2*t*t : -1 + (4 - 2*t)*t;
+}
+function addAnimation(obj, startTime, duration) {
+  const target = obj.position.clone();
+  const startPos = new THREE.Vector3(target.x, 15, target.z);
+  obj.position.set(startPos.x, startPos.y, startPos.z);
+  animations.push({obj, startPos, target, startTime, duration});
+}
+function resetFinalPositions() {
+  const movable = [pcbMesh, foamMesh, plateMesh, ...switchMeshes, ...keyMeshes];
+  for (let obj of movable) {
+    if (obj.userData.finalY !== undefined) {
+      obj.position.y = obj.userData.finalY;
+    }
+  }
+}
+function startAssembly() {
+  if (prefersReduced) {
+    resetFinalPositions();
+    animations = [];
+    return;
+  }
+  resetFinalPositions();
+  animations = [];
+  addAnimation(pcbMesh, 0.5, 1.5);
+  addAnimation(foamMesh, 2.5, 1.5);
+  addAnimation(plateMesh, 4.5, 1.5);
+  const sortedSwitches = switchMeshes.slice().sort((a,b)=>a.position.x - b.position.x);
+  sortedSwitches.forEach((obj, i) => {
+    addAnimation(obj, 6.0 + i*0.3, 0.8);
+  });
+  const sortedKeys = keyMeshes.slice().sort((a,b)=>a.position.x - b.position.x);
+  const numSwitches = sortedSwitches.length;
+  sortedKeys.forEach((obj, i) => {
+    addAnimation(obj, 6.0 + numSwitches*0.3 + i*0.3, 0.8);
+  });
+  if (!animRunning) {
+    animate();
+    animRunning = true;
+  }
+}
+
+// ===== Key press animation =====
+const keyPressAnims = {};
+function pressKey(label) {
+  if (isPressed[label]) return;
+  isPressed[label] = true;
+  playKeySound(label);
+  for (let m of keyMeshes) {
+    if (m.userData.key === label) {
+      const finalY = m.userData.finalY;
+      keyPressAnims[label] = {startTime: clock.getElapsedTime(), duration: 0.2, fromY: finalY, toY: finalY - 0.4};
+      break;
+    }
+  }
+}
+function releaseKey(label) {
+  if (!isPressed[label]) return;
+  isPressed[label] = false;
+  for (let m of keyMeshes) {
+    if (m.userData.key === label) {
+      const curY = m.position.y;
+      keyPressAnims[label] = {startTime: clock.getElapsedTime(), duration: 0.2, fromY: curY, toY: m.userData.finalY};
+      break;
+    }
+  }
+}
+function updateKeyPress(now) {
+  for (let label in keyPressAnims) {
+    const anim = keyPressAnims[label];
+    if (now < anim.startTime + anim.duration) {
+      let t = (now - anim.startTime) / anim.duration;
+      t = Math.min(Math.max(t,0),1);
+      let e = easeInOutQuad(t);
+      for (let m of keyMeshes) {
+        if (m.userData.key === label) {
+          m.position.y = anim.fromY + (anim.toY - anim.fromY) * e;
+          break;
+        }
+      }
+    } else {
+      for (let m of keyMeshes) {
+        if (m.userData.key === label) {
+          m.position.y = anim.toY;
+          break;
+        }
+      }
+    }
+  }
+}
+
+// ===== Input mapping =====
+const codeMap = {
+  'KeyA':'A','KeyS':'S','KeyD':'D','KeyF':'F','KeyG':'G','KeyH':'H','KeyJ':'J','KeyK':'K','KeyL':'L',
+  'Semicolon':';', 'Quote':"'",
+  'Enter':'Enter', 'Backspace':'Backspace',
+  'ShiftLeft':'Shift', 'ShiftRight':'Shift',
+  'ControlLeft':'Ctrl', 'ControlRight':'Ctrl',
+  'AltLeft':'Alt', 'AltRight':'Alt',
+  'Space':'Space',
+  'Digit1':'1','Digit2':'2','Digit3':'3','Digit4':'4','Digit5':'5','Digit6':'6','Digit7':'7','Digit8':'8','Digit9':'9','Digit0':'0',
+  'Minus':'-','Equal':'=','BracketLeft':'[','BracketRight':']','Backslash':'\\',
+  'Tab':'Tab'
+};
+window.addEventListener('keydown', (e) => {
+  initAudio();
+  const label = codeMap[e.code];
+  if (label && !e.repeat) {
+    pressKey(label);
+  }
+});
+window.addEventListener('keyup', (e) => {
+  const label = codeMap[e.code];
+  if (label) releaseKey(label);
+});
+
+// ===== Mouse click =====
+renderer.domElement.addEventListener('pointerdown', (e) => {
+  initAudio();
+  const rect = renderer.domElement.getBoundingClientRect();
+  const mouse = new THREE.Vector2((e.clientX-rect.left)/rect.width * 2 - 1, -(e.clientY-rect.top)/rect.height * 2 + 1);
+  raycaster.setFromCamera(mouse, camera);
+  const intersects = raycaster.intersectObjects(keyMeshes);
+  if (intersects.length > 0) {
+    const mesh = intersects[0].object;
+    const label = mesh.userData.key;
+    if (label) {
+      pointerPressedKey = label;
+      pressKey(label);
+    }
+  }
+});
+renderer.domElement.addEventListener('pointerup', (e) => {
+  if (pointerPressedKey) {
+    releaseKey(pointerPressedKey);
+    pointerPressedKey = null;
+  }
+});
+renderer.domElement.addEventListener('pointerleave', () => {
+  if (pointerPressedKey) {
+    releaseKey(pointerPressedKey);
+    pointerPressedKey = null;
+  }
+});
+
+// ===== Animation loop =====
+function animate() {
+  requestAnimationFrame(animate);
+  const now = clock.getElapsedTime();
+  for (let anim of animations) {
+    if (now < anim.startTime) {
+      anim.obj.position.copy(anim.startPos);
+    } else if (now > anim.startTime + anim.duration) {
+      anim.obj.position.copy(anim.target);
+    } else {
+      let t = (now - anim.startTime) / anim.duration;
+      t = Math.min(Math.max(t,0),1);
+      let e = easeInOutCubic(t);
+      anim.obj.position.lerpVectors(anim.startPos, anim.target, e);
+    }
+  }
+  updateKeyPress(now);
+  renderer.render(scene, camera);
+}
+
+// ===== UI =====
+document.getElementById('replayBtn').addEventListener('click', () => startAssembly());
+document.getElementById('muteBtn').addEventListener('click', () => {
+  muted = !muted;
+  document.getElementById('muteBtn').textContent = muted ? 'Unmute' : 'Mute';
+  initAudio();
+});
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ===== Init =====
+initScene();
+buildKeys();
+buildMeshes();
+startAssembly();
+// show hint
+setTimeout(() => {
+  const hint = document.getElementById('hint');
+  hint.style.display = 'block';
+}, 100);
+</script>
+</body>
+</html>
