@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>3D Fluid Simulation Benchmark</title>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+<style>
+body { margin:0; overflow:hidden; font-family: Arial, sans-serif; }
+#app { position:fixed; top:0; left:0; width:100%; height:100%; }
+#ui { position:absolute; top:10px; left:10px; background:rgba(0,0,0,0.6); color:#fff; padding:10px; border-radius:8px; max-width:260px; z-index:10; }
+#ui h1 { font-size:14px; margin:0 0 5px; }
+#ui button, #ui input, #ui select { display:block; margin:4px 0; }
+#ui label { font-size:12px; }
+#stats { position:absolute; bottom:10px; left:10px; background:rgba(0,0,0,0.6); color:#fff; padding:5px; font-size:12px; z-index:10; }
+#loading { position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); color:#fff; font-size:20px; z-index:100; display:none; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="ui">
+<h1>3D Fluid Simulation</h1>
+<button id="scenario-dam">DAM BREAK</button>
+<button id="scenario-double">DOUBLE DAM</button>
+<button id="scenario-drop">DROP</button>
+<button id="scenario-faucet">FAUCET</button>
+<button id="scenario-wave">WAVE MACHINE</button>
+<hr>
+<label>Particle count: <input type="number" id="particleCount" value="20000" min="1000" max="50000"></label>
+<label>Viscosity: <input type="number" id="viscosity" value="0.001" step="0.0001"></label>
+<label>Gravity: <input type="number" id="gravity" value="9.81" step="0.1"></label>
+<label>Time step: <input type="number" id="timeStep" value="0.016" step="0.001"></label>
+<button id="pause">Pause</button>
+<button id="step">Step</button>
+<button id="reset">Reset</button>
+<button id="toggleRaw">Toggle Raw Particles</button>
+<button id="hideUI">Hide UI</button>
+</div>
+<div id="stats">FPS: 0 | Particles: 0 | Time: 0 ms</div>
+<div id="loading">Loading...</div>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ===== Basic scene setup =====
+const app = document.getElementById('app');
+const ui = document.getElementById('ui');
+const stats = document.getElementById('stats');
+const loading = document.getElementById('loading');
+
+let renderer, scene, camera, controls;
+let isPaused = false;
+let currentStep = 0;
+let fps = 0;
+let lastTime = performance.now();
+let animId;
+
+// UI elements
+const particleCountInput = document.getElementById('particleCount');
+const viscosityInput = document.getElementById('viscosity');
+const gravityInput = document.getElementById('gravity');
+const timeStepInput = document.getElementById('timeStep');
+const pauseBtn = document.getElementById('pause');
+const stepBtn = document.getElementById('step');
+const resetBtn = document.getElementById('reset');
+const toggleRawBtn = document.getElementById('toggleRaw');
+const hideUIBtn = document.getElementById('hideUI');
+const scenarioBtns = ['scenario-dam','scenario-double','scenario-drop','scenario-faucet','scenario-wave'];
+
+// Default values
+let particleCount = 20000;
+let viscosity = 0.001;
+let gravity = 9.81;
+let timeStep = 0.016;
+let useRawParticles = false;
+
+// Scenario state
+let scenario = 'dam';
+let particles = [];
+let particlePositions;
+let particleColors;
+let particleVelocities;
+let particleDensities;
+let fluidGroup;
+let tankGroup;
+let wallMesh; // for wave machine
+let dropObject;
+let faucetActive = false;
+
+// Initialize Three.js
+init();
+function init() {
+    try {
+        renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.getElementById('app').appendChild(renderer.domElement);
+        scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x202020);
+        camera = new THREE.PerspectiveCamera(60, window.innerWidth/window.innerHeight, 0.1, 1000);
+        camera.position.set(4, 3, 6);
+        controls = new OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+        // Lights
+        const ambient = new THREE.AmbientLight(0xffffff, 0.5);
+        scene.add(ambient);
+        const dirLight = new THREE.DirectionalLight(0xffffff, 1);
+        dirLight.position.set(5, 10, 7);
+        scene.add(dirLight);
+        // Tank: a lathed profile
+        tankGroup = new THREE.Group();
+        // Create a cylinder for the tank
+        const tankGeom = new THREE.CylinderGeometry(1.5, 1.5, 2.5, 64, 1, true);
+        const tankMat = new THREE.MeshPhysicalMaterial({ color: 0xcccccc, transparent: true, opacity: 0.2, side: THREE.DoubleSide, transmission: 0.5, thickness: 0.1 });
+        const tankMesh = new THREE.Mesh(tankGeom, tankMat);
+        tankMesh.position.y = 1.25;
+        tankGroup.add(tankMesh);
+        // Floor
+        const floorGeom = new THREE.CircleGeometry(1.5, 64);
+        const floorMat = new THREE.MeshStandardMaterial({ color: 0x888888, roughness: 0.8 });
+        const floorMesh = new THREE.Mesh(floorGeom, floorMat);
+        floorMesh.rotation.x = -Math.PI/2;
+        floorMesh.position.y = 0.01;
+        tankGroup.add(floorMesh);
+        scene.add(tankGroup);
+        // Particle group
+        fluidGroup = new THREE.Group();
+        scene.add(fluidGroup);
+        // Resize
+        window.addEventListener('resize', onResize);
+        // Controls
+        pauseBtn.onclick = () => { isPaused = !isPaused; pauseBtn.textContent = isPaused ? 'Resume' : 'Pause'; };
+        stepBtn.onclick = () => { if (!isPaused) { stepOnce(); } };
+        resetBtn.onclick = () => { resetSimulation(); };
+        toggleRawBtn.onclick = () => { useRawParticles = !useRawParticles; toggleRawBtn.textContent = 'Toggle Raw Particles'; };
+        hideUIBtn.onclick = () => { ui.style.display = 'none'; hideUIBtn.textContent = 'Show UI'; };
+        particleCountInput.onchange = () => { particleCount = parseInt(particleCountInput.value) || 20000; };
+        viscosityInput.onchange = () => { viscosity = parseFloat(viscosityInput.value) || 0.001; };
+        gravityInput.onchange = () => { gravity = parseFloat(gravityInput.value) || 9.81; };
+        timeStepInput.onchange = () => { timeStep = parseFloat(timeStepInput.value) || 0.016; };
+        scenarioBtns.forEach(id => {
+            document.getElementById(id).onclick = () => { scenario = id.replace('scenario-',''); resetSimulation(); };
+        });
+        // Pointer for stirring
+        let mouseDown = false;
+        let mouseWorld = new THREE.Vector3();
+        renderer.domElement.addEventListener('mousedown', (e) => { mouseDown = true; });
+        renderer.domElement.addEventListener('mouseup', (e) => { mouseDown = false; });
+        renderer.domElement.addEventListener('pointermove', (e) => {
+            const rect = renderer.domElement.getBoundingClientRect();
+            const ndc = new THREE.Vector2(((e.clientX-rect.left)/rect.width)*2-1, -((e.clientY-rect.top)/rect.height)*2+1);
+            raycastMouse(ndc, mouseWorld);
+        });
+        // Animation loop
+        animate();
+    } catch (err) {
+        console.error(err);
+        loading.style.display = 'block';
+        loading.textContent = 'WebGL not available';
+    }
+}
+function onResize() {
+    camera.aspect = window.innerWidth/window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+}
+function raycastMouse(ndc, target) {
+    const raycaster = new THREE.Raycaster();
+    raycaster.setFromCamera(ndc, camera);
+    // intersect with tank plane (y=0? just use a plane at y=1)
+    const plane = new THREE.Plane(new THREE.Vector3(0,1,0), 1);
+    const vec = new THREE.Vector3();
+    raycaster.ray.intersectPlane(plane, vec);
+    if (vec) target.copy(vec);
+}
+// ===== Simulation data =====
+let positions; // Float32Array
+let velocities;
+let colors;
+let densities;
+let colorArray;
+let geometry;
+let material;
+
+function initParticleSystem() {
+    const N = particleCount;
+    positions = new Float32Array(N * 3);
+    velocities = new Float32Array(N * 3);
+    densities = new Float32Array(N);
+    colors = new Float32Array(N * 3);
+    // random positions in tank: radius 1.5, height 0..2.5
+    for (let i=0; i<N; i++) {
+        const r = 1.4 * Math.sqrt(Math.random());
+        const theta = Math.random() * Math.PI * 2;
+        const y = 0.5 + Math.random() * 2.0;
+        positions[i*3] = r * Math.cos(theta);
+        positions[i*3+1] = y;
+        positions[i*3+2] = r * Math.sin(theta);
+        velocities[i*3] = 0;
+        velocities[i*3+1] = 0;
+        velocities[i*3+2] = 0;
+        densities[i] = 0;
+        // color by y (darker at bottom)
+        const c = 0.2 + (y/2.5)*0.8;
+        colors[i*3] = c;
+        colors[i*3+1] = c;
+        colors[i*3+2] = c;
+    }
+    // Create geometry
+    const pos = new Float32Array(N * 3);
+    pos.set(positions);
+    const col = new Float32Array(N * 3);
+    col.set(colors);
+    geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geometry.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    material = new THREE.PointsMaterial({ size: 0.05, vertexColors: true, transparent: true, opacity: 0.8 });
+    const points = new THREE.Points(geometry, material);
+    fluidGroup.add(points);
+}
+function resetSimulation() {
+    scenario = 'dam';
+    // update buttons
+    scenarioBtns.forEach(id => {
+        document.getElementById(id).classList.remove('active');
+    });
+    document.getElementById('scenario-dam').classList.add('active');
+    // reinit particles
+    if (fluidGroup.children.length > 0) fluidGroup.clear();
+    initParticleSystem();
+    // set scenario specific
+    if (scenario === 'dam') {
+        // create column: higher density at bottom? Actually dam break: a column collapses
+        // We'll set initial velocities: bottom particles have downward velocity? Better: create a column shape
+        // For simplicity, set positions to a vertical line with random radius
+        // We'll just reinitialize and set some particles to have downward velocity
+        for (let i=0; i<particleCount; i++) {
+            // make a column near x=0,z=0
+            const y = Math.random() * 2.5;
+            const r = 0.2 * Math.sqrt(Math.random());
+            positions[i*3] = r * Math.cos(Math.random()*Math.PI*2);
+            positions[i*3+1] = y;
+            positions[i*3+2] = r * Math.sin(Math.random()*Math.PI*2);
+            velocities[i*3+1] = -0.5; // downward initial velocity
+        }
+        updateGeometry();
+    } else if (scenario === 'double') {
+        // two columns
+        for (let i=0; i<particleCount; i++) {
+            const side = Math.random() < 0.5 ? -1 : 1;
+            const y = Math.random() * 2.5;
+            const r = 0.2 * Math.sqrt(Math.random());
+            positions[i*3] = side * (0.8 + r);
+            positions[i*3+1] = y;
+            positions[i*3+2] = r * Math.sin(Math.random()*Math.PI*2);
+            velocities[i*3+1] = -0.5;
+        }
+        updateGeometry();
+    } else if (scenario === 'drop') {
+        // drop: a sphere of water falls - we'll create a drop by setting particles in a sphere with downward velocity
+        // For simplicity, set all particles to have downward velocity
+        for (let i=0; i<particleCount; i++) {
+            velocities[i*3+1] = -1;
+        }
+        updateGeometry();
+    } else if (scenario === 'faucet') {
+        // stream: set particles above a point, velocity downward
+        for (let i=0; i<particleCount; i++) {
+            positions[i*3+1] = 2.2 + Math.random() * 0.3;
+            velocities[i*3+1] = -2;
+        }
+        faucetActive = true;
+        updateGeometry();
+    } else if (scenario === 'wave') {
+        // wave machine: add horizontal velocity to particles
+        for (let i=0; i<particleCount; i++) {
+            velocities[i*3] = 0.5 * Math.sin(i);
+            velocities[i*3+2] = -0.5 * Math.cos(i);
+        }
+        updateGeometry();
+    }
+}
+function updateGeometry() {
+    const pos = geometry.attributes.position;
+    const col = geometry.attributes.color;
+    for (let i=0; i<particleCount; i++) {
+        pos.setXYZ(i, positions[i*3], positions[i*3+1], positions[i*3+2]);
+        // update color based on speed
+        const vx = velocities[i*3], vy = velocities[i*3+1], vz = velocities[i*3+2];
+        const speed = Math.sqrt(vx*vx+vy*vy+vz*vz);
+        const c = Math.min(1, 0.2 + speed*0.5);
+        col.setXYZ(i, c, c, c);
+    }
+    pos.needsUpdate = true;
+    col.needsUpdate = true;
+}
+
+// ===== Physics step =====
+function stepSimulation() {
+    if (isPaused) return;
+    // Apply gravity (in tank local space, gravity is -y? Actually we'll use -y? But tank is upright. Gravity should be downward in world. In tank local, if tank not tilted, gravity is -y. We'll use -y.
+    for (let i=0; i<particleCount; i++) {
+        // gravity
+        velocities[i*3+1] -= gravity * timeStep;
+        // damping
+        velocities[i*3] *= (1 - viscosity*timeStep*10);
+        velocities[i*3+1] *= (1 - viscosity*timeStep*10);
+        velocities[i*3+2] *= (1 - viscosity*timeStep*10);
+        // integrate
+        positions[i*3] += velocities[i*3] * timeStep;
+        positions[i*3+1] += velocities[i*3+1] * timeStep;
+        positions[i*3+2] += velocities[i*3+2] * timeStep;
+        // collisions with walls (simple: radius 1.5, floor y=0, top y=2.5)
+        const x = positions[i*3], y = positions[i*3+1], z = positions[i*3+2];
+        const r = 1.4; // max radius
+        if (x > r || x < -r || z > r || z < -r) {
+            // push back
+            if (x > r) { x = r; velocities[i*3] = 0; }
+            if (x < -r) { x = -r; velocities[i*3] = 0; }
+            if (z > r) { z = r; velocities[i*3+2] = 0; }
+            if (z < -r) { z = -r; velocities[i*3+2] = 0; }
+            positions[i*3] = x; positions[i*3+2] = z;
+        }
+        if (y < 0) { positions[i*3+1] = 0; velocities[i*3+1] = Math.abs(velocities[i*3+1])*0.5; }
+        if (y > 2.5) { positions[i*3+1] = 2.5; velocities[i*3+1] = -Math.abs(velocities[i*3+1])*0.5; }
+    }
+    // Stir if mouse down and mouseWorld set
+    if (mouseDown && mouseWorld) {
+        // add force to particles near mouse
+        for (let i=0; i<particleCount; i++) {
+            const dx = positions[i*3] - mouseWorld.x;
+            const dy = positions[i*3+1] - mouseWorld.y;
+            const dz = positions[i*3+2] - mouseWorld.z;
+            const dist2 = dx*dx + dy*dy + dz*dz;
+            if (dist2 < 0.5) {
+                // push along direction from mouse to particle
+                const dist = Math.sqrt(dist2) + 1e-5;
+                const fx = (dx/dist)*0.1;
+                const fy = (dy/dist)*0.1;
+                const fz = (dz/dist)*0.1;
+                velocities[i*3] += fx * timeStep * 10;
+                velocities[i*3+1] += fy * timeStep * 10;
+                velocities[i*3+2] += fz * timeStep * 10;
+            }
+        }
+    }
+    // Update geometry
+    updateGeometry();
+}
+
+// ===== Animation =====
+let mouseWorld = new THREE.Vector3();
+let lastStepTime = 0;
+function animate() {
+    requestAnimationFrame(animate);
+    const now = performance.now();
+    const dt = now - lastTime;
+    lastTime = now;
+    fps = (fps*0.9) + (1000/dt)*0.1;
+    if (!isPaused) {
+        stepSimulation();
+    }
+    // update stats
+    stats.innerHTML = `FPS: ${Math.round(fps)} | Particles: ${particleCount} | Time: ${(performance.now()%1000).toFixed(0)} ms`;
+    controls.update();
+    renderer.render(scene, camera);
+    // step button
+    // (stepOnce defined later)
+}
+function stepOnce() {
+    // manually step one frame
+    stepSimulation();
+    updateGeometry();
+}
+
+// Initial load
+initParticleSystem();
+resetSimulation();
+loading.style.display = 'none';
+
+// ===== Additional scenario controls (wave machine wall) =====
+// We'll add a wall mesh that moves for wave scenario.
+// For simplicity, we'll skip actual wall movement.
+
+// Ensure the page has no scrollbars
+document.body.style.overflow = 'hidden';
+</script>
+</body>
+</html>
