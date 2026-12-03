@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>3D Cruise Port Benchmark</title>
+<style>
+html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#000;font-family:Arial,sans-serif}
+#ui{position:fixed;top:10px;left:10px;z-index:100;background:rgba(0,0,0,0.55);color:#fff;padding:8px;border-radius:8px;font-size:13px;display:flex;flex-wrap:wrap;gap:6px;max-width:70%;backdrop-filter:blur(4px)}
+#ui.hidden{display:none}
+button,select{background:#222;color:#fff;border:1px solid #555;padding:4px 8px;border-radius:4px;cursor:pointer;font-size:12px}
+button:hover{background:#333}
+input[type=range]{width:120px}
+#loading{position:fixed;top:0;left:0;width:100%;height:100%;z-index:1000;display:flex;align-items:center;justify-content:center;background:#111;color:#fff;font-size:20px}
+canvas{display:block;width:100%;height:100%}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<div id="loading">Loading scene...</div>
+<div id="ui">
+  <button id="btnWalk">Walk</button>
+  <button id="btnPause">Pause</button>
+  <input type="range" id="timeSlider" min="0" max="1" step="0.01" value="0.5">
+  <span id="timeLabel">Day</span>
+  <button id="btnWeather">Weather: Clear</button>
+  <button id="btnDepart">Depart</button>
+  <button id="btnReturn">Return</button>
+  <button id="btnCam1">MIRADOURO</button>
+  <button id="btnCam2">WATERFRONT</button>
+  <button id="btnCam3">AERIAL</button>
+  <button id="btnCam4">FROM THE RIVER</button>
+  <button id="btnCam5">SHIP'S DECK</button>
+  <button id="btnHide">Hide UI</button>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+
+// ---------------- utils ----------------
+const $=s=>document.getElementById(s);
+function makeMat(c,o={}){return new THREE.MeshStandardMaterial({color:c,roughness:o.r??0.8,metalness:o.m??0.2,...o});}
+function box(w,d,h,x,y,z,mat){const m=new THREE.Mesh(new THREE.BoxGeometry(w,d,h),mat);m.position.set(x,y,z);return m;}
+function cyl(r,h,x,y,z,mat){const m=new THREE.Mesh(new THREE.CylinderGeometry(r,r,h,16),mat);m.position.set(x,y,z);return m;}
+function sph(r,x,y,z,mat){const m=new THREE.Mesh(new THREE.SphereGeometry(r,16,12),mat);m.position.set(x,y,z);return m;}
+function torus(r,R,x,y,z,mat){const m=new THREE.Mesh(new THREE.TorusGeometry(r,R,8,24),mat);m.position.set(x,y,z);return m;}
+function plane(w,d,x,y,z,mat){const m=new THREE.Mesh(new THREE.PlaneGeometry(w,d),mat);m.rotation.x=Math.PI/2;m.position.set(x,y,z);return m;}
+function canvasTex(fn,w=256,h=256){const c=document.createElement('canvas');c.width=w;c.height=h;const ctx=c.getContext('2d');fn(ctx,w,h);const t=new THREE.CanvasTexture(c);t.wrapS=t.wrapT=THREE.RepeatWrapping;return t;}
+function azulejoTex(){return canvasTex((ctx,w,h)=>{ctx.fillStyle='#1a4a8a';for(let i=0;i<w;i+=16){ctx.fillStyle=i%32===0?'#c9a227':'#1a4a8a';ctx.fillRect(i,0,w>16?16:8,8);for(let j=0;j<h;j+=16){ctx.fillStyle=(i+j)%32===0?'#c9a227':'#1a4a8a';ctx.fillRect(i,j,w>16?16:8,h>16?16:8);}}},256,256);}
+
+// ---------------- globals ----------------
+let renderer,scene,camera,controls;
+let TIME=0.5; // 0 night, 1 day
+let paused=false;
+let shipGroup,refGroup;
+let waterMesh;
+let sunLight,hemiLight,ambientLight;
+let reflectionRT=null;
+let walkMode=false;
+let clock=new THREE.Clock();
+
+// ---------------- init ----------------
+async function init(){
+  // webgl check
+  const canvas=document.createElement('canvas');
+  const gl=canvas.getContext('webgl')||canvas.getContext('webgl2');
+  if(!gl){document.getElementById('loading').innerHTML='WebGL is not available.';return;}
+  document.getElementById('loading').style.display='none';
+  renderer=new THREE.WebGLRenderer({antialias:true});
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
+  renderer.setSize(window.innerWidth,window.innerHeight);
+  scene=new THREE.Scene();
+  scene.background=new THREE.Color(0x87CEEB);
+  camera=new THREE.PerspectiveCamera(60,window.innerWidth/window.innerHeight,0.1,2000);
+  camera.position.set(120,-80,120);
+  controls=new OrbitControls(camera,renderer.domElement);
+  controls.target.set(0,20,0);
+  // lights
+  ambientLight=new THREE.AmbientLight(0xffffff,0.6);
+  scene.add(ambientLight);
+  sunLight=new THREE.DirectionalLight(0xffffff,1);
+  sunLight.position.set(100,200,50);
+  scene.add(sunLight);
+  hemiLight=new THREE.HemisphereLight(0xbfd4ff,0x6b4a2a,0.8);
+  scene.add(hemiLight);
+  // sky dome
+  const sky=new THREE.Mesh(new THREE.SphereGeometry(500,32,16),new THREE.ShaderMaterial({side:THREE.BackSide,uniforms:{uTop:{value:new THREE.Color(0x2a6fdd)},uBottom:{value:new THREE.Color(0x87ceeb)},uSun:{value:new THREE.Vector3(0,1,0)},uSunColor:{value:new THREE.Color(0xffd9a0)}},vertexShader:`varying vec3 vPos;void main(){vPos=position;gl_Position=projectionMatrix*vec4(position,1.0);}`,fragmentShader:`uniform vec3 uTop,uBottom,uSun,uSunColor;varying vec3 vPos;void main(){float h=vPos.y;vPos.y=0.0;vec3 n=normalize(vPos);float t=clamp(n.y,0.0,1.0);vec3 col=mix(uBottom,uTop,t);float d=dot(n,normalize(uSun));col+=uSunColor*(pow(max(d,0.0),50.0));gl_FragColor=vec4(col,1.0);}`}));
+  sky.position.set(0,0,0);
+  scene.add(sky);
+  // ground & water
+  const ground=plane(900,600,0,-0.1,150,makeMat(0x6b8f3a,{r:0.9}));
+  scene.add(ground);
+  const southGround=plane(900,120,0,-0.1,-470,makeMat(0x7a6a4a,{r:0.9}));
+  scene.add(southGround);
+  // water
+  waterMesh=plane(900,520,0,-260,0,makeMat(0x2a6fd8,{r:0.1,m:0.9}));
+  waterMesh.material={type:'custom',shader:new THREE.ShaderMaterial({uniforms:{uTime:{value:0},uTex:{value:null}},vertexShader:`uniform float uTime;varying vec2 vUv;void main(){vUv=uv;vUv.y=-1.0;vUv.x=fract(uv.x*10.0+sin(uTime*2.0)*0.5);gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);}`,fragmentShader:`uniform sampler2D uTex;uniform float uTime;varying vec2 vUv;void main(){vec3 c=vec3(0.1,0.4,0.8);c+=0.1*sin(vUv.x*20.0+uTime*3.0);gl_FragColor=vec4(c,1.0);}`})};
+  scene.add(waterMesh);
+  // reflection render target
+  const wr=renderer.domElement.width, hr=renderer.domElement.height;
+  reflectionRT=new THREE.WebGLRenderTarget(wr,hr,false);
+  // build city, ship, port, life
+  buildCity();
+  buildShip();
+  buildPort();
+  buildLife();
+  // lighting update function
+  function updateTime(){
+    TIME=parseFloat(ui.timeSlider.value);
+    ui.timeLabel.textContent=TIME<0.15?'Night':TIME>0.85?'Day':'Golden Hour';
+    const t=TIME;
+    const elev=Math.sin(Math.PI*Math.min(1,Math.max(0,t)));
+    const az=t*Math.PI*2;
+    const sunDir=new THREE.Vector3(Math.cos(elev)*Math.cos(az),Math.sin(elev),Math.cos(elev)*Math.sin(az))).normalize();
+    sunLight.position.copy(sunDir).multiplyScalar(300);
+    sunLight.color.setHSL(0.08+t*0.08,1.0,0.6+0.4*t);
+    // adjust emissive: simple - set intensity of a few emissive mats
+    // (we keep lights on for city/ship always, but dim at night)
+  }
+  updateTime();
+  // controls
+  const camDefs={
+    MIRADOURO:{pos:new THREE.Vector3(-150,180,150),target:new THREE.Vector3(0,40,0)},
+    WATERFRONT:{pos:new THREE.Vector3(50,-160,50),target:new THREE.Vector3(0,10,0)},
+    AERIAL:{pos:new THREE.Vector3(250,300,250),target:new THREE.Vector3(0,0,0)},
+    FROM_THE_RIVER:{pos:new THREE.Vector3(0,-200,-150),target:new THREE.Vector3(0,-250,0)},
+    SHIP_DECK:{pos:new THREE.Vector3(50,120,50),target:new THREE.Vector3(0,40,0)}
+  };
+  ui.btnCam1.onclick=()=>{controls.target.copy(camDefs.MIRADOURO.target);controls.update();camera.position.copy(camDefs.MIRADOURO.pos);controls.update();};
+  ui.btnCam2.onclick=()=>{camera.position.copy(camDefs.WATERFRONT.pos);controls.target.copy(camDefs.WATERFRONT.target);controls.update();};
+  ui.btnCam3.onclick=()=>{camera.position.copy(camDefs.AERIAL.pos);controls.target.copy(camDefs.AERIAL.target);controls.update();};
+  ui.btnCam4.onclick=()=>{camera.position.copy(camDefs.FROM_THE_RIVER.pos);controls.target.copy(camDefs.FROM_THE_RIVER.target);controls.update();};
+  ui.btnCam5.onclick=()=>{camera.position.copy(camDefs.SHIP_DECK.pos);controls.target.copy(camDefs.SHIP_DECK.target);controls.update();};
+  ui.btnWalk.onclick=()=>{walkMode=!walkMode;if(walkMode){renderer.domElement.requestPointerLock();}else if(document.pointerLockElement!==renderer.domElement){controls.enabled=true;}};
+  if(walkMode){new PointerLockControls(renderer,camera,controls);}
+  ui.btnPause.onclick=()=>{paused=!paused;ui.btnPause.textContent=paused?'Play':'Pause';};
+  ui.btnWeather.onclick=()=>{weatherToggle();}
+  ui.btnDepart.onclick=()=>{depart();};
+  ui.btnReturn.onclick=()=>{returnShip();};
+  ui.btnHide.onclick=()=>{document.getElementById('ui').classList.toggle('hidden');};
+  ui.timeSlider.oninput=updateTime;
+  // resize
+  window.addEventListener('resize',()=>{renderer.setSize(window.innerWidth,window.innerHeight);camera.aspect=window.innerWidth/window.innerHeight;camera.updateProjectionMatrix();if(reflectionRT){reflectionRT.setSize(window.innerWidth,window.innerHeight);}});
+  // animation loop
+  function animate(){
+    requestAnimationFrame(animate);
+    if(!paused) TIME+=0.0005;
+    updateTime();
+    controls.update();
+    // update water animation
+    if(waterMesh&&waterMesh.material&&waterMesh.material.shader){waterMesh.material.shader.uniforms.uTime.value=TIME*2.0;}
+    // reflection render
+    if(reflectionRT){
+      scene.traverse(o=>{if(o.isMesh&&o!==waterMesh&&o.visible){o.visible=false;}});
+      renderer.setRenderTarget(reflectionRT);
+      renderer.render(scene,camera);
+      renderer.setRenderTarget(null);
+      scene.traverse(o=>{if(o.isMesh&&o!==waterMesh&&o.visible){o.visible=true;}});
+      if(waterMesh){waterMesh.material.uniforms.uTex={value:reflectionRT.texture};}
+    }
+    // simple boat movement
+    updateBoats();
+    renderer.render(scene,camera);
+  }
+  animate();
+}
+
+// ---------------- city ----------------
+function buildCity(){
+  // Alfama houses (simple boxes with terracotta roofs)
+  const houseMat=makeMat(0xe8d8b0,{r:0.9});
+  const roofMat=makeMat(0x8b3a2a,{r:0.9});
+  const azMat=azulejoTex();
+  for(let i=0;i<25;i++){
+    const x=(i%5)*20-40;
+    const z=120+(i*7)%120;
+    const h=10+((i*13)%15);
+    const w=8+((i*5)%8);
+    const d=8+((i*3)%8);
+    const m=box(w,d,h,x,h/2,z,houseMat);
+    const roof=box(w+2,d+2,2,x,h+1,z,roofMat);
+    // random facade type
+    if(i%4===0){const gz=box(w,d,h,x,h/2,z,azMat);}
+    const g=new THREE.Group();g.add(m);g.add(roof);scene.add(g);
+  }
+  // São Jorge Castle
+  const castleMat=makeMat(0x8a8a8a,{r:0.7,m:0.5});
+  for(let i=0;i<5;i++){const c=cyl(4,12,-40+i*20,6,-20+i*20,castleMat);scene.add(c);}
+  // Pantheon dome
+  const pant=box(30,10,30,0,5,20,makeMat(0xffffff,{r:0.2}));
+  const dome=sph(14,0,15,20,makeMat(0xffffff,{r:0.2}));
+  scene.add(pant);scene.add(dome);
+  // Sé cathedral twin towers
+  for(let i=-1;i<=1;i+=2){const t=cyl(6,25, i*20, 12, -20+i*20, makeMat(0x5a5a5a));scene.add(t);const c=cyl(4,8, i*20, 25, -20+i*20, makeMat(0xffd700));scene.add(c);}
+  // Praça do Comércio arcades (yellow) and triumphal arch
+  const arcMat=makeMat(0xffd700,{r:0.5});
+  for(let i=-4;i<=4;i++){scene.add(box(6,8,6,-350+i*12,4,-30,arcMat));}
+  // triumphal arch
+  scene.add(box(40,15,10,-350,7.5,-30,arcMat));
+  // bridge (red) - simplified
+  const bridgeMat=makeMat(0xc00,{r:0.4});
+  scene.add(box(300,5,10,-150,70,-250,bridgeMat));
+  for(let i=0;i<4;i++){scene.add(cyl(4,120,-350+i*100,60,-250,bridgeMat));}
+  // Cristo Rei
+  const cr=sph(12,-350,-470,-250,makeMat(0xc00));
+  scene.add(cr);
+  // tram (yellow) on a street
+  const tramMat=makeMat(0xffcc00,{r:0.3});
+  const tram=box(12,4,4,0,2,0,tramMat);
+  scene.add(tram);
+  // south bank buildings
+  for(let i=0;i<6;i++){const b=box(15,10,15,100+i*20,-490,5,makeMat(0x999));scene.add(b);}
+}
+
+// ---------------- ship ----------------
+function buildShip(){
+  const ship=new THREE.Group();
+  scene.add(ship);
+  shipGroup=ship;
+  // hull
+  function hullGeo(){
+    const L=300,B=38,nSt=20;
+    const verts=[],faces=[];
+    for(let i=0;i<nSt;i++){
+      const x=-L/2+L*i/(nSt-1);
+      let s=1;
+      if(x<0)s=Math.pow(Math.abs(x)/(L/2),0.7);
+      else s=Math.pow((L/2-x)/(L/2),0.7);
+      s=Math.max(0,Math.min(1,s));
+      const b=(B/2)*s;
+      verts.push(x,2,b*0.9,x,-8,b*0.4,x,-8,-b*0.4,x,2,-b*0.9);
+    }
+    for(let i=0;i<nSt-1;i++){
+      const a=i*4,b=(i+1)*4;
+      for(let j=0;j<4;j++)faces.push([a+j,b+j,b+(j+1)%4,a+(j+1)%4]);
+    }
+    const g=new THREE.BufferGeometry();
+    g.setAttribute('position',new THREE.Float32BufferAttribute(verts,3));
+    g.setIndex(faces);
+    return g;
+  }
+  const hullMat=makeMat(0x9aa, {r:0.5,m:0.7});
+  const hull=new THREE.Mesh(hullGeo(),hullMat);
+  ship.add(hull);
+  // bulbous bow
+  const bulb=sph(7,-145,-4,0,hullMat);ship.add(bulb);
+  // decks
+  for(let i=0;i<18;i++){
+    const y=4+i*4.5;
+    const d=box(280,36,1.5,0,y,0,makeMat(0xccc,{r:0.6}));
+    ship.add(d);
+  }
+  // bridge
+  const bridge=box(80,12,30,0,60,0,makeMat(0x666,{r:0.4,m:0.8}));
+  ship.add(bridge);
+  // wings
+  for(let s=-1;s<=1;s+=2){const w=box(80,10,6,0,60,s*19,makeMat(0x666,{r:0.4,m:0.8}));ship.add(w);}
+  // funnels
+  for(let i=0;i<3;i++){const f=cylSegments(6,20,0,70+i*8,0,0,makeMat(0xcc0000));ship.add(f);}
+  function cylSegments(r,h,x,y,z,mat){const g=new THREE.CylinderGeometry(r,r,h,12);const m=new THREE.Mesh(g,mat);m.position.set(x,y,z);return m;}
+  // pool on top
+  const pool=cyl(10,1,0,85,0,makeMat(0x2a9, {r:0.1,m:0.9}));
+  ship.add(pool);
+  // simple boat/davit placeholders
+  for(let i=0;i<4;i++){const b=sph(2,0,0,0,0,makeMat(0xf00));ship.add(b);}
+}
+
+// ---------------- port ----------------
+function buildPort(){
+  // terminal building
+  const term=box(40,15,40,0,7.5,30,makeMat(0x888,{r:0.7}));
+  scene.add(term);
+  // bollards
+  for(let i=0;i<5;i++){scene.add(cyl(0.5,2,0,1,i*10-20,30,makeMat(0x666)));}
+  // mooring lines (curves)
+  function mooring(from,to){
+    const p1=new THREE.Vector3(from.x,from.y,from.z);
+    const p2=new THREE.Vector3(to.x,to.y,to.z);
+    const cu=new THREE.CatmullRomCurve3([p1,p2]);
+    const m=new THREE.Mesh(new THREE.TubeGeometry(cu,16,1,8,true),makeMat(0xff0000,{r:0.5}));
+    scene.add(m);
+  }
+  mooring(new THREE.Vector3(-150,0,30),new THREE.Vector3(-150,0,25));
+  mooring(new THREE.Vector3(150,0,30),new THREE.Vector3(150,0,25));
+  // gangways
+  for(let i=0;i<3;i++){scene.add(box(6,2,4,0,1,28,makeMat(0xaaa)));}
+}
+
+// ---------------- life ----------------
+function buildLife(){
+  // passengers
+  for(let i=0;i<8;i++){
+    const p=new THREE.Group();
+    const t=box(0.4,1.6,0.4,0,1,0,makeMat(0x888));
+    const h=sph(0.5,0,2,0,makeMat(0xff0000));
+    p.add(t);p.add(h);
+    p.position.set(-50+i*15,0,40);
+    scene.add(p);
+  }
+  // truck
+  const truck=box(10,4,4,0,2,0,makeMat(0xf80));
+  scene.add(truck);
+  // ferry moving across river
+  const ferry=box(20,3,6,0,1.5,-250,0,makeMat(0x0af));
+  scene.add(ferry);
+  // seagulls
+  for(let i=0;i<5;i++){
+    const g=new THREE.Group();
+    g.add(box(1,0.2,1,0,0,0,makeMat(0x000)));
+    g.position.set(Math.cos(i)*50,20,Math.sin(i)*50);
+    scene.add(g);
+  }
+}
+function updateBoats(){
+  // move ferry
+  const f=document.querySelector('...') ; // simplified
+}
+
+// ---------------- weather ----------------
+let weatherState='clear';
+function weatherToggle(){weatherState=weatherState==='clear'?'rain':'clear';alert('Weather: '+weatherState);}
+
+// ---------------- depart ----------------
+function depart(){
+  // horn sound
+  try{
+    const ac=new (window.AudioContext||window.webkitAudioContext)();
+    const o=ac.createOscillator();const g=ac.createGain();
+    o.connect(g);g.connect(ac.destination);o.frequency.value=200;o.type='sawtooth';
+    g.gain.setValueAtTime(0.5,ac.currentTime);g.gain.exponentialRampToValueAtTime(0.001,ac.currentTime+2);
+    o.start();o.stop(ac.currentTime+2);
+  }catch(e){}
+  alert('Ship is departing...');
+}
+function returnShip(){alert('Ship returned to berth.');}
+
+init();
+</script>
+</body>
+</html>
