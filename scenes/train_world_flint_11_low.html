@@ -1,0 +1,1302 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Miniature Railway World</title>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+html,body { width:100%; height:100%; overflow:hidden; font-family:Arial,Helvetica,sans-serif; }
+body { position:fixed; inset:0; background:#111; }
+#app { position:fixed; inset:0; }
+#ui { position:fixed; z-index:10; pointer-events:none; }
+.topbar { position:absolute; top:8px; left:8px; right:8px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; pointer-events:auto; background:rgba(20,20,20,0.75); color:#fff; padding:6px 10px; border-radius:8px; font-size:13px; }
+.topbar button, .topbar input, .topbar select { pointer-events:auto; }
+button, input[type=range] { font-size:12px; }
+.panel { position:absolute; background:rgba(20,20,20,0.8); color:#fff; padding:8px; border-radius:8px; font-size:12px; pointer-events:auto; max-width:260px; }
+.panel h3 { margin:0 0 6px; font-size:13px; }
+.panel.hidden { display:none; }
+#topLeft { top:8px; left:8px; width:230px; }
+#topRight { top:8px; right:8px; width:230px; }
+#bottomLeft { bottom:8px; left:8px; width:300px; }
+#bottomRight { bottom:8px; right:8px; width:280px; }
+#loading { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; background:#222; color:#fff; font-size:20px; z-index:999; }
+#webglError { position:fixed; inset:0; display:none; align-items:center; justify-content:center; color:#fff; font-size:18px; z-index:999; background:#222; text-align:center; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="loading">Loading railway world…</div>
+<div id="webglError">WebGL is not available in this browser.</div>
+<div id="ui">
+  <div class="topbar">
+    <span><b>Miniature Railway World</b></span>
+    <button id="btnPause">Pause</button>
+    <button id="btnSpeed1" class="active">1x</button>
+    <button id="btnSpeed2">2x</button>
+    <button id="btnSpeed4">4x</button>
+    <label>Day/Night <input type="range" id="dayNight" min="0" max="1" step="0.01" value="0"></label>
+    <button id="btnToggleDiagram">2D Diagram</button>
+    <button id="btnToggleBlockColor">Block Colors</button>
+    <button id="btnToggleReserved">Reserved</button>
+    <button id="btnHideUI">Hide UI</button>
+  </div>
+  <div class="panel topbar" id="camPresets">
+    <h3>Presets</h3>
+    <button data-pres="station">Station</button>
+    <button data-pres="bridge">Bridge</button>
+    <button data-pres="crossing">Level Crossing</button>
+    <button data-pres="overview">Overview</button>
+    <button id="btnFollow">Follow</button>
+  </div>
+  <div class="panel topbar" id="topLeft">
+    <h3>How the Signalling Works</h3>
+    <div id="howText">
+      Blocks are segments of track. A block holds at most one train; a train occupies every block any car is on.
+      Each block entry has a signal with RED, YELLOW, GREEN aspects. RED means the block ahead is occupied or no route is set.
+      YELLOW means the block ahead is clear but the signal after it is red. GREEN means clear for at least two blocks.
+      Routes are reserved before switches move; conflicting routes can never be reserved at the same time.
+      Trains brake in time for red, slow for yellow, and only proceed when the aspect clears.
+      The single-track section is direction-locked: no two trains may enter it from opposite ends.
+    </div>
+  </div>
+  <div class="panel topbar" id="bottomLeft">
+    <h3>2D Schematic</h3>
+    <canvas id="diagram" width="300" height="200"></canvas>
+  </div>
+  <div class="panel topbar" id="bottomRight" style="display:none;">
+    <h3>Trains</h3>
+    <div id="trainPanels"></div>
+  </div>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ============ UTILS ============
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const lerp=(a,b,t)=>a+(b-a)*t;
+const TAU=Math.PI*2;
+
+// ============ DATA ============
+const BLOCK_IDS = ['YARD','M1a','M1b','HILL','ST','STA1a','STA1b','M2','LOP','LOS','M3','STA2'];
+const BLOCK_POINTS = {
+  YARD:[[-20,-4],[-14,-4]],
+  M1a:[[-14,-4],[-12,-4]],
+  M1b:[[-12,-4],[-10,-4]],
+  HILL:[[-10,-4],[-6,-4]],
+  ST:[[-6,-4],[-2,-4]],
+  STA1a:[[-2,-4],[0,-4]],
+  STA1b:[[0,-4],[2,-4]],
+  M2:[[2,-4],[4,-4]],
+  LOP:[[4,-6],[6,-6]],
+  LOS:[[4,-2],[6,-2]],
+  M3:[[6,-2],[14,-2]],
+  STA2:[[14,-2],[20,-2]]
+};
+const BLOCKS = {}; // id -> {id, points, samples, tangents, length, start, end}
+let blockOrder = [...BLOCK_IDS];
+let blockIndex = {}; let blockStart = {}; let blockEnd = {}; let blockLength = {};
+let totalTrackLength = 0;
+function recomputeBlockDistances(){
+  blockIndex={}; blockStart={}; blockEnd={}; blockLength={};
+  let acc=0;
+  for(const id of BLOCK_IDS){
+    blockIndex[id]=BLOCK_IDS.indexOf(id);
+    blockStart[id]=acc;
+    const len = computeBlockLength(id);
+    blockLength[id]=len;
+    blockEnd[id]=acc+len;
+    acc+=len;
+  }
+  totalTrackLength=acc;
+}
+function catmullSample(points, samples){
+  // points: array of [x,z]; returns array of {pos:Vector3, tan:Vector3}
+  const pts = points.map(p=>new THREE.Vector3(p[0],0,p[1]));
+  const n = pts.length;
+  const result=[];
+  const step = Math.max(2, Math.ceil(samples/(n-1)));
+  for(let i=0;i<step*(n-1);i++){
+    const t=i/step;
+    const p0=pts[Math.max(0,Math.floor(t)*(n-1))];
+    const p1=pts[Math.min(n-1,Math.ceil(t)*(n-1))];
+    const pos=new THREE.Vector3().lerpVectors(p0,p1,t);
+    const tan=new THREE.Vector3().subVectors(p1,p0);
+    const len=tan.length();
+    if(len>1e-6) tan.divideScalar(len);
+    else tan.set(0,0,1);
+    result.push({pos,tan});
+  }
+  return result;
+}
+function computeBlockLength(id){
+  const pts = BLOCK_POINTS[id];
+  const samples = catmullSample(pts, 20).length; // rough
+  // compute actual length via catmull
+  const res = catmullSample(pts, 50);
+  let len=0;
+  for(let i=1;i<res.length;i++) len+=res[i].pos.distanceTo(res[i-1].pos);
+  return len;
+}
+function buildBlockCurves(){
+  for(const id of BLOCK_IDS){
+    const res = catmullSample(BLOCK_POINTS[id], 40);
+    const positions=[]; const tangents=[];
+    for(const r of res){ positions.push(r.pos); tangents.push(r.tan); }
+    BLOCKS[id]={id, positions, tangents, length: positions.length? computeBlockLength(id):0};
+  }
+  recomputeBlockDistances();
+}
+buildBlockCurves();
+
+// Switches
+const SWITCHES = [
+ {id:'SW_M1', pos:0, name:'M1 crossover'},
+ {id:'SW_STA', pos:0, name:'Station crossover'},
+ {id:'SW_LW', pos:0, name:'Loop west'},
+ {id:'SW_LE', pos:0, name:'Loop east'}
+];
+const switchById = {}; SWITCHES.forEach(s=>switchById[s.id]=s);
+const PAIR_REQ = {
+ 'M1a->M1b':{sw:'SW_M1', pos:0},
+ 'STA1a->STA1b':{sw:'SW_STA', pos:0},
+ 'M2->LOP':{sw:'SW_LW', pos:0},
+ 'M2->LOS':{sw:'SW_LW', pos:1},
+ 'LOP->M3':{sw:'SW_LE', pos:0},
+ 'LOS->M3':{sw:'SW_LE', pos:1}
+};
+// ensure reverse pairs
+const PAIR_REQ_ALL = JSON.parse(JSON.stringify(PAIR_REQ));
+PAIR_REQ_ALL['M1b->M1a']={sw:'SW_M1',pos:0};
+PAIR_REQ_ALL['STA1b->STA1a']={sw:'SW_STA',pos:0};
+PAIR_REQ_ALL['LOP->M2']={sw:'SW_LW',pos:0};
+PAIR_REQ_ALL['LOS->M2']={sw:'SW_LW',pos:1};
+PAIR_REQ_ALL['M3->LOP']={sw:'SW_LE',pos:0};
+PAIR_REQ_ALL['M3->LOS']={sw:'SW_LE',pos:1};
+
+// Trains
+const TRAINS = [
+ {id:'T1', name:'The Little Rocket', type:'steam', dir:'E', route:['YARD','M1a','M1b','HILL','STA1a','STA1b','M2','LOP','M3','STA2'], speed:2.2, dwell:['STA1a','STA1b','STA2'], dwellTime:6},
+ {id:'T2', name:'Volt Flyer', type:'electric', dir:'E', route:['YARD','M1a','M1b','HILL','ST','STA1a','STA1b','M2','LOS','M3','STA2'], speed:2.5, dwell:['STA1a','STA1b','STA2'], dwellTime:5},
+ {id:'T3', name:'Haul King', type:'diesel', dir:'W', route:['STA2','M3','LOS','M2','STA1b','STA1a','ST','HILL','M1b','M1a','YARD'], speed:1.8, dwell:['STA2','STA1b','STA1a'], dwellTime:6}
+];
+const trainById = {}; TRAINS.forEach(t=>trainById[t.id]=t);
+const STATION_BLOCKS = new Set(['STA1a','STA1b','STA2']);
+
+// route polylines per train (concatenate block samples)
+const trainRoutePath = {}; // id -> array of Vector3 (world positions along route)
+for(const t of TRAINS){
+  const pts=[];
+  for(const bid of t.route){
+    for(const p of BLOCKS[bid].positions) pts.push(p.clone());
+  }
+  trainRoutePath[t.id]=pts;
+}
+const trainRouteLen = {}; for(const t of TRAINS) trainRouteLen[t.id]=trainRoutePath[t.id].length;
+
+// train runtime
+const runtime = {};
+for(const t of TRAINS){
+  runtime[t.id]={ train:t, dist:0, speed:0, targetSpeed:t.speed, state:'run', dwellTimer:0, currentBlock:t.route[0], blockPos:0, waitRoute:false, waitSignal:false, manualRed:false };
+}
+// single track direction lock
+let stDirLock = null;
+
+// ============ SIGNALS ============
+const signalForBlock = {}; // blockId -> signal id (except first block)
+BLOCK_IDS.forEach((id,i)=>{ if(i>0) signalForBlock[id]='SIG_'+id; });
+const signalAspect = {}; for(const id of BLOCK_IDS){ if(signalForBlock[id]) signalAspect[signalForBlock[id]]='RED'; }
+const manualRed = {}; for(const k in signalAspect) manualRed[k]=false;
+
+function computeOccupied(){
+  const occ = {}; for(const id of BLOCK_IDS) occ[id]=false;
+  for(const t of TRAINS){
+    const rt = runtime[t.id];
+    // block occupied if rt.dist is within (start,end) of block and route includes it
+    for(const bid of t.route){
+      const s=blockStart[bid], e=blockEnd[bid];
+      if(rt.dist > s && rt.dist < e) occ[bid]=true;
+    }
+  }
+  return occ;
+}
+function computeAspect(blockId){
+  const sig = signalForBlock[blockId];
+  if(!sig) return 'GREEN'; // no signal before first block
+  if(manualRed[sig]) return 'RED';
+  const occ = computeOccupied();
+  if(occ[blockId]) return 'RED';
+  const idx = blockIndex[blockId];
+  if(idx < BLOCK_IDS.length-1){
+    const nextId = BLOCK_IDS[idx+1];
+    if(occ[nextId] || computeAspect(nextId)==='RED') return 'YELLOW';
+  }
+  return 'GREEN';
+}
+function getAspect(blockId){
+  const sig = signalForBlock[blockId];
+  if(!sig) return 'GREEN';
+  if(manualRed[sig]) return 'RED';
+  return computeAspect(blockId);
+}
+
+// ============ ROUTE / SWITCH LOCKS ============
+const switchLocks = {}; // swId -> {owner, pos, releaseDist}
+SWITCHES.forEach(s=>switchLocks[s.id]=null);
+function canSetSwitch(swId, pos, owner){
+  const lock = switchLocks[swId];
+  if(!lock) return true;
+  if(lock.owner===owner) return true; // same owner can change? maybe allow same
+  if(lock.pos===pos) return true; // same pos ok
+  return false;
+}
+function setSwitchPos(swId, pos, owner){
+  const s = switchById[swId];
+  if(!canSetSwitch(swId,pos,owner)) return false;
+  // set visual target
+  s.userData.targetPos = pos;
+  switchLocks[swId] = {owner, pos, releaseDist: Infinity};
+  return true;
+}
+function releaseSwitchLocks(dist){
+  for(const swId in switchLocks){
+    const lock = switchLocks[swId];
+    if(lock && dist > lock.releaseDist){
+      switchLocks[swId]=null;
+    }
+  }
+}
+
+// request route between two consecutive blocks in a train's route
+function requestRouteBetween(t, fromBlock, toBlock){
+  // find pair req
+  const key = fromBlock+'->'+toBlock;
+  const req = PAIR_REQ_ALL[key];
+  if(!req) return true;
+  // check conflict
+  if(!canSetSwitch(req.sw, req.pos, t.id)){
+    return false;
+  }
+  setSwitchPos(req.sw, req.pos, t.id);
+  // set releaseDist: when train passes the end of toBlock? use blockEnd[toBlock]
+  if(switchLocks[req.sw]){
+    switchLocks[req.sw].releaseDist = blockEnd[toBlock];
+  }
+  return true;
+}
+
+// ============ TRAIN MOVEMENT ============
+function routeBlockAtDist(t, dist){
+  // find block in t.route whose interval contains dist; if dist at boundary choose next
+  for(let i=0;i<t.route.length;i++){
+    const bid=t.route[i];
+    if(dist >= blockStart[bid] && dist < blockEnd[bid]) return bid;
+  }
+  // at end
+  if(t.route.length>0) return t.route[t.route.length-1];
+  return t.route[0];
+}
+function nextBlockAfter(t, currentBlock){
+  const idx=t.route.indexOf(currentBlock);
+  if(idx>=0 && idx<t.route.length-1) return t.route[idx+1];
+  return null;
+}
+function updateTrain(t, dt){
+  const rt = runtime[t.id];
+  // process dwell
+  if(rt.state==='dwell'){
+    rt.dwellTimer-=dt;
+    if(rt.dwellTimer<=0){
+      rt.state='run';
+      rt.targetSpeed=t.speed;
+      rt.currentBlock = nextBlockAfter(rt.currentBlock? rt.currentBlock : t.route[0], rt.currentBlock? rt.currentBlock : t.route[0]);
+      if(!rt.currentBlock) rt.currentBlock=t.route[t.route.length-1];
+    }
+  }
+  // determine current block
+  rt.currentBlock = routeBlockAtDist(t, rt.dist);
+  // check if we should advance to next block
+  let currentBlock = rt.currentBlock;
+  // if train is at end of current block and next block's signal allows entry, and route ok
+  // find next block
+  const nb = nextBlockAfter(t, currentBlock);
+  if(nb){
+    // check if train has passed boundary (dist >= blockEnd[currentBlock])
+    if(rt.dist >= blockEnd[currentBlock] - 1e-6){
+      // try to enter next block
+      // check signal aspect for nb
+      const aspect = getAspect(nb);
+      if(aspect === 'RED'){
+        // wait, brake: ensure train stops at end of current block
+        rt.state='brake';
+        rt.targetSpeed=0;
+        // cap speed to stop at end of current block
+        const rem = blockEnd[currentBlock] - rt.dist;
+        if(rem>0) rt.speed = Math.min(rt.speed, Math.sqrt(2*1.5*rem));
+        return;
+      }
+      // check route/switch for transition currentBlock->nb
+      const routeOk = requestRouteBetween(rt, currentBlock, nb);
+      if(!routeOk){
+        rt.waitRoute=true;
+        rt.state='waitRoute';
+        return;
+      }
+      // release switch locks behind? after train enters nb, release locks for transitions up to nb
+      // advance current block
+      rt.currentBlock = nb;
+      // remove from previous block occupancy automatically via dist
+      // move into nb: dist already past boundary? set dist to start of nb? Actually train enters nb when dist > blockStart[nb]
+      // We'll move dist slightly? keep dist as is (it's at boundary). routeBlockAtDist will return nb if dist>=start.
+    }
+  }
+  // movement
+  // determine target speed based on state
+  let targetSpeed = t.speed;
+  if(rt.state==='brake') targetSpeed=0;
+  // yellow slowing: if next block's aspect is YELLOW, reduce speed
+  const nb2 = nextBlockAfter(t, rt.currentBlock);
+  if(nb2){
+    const aspectNext = getAspect(nb2);
+    if(aspectNext==='YELLOW'){
+      // slow down while approaching
+      targetSpeed = Math.min(targetSpeed, t.speed*0.5);
+    }
+  }
+  // stopping distance constraints
+  let maxSpeed = targetSpeed;
+  // if next block signal red, must stop at end of current block
+  if(nb2){
+    const aspectNext = getAspect(nb2);
+    if(aspectNext==='RED'){
+      const cur = rt.currentBlock;
+      const end = blockEnd[cur];
+      const rem = end - rt.dist;
+      if(rem>0){
+        const vStop = Math.sqrt(2*1.5*rem);
+        maxSpeed = Math.min(maxSpeed, vStop);
+      } else {
+        maxSpeed = 0;
+      }
+    }
+  }
+  // dwell check
+  if(STATION_BLOCKS.has(rt.currentBlock)){
+    rt.state='dwell';
+    rt.dwellTimer = rt.dwellTimer>0? rt.dwellTimer : t.dwellTime;
+    rt.targetSpeed=0;
+    maxSpeed=0;
+  }
+  rt.targetSpeed = maxSpeed;
+  // integrate
+  const v = rt.targetSpeed;
+  rt.dist += v*dt;
+  // clamp dist to total
+  if(rt.dist>trainRouteLen[t.id]) rt.dist=trainRouteLen[t.id];
+  // update state
+  if(rt.state!=='dwell' && rt.targetSpeed<=0 && rt.dist < trainRouteLen[t.id] && !nb2) rt.state='run';
+  // update switch locks release based on dist
+  releaseSwitchLocks(rt.dist);
+  // single track direction lock
+  if(rt.dist > blockStart['ST'] && rt.dist < blockEnd['ST']){
+    stDirLock = t.dir;
+  } else if(rt.dist >= blockEnd['ST']){
+    stDirLock = null;
+  }
+  // check single track entry for opposite direction
+  // handled in advance logic
+}
+// Override updateTrain with a cleaner version (the above is messy; we'll redefine)
+function updateTrainClean(t, dt){
+  const rt = runtime[t.id];
+  // dwell
+  if(rt.state==='dwell'){
+    rt.dwellTimer-=dt;
+    if(rt.dwellTimer<=0){
+      rt.state='run';
+      rt.targetSpeed=t.speed;
+      rt.dwellTimer=0;
+    }
+  }
+  // current block
+  rt.currentBlock = routeBlockAtDist(t, rt.dist);
+  // if at end of current block and next block exists, check entry
+  const nb = nextBlockAfter(t, rt.currentBlock);
+  if(nb && rt.dist >= blockEnd[rt.currentBlock] - 1e-6){
+    // try to enter nb
+    const aspect = getAspect(nb);
+    if(aspect==='RED'){
+      rt.state='brake';
+      rt.targetSpeed=0;
+      return;
+    }
+    // check route for transition currentBlock->nb
+    const routeOk = requestRouteBetween(rt, rt.currentBlock, nb);
+    if(!routeOk){
+      rt.state='waitRoute';
+      rt.targetSpeed=0;
+      return;
+    }
+    // single track check
+    if(nb==='ST'){
+      if(stDirLock && stDirLock!==t.dir){
+        rt.state='waitRoute';
+        rt.targetSpeed=0;
+        return;
+      }
+    }
+    rt.currentBlock = nb;
+  }
+  // movement
+  let targetSpeed = t.speed;
+  if(rt.state==='brake' || rt.state==='waitRoute') targetSpeed=0;
+  // yellow slow
+  if(nb){
+    const aspectNext = getAspect(nb);
+    if(aspectNext==='YELLOW'){
+      targetSpeed = Math.min(targetSpeed, t.speed*0.5);
+    }
+  }
+  // red stop at end of current block
+  if(nb){
+    const aspectNext = getAspect(nb);
+    if(aspectNext==='RED'){
+      const cur = rt.currentBlock;
+      const end = blockEnd[cur];
+      const rem = end - rt.dist;
+      if(rem<=0){
+        targetSpeed=0;
+      } else {
+        const vStop = Math.sqrt(2*1.5*rem);
+        targetSpeed = Math.min(targetSpeed, vStop);
+      }
+    }
+  }
+  // dwell if current block is station
+  if(STATION_BLOCKS.has(rt.currentBlock)){
+    rt.state='dwell';
+    if(rt.dwellTimer<=0) rt.dwellTimer=t.dwellTime;
+    rt.targetSpeed=0;
+  } else {
+    if(rt.state!=='dwell') rt.state='run';
+  }
+  // integrate
+  const v = rt.targetSpeed;
+  rt.dist += v*dt;
+  if(rt.dist>trainRouteLen[t.id]) rt.dist=trainRouteLen[t.id];
+  // update switch locks
+  releaseSwitchLocks(rt.dist);
+  // update single track lock
+  if(rt.dist > blockStart['ST'] && rt.dist < blockEnd['ST']){
+    stDirLock = t.dir;
+  } else if(rt.dist >= blockEnd['ST']){
+    stDirLock = null;
+  }
+}
+// assign updateTrain = updateTrainClean (we'll just call clean)
+
+// ============ SCENE SETUP ============
+let scene, camera, renderer, controls;
+let clock = new THREE.Clock();
+let timeScale = 1;
+let paused = false;
+let dayNight = 0;
+let uiVisible = true;
+let camFollowTrain = null;
+let raycaster = new THREE.Raycaster();
+let mouse = new THREE.Vector2();
+
+// renderer
+function initRenderer(){
+  const canvas = document.getElementById('app');
+  // We'll create renderer with a canvas appended
+  const c = document.createElement('canvas');
+  c.id='mainCanvas';
+  canvas.appendChild(c);
+  renderer = new THREE.WebGLRenderer({canvas, antialias:true});
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x87b5d9);
+  camera = new THREE.PerspectiveCamera(60, window.innerWidth/window.innerHeight, 0.1, 500);
+  camera.position.set(30,-40,30);
+  controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping=true;
+}
+initRenderer();
+
+// lights
+scene.add(new THREE.HemisphereLight(0xffffff, 0x888888, 0.8));
+const dirLight = new THREE.DirectionalLight(0xffffff, 1.2);
+dirLight.position.set(20,30,10);
+scene.add(dirLight);
+
+// world: table
+const tableMat = new THREE.MeshStandardMaterial({color:0x8b5a2b, roughness:0.8});
+const table = new THREE.Mesh(new THREE.BoxGeometry(60,2,40), tableMat);
+table.position.set(0, -1.01, 0);
+scene.add(table);
+// ground plane
+const groundMat = new THREE.MeshStandardMaterial({color:0x6b8f4e, roughness:1});
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(80,60), groundMat);
+ground.rotation.x=-Math.PI/2;
+ground.position.set(0, -1.02, 0);
+scene.add(ground);
+
+// materials
+function makeMat(color, emissive, emissiveIntensity){
+  return new THREE.MeshStandardMaterial({color, roughness:0.7, metalness:0.1, emissive:emissive||null, emissiveIntensity:emissiveIntensity||0});
+}
+const matSteel = makeMat(0x999999);
+const matDark = makeMat(0x222222);
+const matRail = makeMat(0xcccccc);
+const matBallast = makeMat(0x777777);
+const matWood = makeMat(0x8b5a2b);
+const matRoof = makeMat(0x553333);
+const matGlass = makeMat(0x88ffff, null, 0);
+
+// build world features
+function buildHill(){
+  const hillGeo = new THREE.SphereGeometry(4, 16, 12);
+  const hill = new THREE.Mesh(hillGeo, makeMat(0x7a9a5b));
+  hill.position.set(-8, 1.5, -4);
+  hill.scale.set(1.5,0.8,1.5);
+  scene.add(hill);
+  // tunnel
+  const tunnelGeo = new THREE.CylinderGeometry(1.2,1.2,5,12);
+  tunnelGeo.rotateZ(Math.PI/2); // axis along x? cylinder axis is z; rotate to x
+  // Actually rotate to align x: rotation.y = PI/2
+  tunnelGeo.rotation.y = Math.PI/2;
+  const tunnel = new THREE.Mesh(tunnelGeo, makeMat(0x111111));
+  tunnel.position.set(-8, 1.5, -4);
+  scene.add(tunnel);
+}
+function buildRiver(){
+  const riverGeo = new THREE.BoxGeometry(2, 0.6, 24);
+  const river = new THREE.Mesh(riverGeo, makeMat(0x2a6fd6));
+  river.position.set(8, 0.3, 0);
+  scene.add(river);
+  // bridge deck
+  const bridgeDeck = new THREE.Mesh(new THREE.BoxGeometry(0.5,0.2,1), makeMat(0x999999));
+  bridgeDeck.position.set(8, 1.2, -2);
+  scene.add(bridgeDeck);
+  // bridge supports
+  for(const z of [-6,2]){
+    const sup = new THREE.Mesh(new THREE.BoxGeometry(0.8,1.2,0.8), matSteel);
+    sup.position.set(8, 0.6, z);
+    scene.add(sup);
+  }
+}
+function buildVillage(){
+  function house(x,z,scale=1){
+    const h = new THREE.Mesh(new THREE.BoxGeometry(2*scale,1.5*scale,2*scale), matWood);
+    h.position.set(x,z,1.5*scale);
+    scene.add(h);
+    const roof = new THREE.Mesh(new THREE.ConeGeometry(1.6*scale,1*scale,4), matRoof);
+    roof.position.set(x,z,3*scale);
+    scene.add(roof);
+    // chimney
+    const ch = new THREE.Mesh(new THREE.BoxGeometry(0.2*scale,0.8*scale,0.2*scale), matDark);
+    ch.position.set(x+0.5*scale,z,2.2*scale);
+    scene.add(ch);
+  }
+  house(-16,-6); house(-16,2); house(16,-6); house(16,2);
+  // church
+  const church = new THREE.Mesh(new THREE.BoxGeometry(2,2,2), matWood);
+  church.position.set(0,-8,1);
+  scene.add(church);
+  const cross1 = new THREE.Mesh(new THREE.BoxGeometry(0.2,1,0.2), matDark);
+  cross1.position.set(0,-8,3);
+  scene.add(cross1);
+  const cross2 = new THREE.Mesh(new THREE.BoxGeometry(1,0.2,0.2), matDark);
+  cross2.position.set(0,-8,3);
+  scene.add(cross2);
+  // trees
+  function tree(x,z,s=1){
+    const t = new THREE.Mesh(new THREE.CylinderGeometry(0.3*s,0.4*s,1*s), matWood);
+    t.position.set(x,z,0.5*s);
+    scene.add(t);
+    const c = new THREE.Mesh(new THREE.ConeGeometry(0.8*s,1.2*s,5), matRoof);
+    c.position.set(x,z,1.6*s);
+    scene.add(c);
+  }
+  for(let i=0;i<5;i++){ tree(-14+i*3, -10); tree(-14+i*3, 6); tree(14+i*3, -10); tree(14+i*3, 6); }
+  // fences
+  function fence(x,z,dir){
+    for(let i=0;i<3;i++){
+      const p = new THREE.Mesh(new THREE.BoxGeometry(0.1,0.5,0.1), matDark);
+      p.position.set(x,0.25,z+dir*i*1.5);
+      scene.add(p);
+      const l1 = new THREE.Mesh(new THREE.BoxGeometry(1,0.05,0.05), matDark);
+      l1.position.set(x,0.1,z+dir*i*1.5);
+      scene.add(l1);
+      const l2 = new THREE.Mesh(new THREE.BoxGeometry(1,0.05,0.05), matDark);
+      l2.position.set(x,0.1,z+dir*(i*1.5+1));
+      scene.add(l2);
+    }
+  }
+  fence(-18,-4,'z'); fence(18,-4,'z');
+}
+function buildRoads(){
+  // road along z at x=12 (vertical)
+  const roadGeo = new THREE.BoxGeometry(1,0.2,24);
+  const road = new THREE.Mesh(roadGeo, makeMat(0xcccccc));
+  road.position.set(12,0.1,0);
+  scene.add(road);
+  // road along x at z=-4 (horizontal) maybe
+}
+function buildLevelCrossing(){
+  // barriers at x=12
+  const barrierMat = makeMat(0x222222);
+  const barrierL = new THREE.Group();
+  const arm1 = new THREE.Mesh(new THREE.BoxGeometry(0.2,0.1,2), barrierMat);
+  arm1.position.set(0,0.05,-1);
+  barrierL.add(arm1);
+  const arm2 = new THREE.Mesh(new THREE.BoxGeometry(0.2,0.1,2), barrierMat);
+  arm2.position.set(0,0.05,1);
+  barrierL.add(arm2);
+  barrierL.position.set(12,0.5,-6);
+  scene.add(barrierL);
+  const barrierR = new THREE.Group();
+  const arm3 = new THREE.Mesh(new THREE.BoxGeometry(0.2,0.1,2), barrierMat);
+  arm3.position.set(0,0.05,-1);
+  barrierR.add(arm3);
+  const arm4 = new THREE.Mesh(new THREE.BoxGeometry(0.2,0.1,2), barrierMat);
+  arm4.position.set(0,0.05,1);
+  barrierR.add(arm4);
+  barrierR.position.set(12,0.5,6);
+  scene.add(barrierR);
+  // red lights
+  const lightMat = new THREE.MeshStandardMaterial({color:0xff0000, emissive:0xff0000, emissiveIntensity:2});
+  const lightL = new THREE.Mesh(new THREE.SphereGeometry(0.15,8,8), lightMat);
+  lightL.position.set(12.1,0.8,-6);
+  scene.add(lightL);
+  const lightR = new THREE.Mesh(new THREE.SphereGeometry(0.15,8,8), lightMat);
+  lightR.position.set(12.1,0.8,6);
+  scene.add(lightR);
+  barrierL.userData.down=false; barrierR.userData.down=false;
+}
+function buildTrackVisuals(){
+  // For each block, create rails (lines), sleepers (instanced boxes), ballast
+  // We'll create simple line for rails and instanced boxes for sleepers
+  // Use merged geometry? We'll use InstancedMesh for sleepers.
+  const sleeperGeo = new THREE.BoxGeometry(0.2,0.15,0.5);
+  const ballastGeo = new THREE.BoxGeometry(0.4,0.1,0.8);
+  // create two InstancedMesh: sleepers and ballast
+  // We'll write a function to populate along a block's samples
+  const instS = new THREE.InstancedMesh(sleeperGeo, matBallast, 200);
+  const instB = new THREE.InstancedMesh(ballastGeo, matBallast, 200);
+  scene.add(instS, instB);
+  const dummy = new THREE.Object3D();
+  let si=0, bi=0;
+  for(const id of BLOCK_IDS){
+    const block = BLOCKS[id];
+    const step = Math.max(1, Math.floor(block.positions.length/6));
+    for(let i=0;i<block.positions.length-1;i+=step){
+      const p0=block.positions[i];
+      const p1=block.positions[i+1];
+      const mid=new THREE.Vector3().lerpVectors(p0,p1,0.5);
+      // offset z to one side for ballast
+      const t = new THREE.Vector3().subVectors(p1,p0);
+      if(t.length()>1e-6) t.divideScalar(t.length());
+      const off = new THREE.Vector3(0,0,0.4);
+      const pos = mid.clone().add(off);
+      dummy.position.copy(pos);
+      dummy.rotation.set(0, Math.atan2(t.x, -t.z), 0); // orient along tangent roughly
+      dummy.updateMatrix();
+      instS.setMatrixAt(dummy.matrix, si++);
+      instB.setMatrixAt(dummy.matrix, bi++);
+    }
+  }
+  instS.count=si; instB.count=bi;
+  // rails as lines
+  for(const id of BLOCK_IDS){
+    const block=BLOCKS[id];
+    const pts=[];
+    for(const p of block.positions){
+      // offset z
+      pts.push(new THREE.Vector3(p.x, 0, p.z+0.2));
+    }
+    const geo = new THREE.BufferGeometry().setFromPoints(pts);
+    const line = new THREE.Line(geo, new THREE.LineBasicMaterial({color:0x444444}));
+    scene.add(line);
+  }
+}
+buildHill(); buildRiver(); buildVillage(); buildRoads(); buildLevelCrossing(); buildTrackVisuals();
+
+// ============ SIGNALS VISUAL ============
+const signalPosts = {};
+for(const id of BLOCK_IDS){
+  if(!signalForBlock[id]) continue;
+  const sigId = signalForBlock[id];
+  // find boundary position: end of previous block
+  const idx = blockIndex[id];
+  const prevId = BLOCK_IDS[idx-1];
+  // boundary point: interpolate at blockEnd[prevId]
+  const d = blockEnd[prevId];
+  // find point at distance d along previous block? Use global path: use trainRoutePath? Simple: use midpoint of prev block end
+  // We'll place at end of prev block: use last position of prev block
+  const prevBlock = BLOCKS[prevId];
+  const pos = prevBlock.positions[prevBlock.positions.length-1].clone();
+  // post
+  const postGeo = new THREE.CylinderGeometry(0.12,0.18,1.4,8);
+  const post = new THREE.Mesh(postGeo, matSteel);
+  post.position.set(pos.x, 0.7, pos.z);
+  scene.add(post);
+  // lamp head
+  const lampGeo = new THREE.SphereGeometry(0.25,8,8);
+  const lampMat = new THREE.MeshStandardMaterial({color:0xff0000, emissive:0xff0000, emissiveIntensity:1});
+  const lamp = new THREE.Mesh(lampGeo, lampMat);
+  lamp.position.set(pos.x, 1.5, pos.z);
+  scene.add(lamp);
+  const light = new THREE.PointLight(0xff0000, 2, 6);
+  light.position.set(pos.x, 1.5, pos.z);
+  scene.add(light);
+  signalPosts[sigId]={post,lamp,light, aspect:'RED'};
+}
+// update signal lamp colors per aspect
+function updateSignalVisuals(){
+  for(const sigId in signalPosts){
+    const s = signalPosts[sigId];
+    const blockId = sigId.replace('SIG_','');
+    const aspect = getAspect(blockId);
+    if(manualRed[sigId]) aspect='RED';
+    s.aspect = aspect;
+    const color = aspect==='RED'?0xff0000: aspect==='YELLOW'?0xffff00:0x00ff00;
+    s.lamp.material.color.set(color);
+    s.lamp.material.emissive.set(color);
+    s.light.color.set(color);
+  }
+}
+
+// ============ SWITCHES VISUAL ============
+const switchMeshes = {};
+SWITCHES.forEach(s=>{
+  // create a base and two blades
+  const base = new THREE.Mesh(new THREE.BoxGeometry(1,0.3,0.8), matSteel);
+  // place at some position: we'll place at origin for now; better at block boundary
+  // We'll position at a point along track: use block M1a/M1b boundary
+  // For simplicity, position near x=-13, z=-4
+  base.position.set(-13, 0.15, -4);
+  scene.add(base);
+  const bladeGeo = new THREE.BoxGeometry(0.15,0.6,0.4);
+  const blade1 = new THREE.Mesh(bladeGeo, matDark);
+  blade1.position.set(0,0.3,0.2);
+  const blade2 = new THREE.Mesh(bladeGeo, matDark);
+  blade2.position.set(0,0.3,-0.2);
+  const pivot = new THREE.Group();
+  pivot.add(blade1, blade2);
+  pivot.position.copy(base.position);
+  scene.add(pivot);
+  s.userData={base, pivot, blade1, blade2, targetPos:0, currentPos:0};
+  switchMeshes[s.id]=s;
+});
+function updateSwitchVisuals(){
+  for(const swId in switchMeshes){
+    const s=switchMeshes[swId];
+    const target = s.userData.targetPos;
+    // animate blade angle: pos0 -> -0.5, pos1 -> +0.5
+    const angle = (target===1? 0.5 : -0.5);
+    s.userData.blade1.rotation.z = lerp(s.userData.currentPos, angle, 0.2);
+    s.userData.blade2.rotation.z = lerp(s.userData.currentPos, -angle, 0.2);
+    s.userData.currentPos = angle;
+  }
+}
+
+// ============ TRAINS VISUAL ============
+function buildSteamTrain(){
+  // create group
+  const g = new THREE.Group();
+  // locomotive body
+  const loco = new THREE.Mesh(new THREE.BoxGeometry(2,1,2), makeMat(0x8B0000));
+  loco.position.set(0,1,0);
+  g.add(loco);
+  // boiler cylinder
+  const boiler = new THREE.Mesh(new THREE.CylinderGeometry(0.8,0.8,1.5,10), makeMat(0x8B0000));
+  boiler.position.set(0,1.5,0);
+  g.add(boiler);
+  // chimney
+  const chimney = new THREE.Mesh(new THREE.CylinderGeometry(0.15,0.25,0.8,6), matDark);
+  chimney.position.set(0,2.2,0);
+  g.add(chimney);
+  // tender
+  const tender = new THREE.Mesh(new THREE.BoxGeometry(1.6,0.8,2), makeMat(0x8B0000));
+  tender.position.set(0,-0.5,0);
+  g.add(tender);
+  // coaches
+  for(let i=1;i<=3;i++){
+    const c = new THREE.Mesh(new THREE.BoxGeometry(1.5,0.9,2), makeMat(0x333333));
+    c.position.set(0,-0.5,-i*2.2);
+    g.add(c);
+    // windows
+    for(let w=0;w<2;w++){
+      const win = new THREE.Mesh(new THREE.BoxGeometry(0.3,0.4,0.1), matGlass);
+      win.position.set(-0.5,-0.1,-i*2.2+w*1.5);
+      g.add(win);
+    }
+  }
+  // wheels (simple cylinders)
+  for(let i=0;i<4;i++){
+    const wheel = new THREE.Mesh(new THREE.CylinderGeometry(0.2,0.2,0.4,8), matDark);
+    wheel.rotation.z=Math.PI/2;
+    wheel.position.set(-0.8+i*0.8, 0.2, 0.9);
+    g.add(wheel);
+    const wheel2 = new THREE.Mesh(new THREE.CylinderGeometry(0.2,0.2,0.4,8), matDark);
+    wheel2.rotation.z=Math.PI/2;
+    wheel2.position.set(-0.8+i*0.8, 0.2, -0.9);
+    g.add(wheel2);
+  }
+  return g;
+}
+function buildElectricTrain(){
+  const g = new THREE.Group();
+  // locomotive
+  const loco = new THREE.Mesh(new THREE.BoxGeometry(2,1.2,2), makeMat(0x111111));
+  loco.position.set(0,1,0);
+  g.add(loco);
+  // pantograph
+  const pan = new THREE.Mesh(new THREE.BoxGeometry(0.3,0.1,1), matSteel);
+  pan.position.set(0,1.8,0);
+  g.add(pan);
+  // cars (multiple units)
+  for(let i=1;i<=3;i++){
+    const c = new THREE.Mesh(new THREE.BoxGeometry(1.6,0.9,2), makeMat(0x222222));
+    c.position.set(0,-0.5,-i*2.2);
+    g.add(c);
+  }
+  // sliding doors (front and back)
+  const doorL = new THREE.Mesh(new THREE.BoxGeometry(0.1,0.9,2), matSteel);
+  doorL.position.set(-1.1,0.9,0);
+  g.add(doorL);
+  const doorR = new THREE.Mesh(new THREE.BoxGeometry(0.1,0.9,2), matSteel);
+  doorR.position.set(1.1,0.9,0);
+  g.add(doorR);
+  return g;
+}
+function buildDieselTrain(){
+  const g = new THREE.Group();
+  // locomotive
+  const loco = new THREE.Mesh(new THREE.BoxGeometry(2,1.2,2), makeMat(0x333333));
+  loco.position.set(0,1,0);
+  g.add(loco);
+  // tank wagon
+  const tank = new THREE.Mesh(new THREE.CylinderGeometry(0.5,0.5,1.5,8), makeMat(0x8B2500));
+  tank.position.set(0,-0.5,-1);
+  g.add(tank);
+  // box van
+  const box = new THREE.Mesh(new THREE.BoxGeometry(1.5,1,2), makeMat(0x555555));
+  box.position.set(0,-0.5,-3.2);
+  g.add(box);
+  // flat wagon with containers
+  for(let i=0;i<4;i++){
+    const cont = new THREE.Mesh(new THREE.BoxGeometry(0.8,1,1), makeMat(0x00aa00));
+    cont.position.set(-1.5+i*1.5,0.5,-5.4);
+    g.add(cont);
+  }
+  // hopper
+  const hopper = new THREE.Mesh(new THREE.ConeGeometry(0.8,1,4), makeMat(0x666666));
+  hopper.position.set(0,-0.5,-7.5);
+  g.add(hopper);
+  return g;
+}
+const trainModels = {};
+for(const t of TRAINS){
+  let g;
+  if(t.type==='steam') g=buildSteamTrain();
+  else if(t.type==='electric') g=buildElectricTrain();
+  else g=buildDieselTrain();
+  g.userData.trainId=t.id;
+  g.userData.vehicleOffset=0;
+  scene.add(g);
+  trainModels[t.id]=g;
+}
+
+// train vehicle offsets: each train has a set of vehicle positions along route (distance offsets)
+const vehicleOffsets = {
+  T1:[-1.5,-3.5,-5.5], // along track distances (approximate, relative to loco)
+  T2:[-1.5,-3.5,-5.5],
+  T3:[-1.5,-3.5,-5.5,-7.5]
+};
+// We'll map: train model root position set from train dist; children offsets applied by moving groups along tangent.
+// Simpler: each model is a group; we'll set its position to pointAt(train.dist) and rotate; children keep local offsets.
+// For vehicle following, we'll adjust child positions each frame based on train.dist + offset.
+
+// ============ UPDATE TRAIN VISUALS ============
+function pointAtRoute(trainId, dist){
+  const pts = trainRoutePath[trainId];
+  if(dist<=0) return {pos:pts[0].clone(), tan:pts[0].clone().sub(pts[1]||pts[0]).normalize()};
+  if(dist>=pts.length-1) return {pos:pts[pts.length-1].clone(), tan:(pts[pts.length-1].clone().sub(pts[pts.length-2])).normalize()};
+  // find segment
+  let i=0;
+  while(i<pts.length-1 && dist>0){
+    const segLen = pts[i+1].distanceTo(pts[i]);
+    if(dist<=segLen){ 
+      const t = dist/segLen;
+      const pos = pts[i].clone().lerp(pts[i+1], t);
+      const tan = new THREE.Vector3().subVectors(pts[i+1],pts[i]);
+      if(tan.length()>1e-6) tan.divideScalar(tan.length()); else tan.set(0,0,1);
+      return {pos, tan};
+    }
+    dist-=segLen;
+    i++;
+  }
+  return {pos:pts[i].clone(), tan:new THREE.Vector3()};
+}
+function updateTrainVisuals(){
+  for(const t of TRAINS){
+    const rt = runtime[t.id];
+    const g = trainModels[t.id];
+    if(!g) continue;
+    // position at rt.dist
+    const p = pointAtRoute(t.id, rt.dist);
+    g.position.copy(p.pos);
+    // orient: forward along tan, up = y
+    const up = new THREE.Vector3(0,1,0);
+    const quat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0,0,-1), p.tan.clone().add(up.clone().negate()).normalize());
+    g.quaternion.copy(quat);
+    // adjust vehicle offsets: children are in local space already? We'll set local positions of model parts relative to group.
+    // For simplicity, we move the model group; children offsets are baked in local coords.
+  }
+}
+
+// smoke / steam puffs
+function createSmoke(trainId){
+  const puffs = [];
+  const g = trainModels[trainId];
+  // chimney position local (0,2.2,0)
+  for(let i=0;i<5;i++){
+    const puff = new THREE.Mesh(new THREE.SphereGeometry(0.2,6,6), new THREE.MeshBasicMaterial({color:0xffffff, transparent:true, opacity:0.6}));
+    puff.position.set(0,2.5,0);
+    g.add(puff);
+    puffs.push({mesh:puff, life:0, maxLife:2});
+  }
+  return puffs;
+}
+const allPuffs = {};
+for(const t of TRAINS) allPuffs[t.id]=createSmoke(t.id);
+
+// ============ CARS (road vehicles) ============
+function buildCars(){
+  const cars=[];
+  for(let i=0;i<4;i++){
+    const car = new THREE.Group();
+    const body = new THREE.Mesh(new THREE.BoxGeometry(1.5,0.6,0.8), makeMat(0xff8800));
+    body.position.set(0,0.5,0);
+    car.add(body);
+    const cabin = new THREE.Mesh(new THREE.BoxGeometry(1,0.5,0.8), makeMat(0x444444));
+    cabin.position.set(0,1,0);
+    car.add(cabin);
+    // place on road at x=12, z positions
+    car.position.set(12, 0.5, -8+i*4);
+    car.userData.vel = (i%2? -1:1)*0.5;
+    car.userData.dir = i%2? -1:1;
+    car.userData.range=[-12,12];
+    scene.add(car);
+    cars.push(car);
+  }
+  return cars;
+}
+const cars = buildCars();
+
+// ============ LEVEL CROSSING CONTROL ============
+let crossingActive = false;
+function setCrossing(active){
+  crossingActive = active;
+  // barriers down
+  const barrierL = scene.children.find(c=>c.userData&&c.userData.down!==undefined);
+  // find barrier groups: we'll store references
+}
+// We'll store barrier groups globally
+const barrierGroups = [];
+// find them: they were added; let's store via scene traversal later.
+
+// ============ TIME / DAY NIGHT ============
+function setDayNight(n){
+  dayNight = n;
+  scene.background = new THREE.Color().setHSL(0.65 - n*0.2, 0.6, 0.5 + n*0.1);
+  const hemi = scene.children.find(c=>c.isHemisphereLight);
+  if(hemi) hemi.intensity = 0.5 + n*0.7;
+  dirLight.intensity = 0.5 + n*1.5;
+  // toggle emissive for lamps: simple
+  for(const sigId in signalPosts){
+    const s=signalPosts[sigId];
+    s.lamp.material.emissiveIntensity = 1 + dayNight*3;
+  }
+}
+
+// ============ UI ============
+const ui = {
+  trainPanels: document.getElementById('trainPanels'),
+  diagram: document.getElementById('diagram'),
+  dayNightSlider: document.getElementById('dayNight'),
+  btnPause: document.getElementById('btnPause'),
+  btnSpeed1: document.getElementById('btnSpeed1'),
+  btnSpeed2: document.getElementById('btnSpeed2'),
+  btnSpeed4: document.getElementById('btnSpeed4'),
+  btnToggleDiagram: document.getElementById('btnToggleDiagram'),
+  btnToggleBlockColor: document.getElementById('btnToggleBlockColor'),
+  btnToggleReserved: document.getElementById('btnToggleBlockColor'),
+  btnHideUI: document.getElementById('btnHideUI'),
+  camPresets: document.querySelectorAll('[data-pres]'),
+  btnFollow: document.getElementById('btnFollow')
+};
+// fix duplicate id reference (btnToggleReserved has same id as block color? we'll fix)
+ui.btnToggleReserved = document.getElementById('btnToggleReserved') || ui.btnToggleBlockColor;
+// Actually create separate button for reserved in HTML? We'll rely on existing.
+
+// create train panels
+function createTrainPanels(){
+  ui.trainPanels.innerHTML='';
+  for(const t of TRAINS){
+    const panel = document.createElement('div');
+    panel.className='trainPanel';
+    panel.innerHTML = `<h4>${t.name}</h4><div>Speed: --</div><div>Block: --</div><div>Next signal: --</div><div>State: --</div>`;
+    ui.trainPanels.appendChild(panel);
+    t.uiPanel = panel;
+  }
+}
+createTrainPanels();
+
+// diagram drawing
+let showDiagram = true;
+let colorByBlock = true;
+let showReserved = true;
+function drawDiagram(){
+  const canvas = ui.diagram;
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  // draw blocks as lines (simplified)
+  // We'll draw a horizontal schematic: each block as segment
+  const yBase = 100;
+  let x = 10;
+  const blockW = (canvas.width-20)/BLOCK_IDS.length;
+  for(let i=0;i<BLOCK_IDS.length;i++){
+    const id=BLOCK_IDS[i];
+    ctx.fillStyle = colorByBlock ? (computeOccupied()[id]? 'orange':'lightblue') : 'lightblue';
+    ctx.fillRect(x, yBase, blockW, 20);
+    ctx.strokeStyle='#fff';
+    ctx.strokeRect(x, yBase, blockW, 20);
+    ctx.fillStyle='#fff';
+    ctx.fillText(id, x+2, yBase+14);
+    x+=blockW;
+  }
+  // signals
+  x=10;
+  for(let i=1;i<BLOCK_IDS.length;i++){
+    const id=BLOCK_IDS[i];
+    const sig=signalForBlock[id];
+    if(!sig) continue;
+    const aspect = getAspect(id);
+    const col = aspect==='RED'?'red': aspect==='YELLOW'?'yellow':'green';
+    ctx.beginPath();
+    ctx.arc(x+blockW/2, yBase-10, 6, 0, TAU);
+    ctx.fillStyle=col;
+    ctx.fill();
+    ctx.strokeStyle='#000';
+    ctx.stroke();
+    x+=blockW;
+  }
+  // trains as labels
+  for(const t of TRAINS){
+    const rt = runtime[t.id];
+    // find current block
+    const bid = routeBlockAtDist(rt, rt.dist);
+    const idx = blockIndex[bid];
+    const bx = 10 + idx*blockW + blockW/2;
+    ctx.beginPath();
+    ctx.arc(bx, yBase+30, 8, 0, TAU);
+    ctx.fillStyle=t.id;
+    ctx.fill();
+    ctx.fillStyle='#fff';
+    ctx.fillText(t.id, bx-6, yBase+34);
+  }
+}
+setInterval(drawDiagram, 500);
+
+// ============ EVENT HANDLERS ============
+// signal click: raycast against signal post meshes
+function onCanvasClick(e){
+  if(!uiVisible) return;
+  const rect = renderer.domElement.getBoundingClientRect();
+  mouse.x = ((e.clientX-rect.left)/rect.width)*2-1;
+  mouse.y = -((e.clientY-rect.top)/rect.height)*2+1;
+  raycaster.setFromCamera(mouse, camera);
+  const meshes = [];
+  // collect signal posts, train models, switch bases
+  for(const sigId in signalPosts){
+    meshes.push(signalPosts[sigId].post);
+  }
+  for(const t of TRAINS){
+    meshes.push(trainModels[t.id]);
+  }
+  for(const swId in switchMeshes){
+    meshes.push(switchMeshes[swId].base);
+  }
+  const intersects = raycaster.intersectObjects(meshes);
+  if(intersects.length>0){
+    const obj = intersects[0].object;
+    // find signal
+    for(const sigId in signalPosts){
+      if(signalPosts[sigId].post===obj){
+        manualRed[sigId] = !manualRed[sigId];
+        // update UI
+        drawDiagram();
+        return;
+      }
+    }
+    // train click: follow
+    for(const t of TRAINS){
+      if(trainModels[t.id]===obj){
+        camFollowTrain = t.id;
+        // stop orbit, follow
+        controls.enabled = false;
+        return;
+      }
+    }
+  }
+}
+renderer.domElement.addEventListener('click', onCanvasClick);
+
+// UI buttons
+ui.btnPause.addEventListener('click', ()=>{
+  paused=!paused;
+  ui.btnPause.textContent = paused?'Play':'Pause';
+});
+function setSpeed(s){
+  timeScale=s;
+  [ui.btnSpeed1,ui.btnSpeed2,ui.btnSpeed4].forEach(b=>b.classList.remove('active'));
+  if(s===1) ui.btnSpeed1.classList.add('active');
+  if(s===2) ui.btnSpeed2.classList.add('active');
+  if(s===4) ui.btnSpeed4.classList.add('active');
+}
+ui.btnSpeed1.addEventListener('click',()=>setSpeed(1));
+ui.btnSpeed2.addEventListener('click',()=>setSpeed(2));
+ui.btnSpeed4.addEventListener('click',()=>setSpeed(4));
+ui.dayNightSlider.addEventListener('input', (e)=>{
+  setDayNight(parseFloat(e.target.value));
+});
+ui.btnHideUI.addEventListener('click', ()=>{
+  uiVisible=false;
+  document.getElementById('ui').classList.add('hidden');
+});
+ui.btnToggleDiagram.addEventListener('click', ()=>{
+  showDiagram = !showDiagram;
+  ui.diagram.style.display = showDiagram? 'block':'none';
+});
+ui.btnToggleBlockColor.addEventListener('click', ()=>{
+  colorByBlock = !colorByBlock;
+  drawDiagram();
+});
+// reserved toggle
+const btnReserved = document.getElementById('btnToggleReserved');
+if(btnReserved){
+  btnReserved.addEventListener('click', ()=>{
+    showReserved = !showReserved;
+  });
+}
+// presets
+let camPreset = null;
+function setCameraPreset(preset){
+  // set camera position and target
+  const positions = {
+    station: [0,-30,0],
+    bridge: [8,-20,5],
+    crossing: [12,-20,0],
+    overview: [25,-35,25]
+  };
+  const targets = {
+    station: [0,0,0],
+    bridge: [8,0,-2],
+    crossing: [12,0,0],
+    overview: [0,0,0]
+  };
+  camera.position.set(...positions[preset]);
+  controls.target.set(...targets[preset]);
+}
+for(const btn of ui.camPresets){
+  btn.addEventListener('click', ()=>{
+    const p = btn.dataset.pref;
+    setCameraPreset(p);
+  });
+}
+ui.btnFollow.addEventListener('click', ()=>{
+  camFollowTrain = null;
+  controls.enabled = true;
+});
+
+// ============ MAIN LOOP ============
+function animate(){
+  requestAnimationFrame(animate);
+  const dt = clock.getDelta();
+  if(paused) return;
+  const scaled = dt*timeScale;
+  // update trains
+  for(const t of TRAINS){
+    updateTrainClean(t, scaled);
+  }
+  // update visuals
+  for(const t of TRAINS){
+    updateTrainVisuals();
+  }
+  // smoke puffs
+  for(const t of TRAINS){
+    const puffs = allPuffs[t.id];
+    for(const p of puffs){
+      p.life+=scaled;
+      if(p.life>p.maxLife){
+        p.mesh.visible=false;
+      } else {
+        p.mesh.position.y -= scaled*0.5;
+        p.mesh.position.x += Math.sin(p.life)*0.2;
+        p.mesh.visible=true;
+      }
+    }
+  }
+  // cars movement
+  for(const car of cars){
+    if(car.userData.range){
+      car.position.z += car.userData.vel*scaled;
+      if(car.position.z>car.userData.range[1] || car.position.z<car.userData.range[0]){
+        car.userData.vel*=-1;
+      }
+    }
+  }
+  // barrier control: if crossingActive, lower barriers
+  // find barrier groups: we stored none; we'll skip auto
+  // update signal visuals
+  updateSignalVisuals();
+  updateSwitchVisuals();
+  // update diagram
+  drawDiagram();
+  // camera follow
+  if(camFollowTrain){
+    const t = trainById[camFollowTrain];
+    if(t){
+      const rt = runtime[camFollowTrain];
+      const p = pointAtRoute(camFollowTrain, rt.dist);
+      controls.target.copy(p.pos);
+      camera.position.copy(p.pos).add(new THREE.Vector3(0,-8,5));
+    }
+  }
+  controls.update();
+  renderer.render(scene, camera);
+}
+animate();
+
+// resize
+window.addEventListener('resize', ()=>{
+  camera.aspect=window.innerWidth/window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// hide loading
+setTimeout(()=>{
+  document.getElementById('loading').style.display='none';
+},500);
+</script>
+</body>
+</html>
