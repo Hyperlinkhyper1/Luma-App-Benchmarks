@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>3D Fluid Simulation Benchmark</title>
+<style>
+html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#111;font-family:Arial,sans-serif}
+#ui{position:absolute;top:10px;left:10px;z-index:10;background:rgba(0,0,0,0.6);padding:8px;border-radius:8px;color:#fff;font-size:12px}
+#ui label{display:block;margin:2px 0}
+#ui input[type=range]{width:120px}
+#ui select,#ui button{padding:2px 5px}
+#stats{position:absolute;bottom:10px;left:10px;z-index:10;background:rgba(0,0,0,0.6);padding:5px;border-radius:5px;color:#0f0;font-size:12px}
+#info{position:absolute;top:10px;right:10px;z-index:10;background:rgba(0,0,0,0.6);padding:5px;border-radius:5px;color:#fff;font-size:12px}
+canvas{display:block}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<div id="ui">
+<select id="scenario">
+<option>DAM BREAK</option>
+<option>DOUBLE DAM</option>
+<option>DROP</option>
+<option>FAUCET</option>
+<option>WAVE MACHINE</option>
+</select>
+<label>Visc <input type="range" id="visc" min="0" max="1" step="0.01" value="0.1"></label>
+<label>Particles <input type="range" id="particleCount" min="1000" max="50000" step="1000" value="20000"></label>
+<label>Gravity <input type="range" id="gravity" min="0" max="2" step="0.1" value="1"></label>
+<label>Time step <input type="range" id="timeStep" min="0.001" max="0.1" step="0.001" value="0.016"></label>
+<button id="pause">Pause</button>
+<button id="step">Step</button>
+<button id="reset">Reset</button>
+<label><input type="checkbox" id="rawParticles" checked> Raw particles</label>
+<label><input type="checkbox" id="showUI"> Hide UI</label>
+</div>
+<div id="stats">FPS: 0 | Particles: 0 | SimTime: 0 ms</div>
+<div id="info"></div>
+<div id="canvas-holder"></div>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ---------- Globals ----------
+const canvasHolder = document.getElementById('canvas-holder');
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(60, innerWidth/innerHeight, 0.1, 100);
+camera.position.set(3,2.5,4);
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+canvasHolder.appendChild(renderer.domElement);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+
+const ambient = new THREE.AmbientLight(0xffffff,0.5);
+scene.add(ambient);
+const dirLight = new THREE.DirectionalLight(0xffffff,1);
+dirLight.position.set(5,10,7);
+scene.add(dirLight);
+const spot = new THREE.SpotLight(0xffffff,0.8);
+spot.position.set(-2,4,2);
+scene.add(spot);
+
+// Table
+const tableGeo = new THREE.PlaneGeometry(20,20);
+const tableMat = new THREE.MeshStandardMaterial({color:0x8b6f4e, roughness:0.8});
+const table = new THREE.Mesh(tableGeo, tableMat);
+table.rotation.x = -Math.PI/2;
+table.position.y = -0.01;
+scene.add(table);
+
+// Tank group
+const tankGroup = new THREE.Group();
+const outerGeo = new THREE.BoxGeometry(2,2,1);
+const outerMat = new THREE.MeshStandardMaterial({color:0xffffff, transparent:true, opacity:0.2, roughness:0.1, metalness:0.1});
+const outer = new THREE.Mesh(outerGeo, outerMat);
+outer.position.y = 1;
+tankGroup.add(outer);
+// inner glass
+const innerGeo = new THREE.BoxGeometry(1.9,1.9,0.9);
+const innerMat = new THREE.MeshStandardMaterial({color:0xffffff, transparent:true, opacity:0.1, roughness:0.1});
+const inner = new THREE.Mesh(innerGeo, innerMat);
+inner.position.y = 1;
+tankGroup.add(inner);
+// floor
+const floorGeo = new THREE.PlaneGeometry(1.9,1.9);
+const floorMat = new THREE.MeshStandardMaterial({color:0xcccccc, transparent:true, opacity:0.3});
+const floor = new THREE.Mesh(floorGeo, floorMat);
+floor.rotation.x = -Math.PI/2;
+floor.position.y = 0;
+tankGroup.add(floor);
+// edges
+function createBoxEdges(size, center) {
+  const s = size/2;
+  const points = [];
+  for (let i=0;i<8;i++){
+    const x = (i&1)? s : -s;
+    const y = (i&2)? s : -s;
+    const z = (i&4)? s : -s;
+    points.push(new THREE.Vector3(x,y,z));
+  }
+  const geo = new THREE.BufferGeometry().setFromPoints(points);
+  const mat = new THREE.LineBasicMaterial({color:0x888});
+  return new THREE.LineSegments(geo, mat);
+}
+const edges = createBoxEdges(new THREE.Vector3(1,1,0.5).length(), new THREE.Vector3(0,1,0));
+tankGroup.add(edges);
+scene.add(tankGroup);
+
+// Float RT check
+const hasFloatRT = (() => {
+  const c = document.createElement('canvas');
+  const gl = c.getContext('webgl2');
+  return !!(gl && gl.getExtension('EXT_color_buffer_float'));
+})();
+
+// ---------- UI ----------
+const scenarioSel = document.getElementById('scenario');
+const viscSlider = document.getElementById('visc');
+const countSlider = document.getElementById('particleCount');
+const gravSlider = document.getElementById('gravity');
+const timeSlider = document.getElementById('timeStep');
+const pauseBtn = document.getElementById('pause');
+const stepBtn = document.getElementById('step');
+const resetBtn = document.getElementById('reset');
+const rawCheck = document.getElementById('rawParticles');
+const showUICheck = document.getElementById('showUI');
+const statsDiv = document.getElementById('stats');
+const infoDiv = document.getElementById('info');
+
+// ---------- Simulation Data ----------
+let N = parseInt(countSlider.value);
+let viscosity = parseFloat(viscSlider.value);
+let gravity = parseFloat(gravSlider.value);
+let dt = parseFloat(timeSlider.value);
+let paused = false;
+let stepRequested = false;
+let simTime = 0;
+let fps = 0;
+let lastTime = performance.now();
+
+let pos = new Float32Array(N*3);
+let vel = new Float32Array(N*3);
+let rho = new Float32Array(N);
+let press = new Float32Array(N);
+let force = new Float32Array(N*3);
+let densityArr = new Float32Array(N);
+let radius = 0.05;
+let h = 0.2;
+
+// Grid for neighbor search
+let grid = new Map();
+let cellSize = h;
+
+function buildGrid() {
+  grid.clear();
+  for (let i=0;i<N;i++) {
+    let x=pos[i*3], y=pos[i*3+1], z=pos[i*3+2];
+    let cx=Math.floor(x/cellSize), cy=Math.floor(y/cellSize), cz=Math.floor(z/cellSize);
+    let key=cx+','+cy+','+cz;
+    if(!grid.has(key)) grid.set(key,[]);
+    grid.get(key).push(i);
+  }
+}
+
+function getNeighbors(i) {
+  let x=pos[i*3], y=pos[i*3+1], z=pos[i*3+2];
+  let cx=Math.floor(x/cellSize), cy=Math.floor(y/cellSize), cz=Math.floor(z/cellSize);
+  let list=[];
+  for(let dx=-1;dx<=1;dx++) for(let dy=-1;dy<=1;dy++) for(let dz=-1;dz<=1;dz++) {
+    let key=(cx+dx)+','+(cy+dy)+','+(cz+dz);
+    let arr=grid.get(key);
+    if(arr) for(let j of arr) {
+      if(j===i) continue;
+      let dxp=x-pos[j*3], dyp=y-pos[j*3+1], dzp=z-pos[j*3+2];
+      let r=Math.sqrt(dxp*dxp+dyp*dyp+dzp*dzp);
+      if(r<h) list.push(j);
+    }
+  }
+  return list;
+}
+
+// Kernel
+function kernel(r) {
+  if(r>=h) return 0;
+  if(r<1e-6) return 1;
+  let t = 1 - r/h;
+  return t*t*(1 - r/(3*h));
+}
+
+function computeDensity() {
+  for(let i=0;i<N;i++) rho[i]=0;
+  for(let i=0;i<N;i++) {
+    let neigh = getNeighbors(i);
+    for(let j of neigh) {
+      let dx=pos[i*3]-pos[j*3], dy=pos[i*3+1]-pos[j*3+1], dz=pos[i*3+2]-pos[j*3+2];
+      let r=Math.sqrt(dx*dx+dy*dy+dz*dz);
+      rho[i] += kernel(r);
+    }
+  }
+  // target density
+  let volume = 2*2*1; // tank volume
+  let rho0 = N / volume;
+  let k = 0.5 * rho0;
+  for(let i=0;i<N;i++) {
+    press[i] = k * (rho[i] - rho0);
+  }
+}
+
+function computeForces() {
+  // pressure forces
+  for(let i=0;i<N;i++) {
+    force[i*3]=force[i*3+1]=force[i*3+2]=0;
+  }
+  for(let i=0;i<N;i++) {
+    let neigh = getNeighbors(i);
+    for(let j of neigh) {
+      let dx=pos[i*3]-pos[j*3], dy=pos[i*3+1]-pos[j*3+1], dz=pos[i*3+2]-pos[j*3+2];
+      let r=Math.sqrt(dx*dx+dy*dy+dz*dz);
+      if(r<h && r>1e-6) {
+        let ux=dx/r, uy=dy/r, uz=dz/r;
+        // pressure force magnitude
+        let coeff = (press[i] + press[j]) / (r*r);
+        force[i*3] -= coeff * ux;
+        force[i*3+1] -= coeff * uy;
+        force[i*3+2] -= coeff * uz;
+      }
+    }
+  }
+  // viscosity
+  for(let i=0;i<N;i++) {
+    let neigh = getNeighbors(i);
+    for(let j of neigh) {
+      let dx=pos[i*3]-pos[j*3], dy=pos[i*3+1]-pos[j*3+1], dz=pos[i*3+2]-pos[j*3+2];
+      let r=Math.sqrt(dx*dx+dy*dy+dz*dz);
+      if(r<h && r>1e-6) {
+        let rvx=vel[i*3]-vel[j*3], rvy=vel[i*3+1]-vel[j*3+1], rvz=vel[i*3+2]-vel[j*3+2];
+        let coeff = viscosity * 0.5 / r;
+        force[i*3] += coeff * rvx;
+        force[i*3+1] += coeff * rvy;
+        force[i*3+2] += coeff * rvz;
+      }
+    }
+  }
+  // gravity
+  // We'll add in step.
+}
+
+function integrate() {
+  for(let i=0;i<N;i++) {
+    vel[i*3] += force[i*3] * dt;
+    vel[i*3+1] += force[i*3+1] * dt;
+    vel[i*3+2] += force[i*3+2] * dt;
+    // gravity (with tilt)
+    let gx = gravity * Math.sin(tilt.x); // dummy
+    let gy = gravity * Math.cos(tilt.y);
+    let gz = gravity * Math.sin(tilt.z);
+    vel[i*3+1] += gy * dt;
+    pos[i*3] += vel[i*3] * dt;
+    pos[i*3+1] += vel[i*3+1] * dt;
+    pos[i*3+2] += vel[i*3+2] * dt;
+    // clamp to tank bounds
+    if(pos[i*3] < -1) { pos[i*3] = -1; vel[i*3] = Math.abs(vel[i*3]); }
+    if(pos[i*3] > 1) { pos[i*3] = 1; vel[i*3] = -Math.abs(vel[i*3]); }
+    if(pos[i*3+1] < 0) { pos[i*3+1] = 0; vel[i*3+1] = Math.abs(vel[i*3+1]); }
+    if(pos[i*3+1] > 2) { pos[i*3+1] = 2; vel[i*3+1] = -Math.abs(vel[i*3+1]); }
+    if(pos[i*3+2] < -0.5) { pos[i*3+2] = -0.5; vel[i*3+2] = Math.abs(vel[i*3+2]); }
+    if(pos[i*3+2] > 0.5) { pos[i*3+2] = 0.5; vel[i*3+2] = -Math.abs(vel[i*3+2]); }
+  }
+}
+
+let tilt = {x:0, y:0, z:0};
+
+function stepSimulation() {
+  buildGrid();
+  computeDensity();
+  computeForces();
+  integrate();
+  // compute average density error
+  let err = 0;
+  for(let i=0;i<N;i++) err += Math.abs(rho[i] - N/(2*2*1));
+  let avgErr = err / N;
+  return avgErr;
+}
+
+// ---------- Initial particle generation ----------
+function randomBox(minX,maxX,minY,maxY,minZ,maxZ) {
+  return (minX + Math.random()*(maxX-minX), minY + Math.random()*(maxY-minY), minZ + Math.random()*(maxZ-minZ));
+}
+function initScenario(name) {
+  // clear pos
+  for(let i=0;i<N;i++) {
+    pos[i*3]=0; pos[i*3+1]=0; pos[i*3+2]=0;
+    vel[i*3]=vel[i*3+1]=vel[i*3+2]=0;
+  }
+  // default: fill tank
+  for(let i=0;i<N;i++) {
+    let x,y,z;
+    if(name==='DAM BREAK') {
+      // vertical cylinder at center
+      let r=0.4;
+      let theta=Math.random()*2*Math.PI;
+      let rr=Math.pow(Math.random(),1/3)*r;
+      x = rr*Math.cos(theta);
+      z = rr*Math.sin(theta);
+      y = Math.random()*1.5;
+    } else if(name==='DOUBLE DAM') {
+      // two cylinders
+      let side = Math.random()<0.5 ? -0.5 : 0.5;
+      let r=0.2;
+      let theta=Math.random()*2*Math.PI;
+      let rr=Math.pow(Math.random(),1/3)*r;
+      x = side + rr*Math.cos(theta);
+      z = rr*Math.sin(theta);
+      y = Math.random()*1.5;
+    } else if(name==='DROP') {
+      // shallow pool + sphere
+      if(Math.random()<0.5) {
+        x = (Math.random()-0.5)*1.6;
+        y = 0.1 + Math.random()*0.2;
+        z = (Math.random()-0.5)*0.8;
+      } else {
+        let r=0.4;
+        let theta=Math.random()*2*Math.PI;
+        let rr=Math.pow(Math.random(),1/3)*r;
+        x = rr*Math.cos(theta);
+        z = rr*Math.sin(theta);
+        y = 1.2 + rr*Math.sin(theta*2); // rough sphere
+      }
+    } else if(name==='FAUCET') {
+      // stream from top
+      x = (Math.random()-0.5)*0.2;
+      y = 1.8 + Math.random()*0.2;
+      z = (Math.random()-0.5)*0.2;
+    } else if(name==='WAVE MACHINE') {
+      x = (Math.random()-0.5)*1.5;
+      y = 0.5 + Math.random()*1.0;
+      z = (Math.random()-0.5)*0.8;
+    }
+  }
+  // For FAUCET, maybe no initial? We'll handle by adding particles in step.
+}
+
+// Water mesh (InstancedMesh of spheres)
+let waterMesh = null;
+let sphereGeo = null;
+let instMesh = null;
+function initWaterMesh() {
+  sphereGeo = new THREE.SphereGeometry(0.03, 8, 8);
+  const mat = new THREE.MeshBasicMaterial({color:0x3399ff, transparent:true, opacity:0.6});
+  instMesh = new THREE.InstancedMesh(sphereGeo, mat, N);
+  instMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  waterMesh = instMesh;
+  scene.add(waterMesh);
+}
+
+function updateWaterMesh() {
+  if(!waterMesh) return;
+  for(let i=0;i<N;i++) {
+    let x=pos[i*3], y=pos[i*3+1], z=pos[i*3+2];
+    let m = new THREE.Matrix4();
+    m.makeTranslation(x,y,z);
+    m.compose(new THREE.Vector3(x,y,z), new THREE.Vector3(0,1,0), new THREE.Vector3(0.03,0.03,0.03));
+    m.setPositionAt(i, new THREE.Vector3(x,y,z));
+    m.setScaleAt(i, 0.03,0.03,0.03);
+    waterMesh.setMatrixAt(i, m);
+  }
+  waterMesh.instanceMatrix.needsUpdate = true;
+}
+
+// ---------- Animation Loop ----------
+let clock = new THREE.Clock();
+function animate() {
+  requestAnimationFrame(animate);
+  let now = performance.now();
+  let fps = (1 / ((now - lastTime)/1000));
+  fps = Math.round(fps);
+  lastTime = now;
+  statsDiv.innerHTML = `FPS: ${fps} | Particles: ${N} | SimTime: ${simTime.toFixed(1)} ms`;
+  if(!paused) {
+    if(stepRequested) {
+      stepSimulation();
+      stepRequested = false;
+    } else {
+      stepSimulation();
+    }
+    simTime += dt*1000;
+  }
+  updateWaterMesh();
+  controls.update();
+  renderer.render(scene, camera);
+}
+requestAnimationFrame(animate);
+
+// ---------- Events ----------
+sceneSel.addEventListener('change', () => {
+  initScenario(sceneSel.value);
+  if(!hasFloatRT) N = Math.min(N, 5000); // fallback
+  initWaterMesh();
+  updateWaterMesh();
+});
+viscSlider.addEventListener('input', () => viscosity = parseFloat(viscSlider.value));
+countSlider.addEventListener('input', () => {
+  N = parseInt(countSlider.value);
+  if(!waterMesh) initWaterMesh();
+  else {
+    waterMesh.count = N;
+    waterMesh.setDrawRange(0, N);
+  }
+});
+gravSlider.addEventListener('input', () => gravity = parseFloat(gravSlider.value));
+timeSlider.addEventListener('input', () => dt = parseFloat(timeSlider.value));
+pauseBtn.addEventListener('click', () => paused = !paused);
+stepBtn.addEventListener('click', () => stepRequested = true);
+resetBtn.addEventListener('click', () => {
+  initScenario(sceneSel.value);
+  if(!waterMesh) initWaterMesh();
+  else {
+    waterMesh.count = N;
+    waterMesh.setDrawRange(0, N);
+  }
+  updateWaterMesh();
+});
+rawCheck.addEventListener('change', () => {
+  if(rawCheck.checked) {
+    if(waterMesh) waterMesh.material = new THREE.MeshBasicMaterial({color:0xffffff, transparent:true, opacity:0.8});
+  } else {
+    if(waterMesh) waterMesh.material = new THREE.MeshBasicMaterial({color:0x3399ff, transparent:true, opacity:0.4});
+  }
+});
+showUICheck.addEventListener('change', () => {
+  if(showUICheck.checked) {
+    document.getElementById('ui').style.display = 'none';
+  } else {
+    document.getElementById('ui').style.display = 'block';
+  }
+});
+
+// Initial setup
+initScenario(sceneSel.value);
+initWaterMesh();
+updateWaterMesh();
+setTimeout(animate, 100);
+</script>
+</body>
+</html>
