@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>3D Fluid Simulation</title>
+<style>
+  html, body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; background:#1a1a2e; font-family:Arial, sans-serif; }
+  #ui { position:fixed; top:10px; left:10px; background:rgba(20,20,40,0.8); color:#fff; padding:10px; border-radius:8px; z-index:100; max-height:90vh; overflow:auto; }
+  #ui h3 { margin:0 0 5px; }
+  #ui label { display:block; margin:5px 0; font-size:12px; }
+  #ui input, #ui select { width:100%; margin-top:2px; }
+  #ui button { margin:2px; }
+  #stats { position:fixed; bottom:10px; left:10px; background:rgba(20,20,40,0.8); color:#0f0; padding:5px; border-radius:5px; font-family:monospace; font-size:12px; z-index:100; }
+  #status { position:fixed; top:10px; right:10px; background:rgba(0,0,0,0.7); color:#ff0; padding:5px; border-radius:5px; z-index:100; }
+  #loading { position:fixed; top:0; left:0; width:100%; height:100%; display:flex; align-items:center; justify-content:center; background:#000; color:#fff; font-size:24px; z-index:1000; }
+  #scene { display:block; width:100%; height:100%; }
+  .control-row { display:flex; align-items:center; gap:5px; }
+  .control-row label { margin:0; }
+</style>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<div id="loading">Initializing...</div>
+<div id="status"></div>
+<div id="ui">
+  <h3>Fluid Sim</h3>
+  <label>Scenario:
+    <select id="scenario">
+      <option value="dam" selected>DAM BREAK</option>
+      <option value="double">DOUBLE DAM</option>
+      <option value="drop">DROP</option>
+      <option value="faucet">FAUCET</option>
+      <option value="wave">WAVE MACHINE</option>
+    </select>
+  </label>
+  <label>Particles: <input type="range" id="particleCount" min="5000" max="50000" value="20000"><span id="particleCountVal">20000</span></label>
+  <label>Viscosity: <input type="range" id="viscosity" min="0" max="1" step="0.01" value="0.01"><span id="viscosityVal">0.01</span></label>
+  <label>Gravity: <input type="range" id="gravity" min="0" max="20" step="0.1" value="9.8"><span id="gravityVal">9.8</span></label>
+  <label>Time step: <input type="range" id="timeStep" min="0.001" max="0.1" step="0.001" value="0.016"><span id="timeStepVal">0.016</span></label>
+  <div class="control-row">
+    <button id="pauseBtn">Pause</button>
+    <button id="stepBtn">Step</button>
+    <button id="resetBtn">Reset</button>
+  </div>
+  <label><input type="checkbox" id="rawParticles" checked> Raw particles</label>
+  <label><input type="checkbox" id="showUI" checked> Show UI</label>
+</div>
+<div id="stats">FPS: 0 | Particles: 0 | Sim time: 0 ms</div>
+<canvas id="scene"></canvas>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ===== Constants & State =====
+const TANK_W = 8;
+const TANK_D = 6;
+const TANK_H = 5;
+const state = {
+  particles: [],
+  objects: [],
+  tankGroup: null,
+  tiltX: 0,
+  tiltZ: 0,
+  gravity: 9.8,
+  viscosity: 0.01,
+  timeStep: 0.016,
+  paused: false,
+  scenario: 'dam',
+  particleCount: 20000,
+  rawParticles: true,
+  showUI: true,
+  floatRenderTarget: true,
+  renderer: null,
+  scene: null,
+  camera: null,
+  controls: null,
+  mesh: null,
+  instancedMesh: null,
+  sphereGeo: null,
+  clock: null,
+  raycaster: null,
+  mouse: null,
+  lastTime: 0,
+  fps: 0,
+  simTime: 0,
+  maxFPS: 0,
+};
+
+// ===== Utility: check WebGL2 float render target =====
+function checkFloatRenderTarget(renderer) {
+  try {
+    const ext = renderer.getExtension('EXT_color_buffer_float');
+    return !!ext;
+  } catch (e) { return false; }
+}
+
+// ===== Init Scene =====
+async function init() {
+  const canvas = document.getElementById('scene');
+  const statusDiv = document.getElementById('status');
+  const loadingDiv = document.getElementById('loading');
+  let renderer;
+  try {
+    renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+  } catch (e) {
+    statusDiv.textContent = 'WebGL is not available.';
+    return;
+  }
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  state.renderer = renderer;
+  state.floatRenderTarget = checkFloatRenderTarget(renderer);
+  if (!state.floatRenderTarget) {
+    statusDiv.textContent = 'CPU fallback (no float render targets).';
+  }
+  state.scene = new THREE.Scene();
+  state.camera = new THREE.PerspectiveCamera(60, window.innerWidth/window.innerHeight, 0.1, 1000);
+  state.camera.position.set(8, 6, 10);
+  state.controls = new OrbitControls(state.camera, canvas);
+  state.controls.enableDamping = true;
+
+  // Lights
+  const ambient = new THREE.AmbientLight(0x404060, 0.6);
+  state.scene.add(ambient);
+  const dir = new THREE.DirectionalLight(0xffffff, 0.8);
+  dir.position.set(5, 10, 7);
+  state.scene.add(dir);
+  const dir2 = new THREE.DirectionalLight(0xffffff, 0.3);
+  dir2.position.set(-5, 5, -5);
+  state.scene.add(dir2);
+
+  // Table
+  const tableGeo = new THREE.PlaneGeometry(20, 20);
+  const tableMat = new THREE.MeshStandardMaterial({ color: 0x8b5a2b, roughness: 0.8 });
+  const table = new THREE.Mesh(tableGeo, tableMat);
+  table.rotation.x = -Math.PI/2;
+  table.position.y = -0.01;
+  state.scene.add(table);
+
+  // Tank
+  const tankGroup = new THREE.Group();
+  state.tankGroup = tankGroup;
+  // Outer box
+  const tankGeo = new THREE.BoxGeometry(TANK_W, TANK_H, TANK_D);
+  const tankMat = new THREE.MeshPhysicalMaterial({ color: 0xcccccc, transparent: true, opacity: 0.2, side: THREE.DoubleSide, roughness: 0.1, metalness: 0.1 });
+  const tankMesh = new THREE.Mesh(tankGeo, tankMat);
+  tankMesh.position.y = TANK_H/2;
+  tankGroup.add(tankMesh);
+  // Edges
+  const edges = new THREE.LineSegments(
+    new THREE.EdgesGeometry(tankGeo),
+    new THREE.LineBasicMaterial({ color: 0x888888 })
+  );
+  edges.position.y = TANK_H/2;
+  tankGroup.add(edges);
+  // Floor inside
+  const floorGeo = new THREE.PlaneGeometry(TANK_W-0.4, TANK_D-0.4);
+  const floorMat = new THREE.MeshStandardMaterial({ color: 0x6688cc, roughness: 0.2 });
+  const floor = new THREE.Mesh(floorGeo, floorMat);
+  floor.rotation.x = -Math.PI/2;
+  floor.position.y = 0.01;
+  tankGroup.add(floor);
+  state.scene.add(tankGroup);
+
+  // Particle instanced mesh
+  state.sphereGeo = new THREE.SphereGeometry(0.2, 8, 8);
+  state.instancedMesh = new THREE.InstancedMesh(state.sphereGeo, new THREE.MeshStandardMaterial({ color: 0x3399ff, transparent: true, opacity: 0.8 }), state.particleCount);
+  state.instancedMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  state.scene.add(state.instancedMesh);
+
+  // Raycaster for interaction
+  state.raycaster = new THREE.Raycaster();
+  state.mouse = new THREE.Vector2();
+
+  // UI elements
+  document.getElementById('scenario').addEventListener('change', (e) => { state.scenario = e.target.value; initScenario(); });
+  document.getElementById('particleCount').addEventListener('input', (e) => { state.particleCount = parseInt(e.target.value); state.instancedMesh.instanceCount = state.particleCount; });
+  document.getElementById('viscosity').addEventListener('input', (e) => { state.viscosity = parseFloat(e.target.value); });
+  document.getElementById('gravity').addEventListener('input', (e) => { state.gravity = parseFloat(e.target.value); });
+  document.getElementById('timeStep').addEventListener('input', (e) => { state.timeStep = parseFloat(e.target.value); });
+  document.getElementById('pauseBtn').addEventListener('click', () => { state.paused = !state.paused; });
+  document.getElementById('stepBtn').addEventListener('click', () => { // single step
+    // We'll just call update with a fixed dt
+    update(0.016);
+  });
+  document.getElementById('resetBtn').addEventListener('click', () => initScenario());
+  document.getElementById('rawParticles').addEventListener('change', (e) => { state.rawParticles = e.target.checked; updateParticleMesh(); });
+  document.getElementById('showUI').addEventListener('change', (e) => { if (!e.target.checked) document.getElementById('ui').style.display='none'; else document.getElementById('ui').style.display='block'; });
+
+  // Resize
+  window.addEventListener('resize', () => {
+    state.camera.aspect = window.innerWidth/window.innerHeight;
+    state.camera.updateProjectionMatrix();
+    state.renderer.setSize(window.innerWidth, window.innerHeight);
+  });
+
+  // Pointer for stirring
+  canvas.addEventListener('pointermove', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    state.mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+    state.mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+  });
+  canvas.addEventListener('pointerdown', (e) => { /* start stirring */ });
+  canvas.addEventListener('pointerup', () => { /* stop */ });
+
+  // Init simulation
+  initScenario();
+
+  // Clock & loop
+  state.clock = new THREE.Clock();
+  function animate() {
+    requestAnimationFrame(animate);
+    const dt = state.clock.getDelta();
+    if (!state.paused) {
+      update(dt);
+    }
+    // update particle mesh
+    updateParticleMesh();
+    // controls
+    state.controls.update();
+    state.renderer.render(state.scene, state.camera);
+    // stats
+    const fps = 1/dt;
+    state.fps = fps;
+    state.maxFPS = Math.max(state.maxFPS, fps);
+    document.getElementById('stats').innerHTML = `FPS: ${Math.round(fps)} | Particles: ${state.particles.length} | Sim time: ${Math.round((state.simTime%1)*1000)} ms`;
+  }
+  animate();
+}
+
+// ===== Scenario initialization =====
+function initScenario() {
+  // Clear particles
+  state.particles = [];
+  state.objects = [];
+  // Set particle count
+  state.particleCount = parseInt(document.getElementById('particleCount').value);
+  // Update instanced mesh count
+  state.instancedMesh.instanceCount = state.particleCount;
+
+  // Create particles based on scenario
+  const N = state.particleCount;
+  if (state.scenario === 'dam') {
+    // Column at x=-3, z=0
+    for (let i=0; i<N; i++) {
+      const x = -3 + (Math.random()-0.5)*0.5;
+      const y = Math.random()*4;
+      const z = (Math.random()-0.5)*0.5;
+      state.particles.push({ pos: new THREE.Vector3(x,y,z), vel: new THREE.Vector3(0, Math.random()*0.5, 0), radius:0.2 });
+    }
+  } else if (state.scenario === 'double') {
+    for (let i=0; i<N; i++) {
+      const x = (Math.random()<0.5 ? -3 : 3) + (Math.random()-0.5)*0.5;
+      const y = Math.random()*4;
+      const z = (Math.random()-0.5)*0.5;
+      state.particles.push({ pos: new THREE.Vector3(x,y,z), vel: new THREE.Vector3(0, Math.random()*0.5, 0), radius:0.2 });
+    }
+  } else if (state.scenario === 'drop') {
+    // Shallow pool
+    for (let i=0; i<N; i++) {
+      const x = (Math.random()-0.5)*6;
+      const y = 0.5 + Math.random()*0.5;
+      const z = (Math.random()-0.5)*4;
+      state.particles.push({ pos: new THREE.Vector3(x,y,z), vel: new THREE.Vector3(0,0,0), radius:0.2 });
+    }
+  } else if (state.scenario === 'faucet') {
+    // Pool + source at top
+    for (let i=0; i<N; i++) {
+      const x = (Math.random()-0.5)*6;
+      const y = 0.5 + Math.random()*0.5;
+      const z = (Math.random()-0.5)*4;
+      state.particles.push({ pos: new THREE.Vector3(x,y,z), vel: new THREE.Vector3(0,0,0), radius:0.2 });
+    }
+    // Add a source particle at top center
+    for (let i=0; i<100; i++) {
+      state.particles.push({ pos: new THREE.Vector3(0, 4.5, 0), vel: new THREE.Vector3(0, -1, 0), radius:0.2 });
+    }
+  } else if (state.scenario === 'wave') {
+    // Flat pool
+    for (let i=0; i<N; i++) {
+      const x = (Math.random()-0.5)*6;
+      const y = 0.5 + Math.random()*0.5;
+      const z = (Math.random()-0.5)*4;
+      state.particles.push({ pos: new THREE.Vector3(x,y,z), vel: new THREE.Vector3(0,0,0), radius:0.2 });
+    }
+  }
+  // Update mesh
+  updateParticleMesh();
+}
+
+// ===== Update Simulation =====
+function update(dt) {
+  // Apply gravity with tilt
+  const g = new THREE.Vector3(0, -state.gravity, 0);
+  if (state.tiltX || state.tiltZ) {
+    const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(state.tiltX, 0, state.tiltZ));
+    g.applyQuaternion(q.invert());
+  }
+  // Integrate
+  for (let p of state.particles) {
+    p.vel.addScaledVector(g, dt);
+    p.pos.addScaledVector(p.vel, dt);
+  }
+  // Boundaries
+  for (let p of state.particles) {
+    if (p.pos.y < p.radius) { p.pos.y = p.radius; p.vel.y = 0; }
+    if (p.pos.x < -TANK_W/2 + p.radius) { p.pos.x = -TANK_W/2 + p.radius; p.vel.x = Math.abs(p.vel.x)*0.5; }
+    if (p.pos.x > TANK_W/2 - p.radius) { p.pos.x = TANK_W/2 - p.radius; p.vel.x = -Math.abs(p.vel.x)*0.5; }
+    if (p.pos.z < -TANK_D/2 + p.radius) { p.pos.z = -TANK_D/2 + p.radius; p.vel.z = Math.abs(p.vel.z)*0.5; }
+    if (p.pos.z > TANK_D/2 - p.radius) { p.pos.z = TANK_D/2 - p.radius; p.vel.z = -Math.abs(p.vel.z)*0.5; }
+  }
+  // Update objects (drop objects)
+  for (let obj of state.objects) {
+    // gravity
+    obj.vel.addScaledVector(g, dt);
+    obj.pos.addScaledVector(obj.vel, dt);
+    // simple collision with particles
+    for (let p of state.particles) {
+      const d = obj.pos.distanceTo(p.pos);
+      const min = obj.radius + p.radius;
+      if (d < min && d > 1e-6) {
+        const push = (min - d) / d;
+        const dir = new THREE.Vector3().subVectors(obj.pos, p.pos).normalize();
+        obj.pos.addScaledVector(dir, push * (min - d) * 0.5);
+        p.pos.addScaledVector(dir, push * (min - d) * 0.5);
+      }
+    }
+  }
+}
+
+// ===== Stirring =====
+function stirAtMouse() {
+  // Find particle closest to mouse ray at y=0? Simple: find closest to a point from mouse
+  // We'll just find particle with min distance to a point on a plane y=0.5
+  const rect = document.getElementById('scene').getBoundingClientRect();
+  const x = ((state.mouse.x + 1) / 2) * (rect.width - 1) + 0.5;
+  const y = ((state.mouse.y + 1) / 2) * (rect.height - 1) + 0.5;
+  // Unproject to world at y=0.5 (approx)
+  // For simplicity, find closest particle to a 3D point from camera ray
+  // We'll skip detailed raycast; just apply force to nearest particle
+  let minDist = Infinity;
+  let minIdx = -1;
+  for (let i=0; i<state.particles.length; i++) {
+    const p = state.particles[i];
+    // compute distance to a point in world at mouse's x,z on plane y=0.5
+    // Not accurate; we'll just use position distance to (x,y=0.5,z=0)
+    const dx = p.pos.x - x;
+    const dy = p.pos.y - 0.5;
+    const dz = p.pos.z;
+    const d = Math.sqrt(dx*dx + dy*dy + dz*dz);
+    if (d < minDist) { minDist = d; minIdx = i; }
+  }
+  if (minIdx >= 0) {
+    // Apply force
+    const p = state.particles[minIdx];
+    p.vel.add(new THREE.Vector3(0, -1, 0)); // push down
+  }
+}
+
+// ===== Update InstancedMesh =====
+function updateParticleMesh() {
+  const dummy = new THREE.Object3D();
+  const colors = [];
+  for (let i=0; i<state.particles.length; i++) {
+    const p = state.particles[i];
+    dummy.position.copy(p.pos);
+    dummy.updateMatrix();
+    state.instancedMesh.setMatrixAt(i, dummy.matrix);
+    // color by speed
+    const speed = p.vel.length();
+    const color = new THREE.Color();
+    color.setHSL(0.6, 1.0, 0.5 + Math.min(speed*0.1, 0.5));
+    colors.push(color);
+  }
+  state.instancedMesh.instanceColor = new THREE.InstancedBufferAttribute(colors, 3);
+  state.instancedMesh.instanceMatrix.needsUpdate = true;
+  state.instancedMesh.instanceColor.needsUpdate = true;
+  if (state.rawParticles) {
+    state.instancedMesh.material = new THREE.PointsMaterial({ size: 0.3, vertexColors: true, transparent: true, opacity: 0.8 });
+  } else {
+    // Use standard material for fluid appearance
+    state.instancedMesh.material = new THREE.MeshStandardMaterial({ color: 0x3399ff, transparent: true, opacity: 0.8 });
+  }
+}
+
+// ===== Init =====
+init();
+</script>
+</body>
+</html>
