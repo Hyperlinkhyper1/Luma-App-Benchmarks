@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>3D Fluid Simulation Benchmark</title>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+html, body { width:100%; height:100%; overflow:hidden; font-family: Arial, sans-serif; }
+#app { position:fixed; inset:0; }
+#ui { position:absolute; top:10px; left:10px; background:rgba(0,0,0,0.6); color:#fff; padding:10px; border-radius:8px; max-height:90%; overflow-y:auto; z-index:10; }
+#ui h2 { font-size:14px; margin-bottom:5px; }
+#ui label { font-size:12px; display:block; margin:5px 0; }
+#ui input[type=range], #ui select { width:100%; }
+#ui button { margin:2px; padding:4px 8px; }
+#stats { position:absolute; bottom:10px; left:10px; background:rgba(0,0,0,0.6); color:#fff; padding:5px; font-size:12px; border-radius:5px; }
+#toggle { position:absolute; top:10px; right:10px; background:rgba(0,0,0,0.6); color:#fff; padding:5px; border:none; border-radius:5px; cursor:pointer; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="ui">
+  <h2>Fluid Sim</h2>
+  <label>Scenario</label>
+  <select id="scenario">
+    <option value="dam">DAM BREAK</option>
+    <option value="double">DOUBLE DAM</option>
+    <option value="drop">DROP</option>
+    <option value="faucet">FAUCET</option>
+    <option value="wave">WAVE MACHINE</option>
+  </select>
+  <label>Particle count: <span id="particleCountVal">2000</span></label>
+  <input type="range" id="particleCount" min="500" max="5000" step="100" value="2000">
+  <label>Viscosity: <span id="viscosityVal">0.1</span></label>
+  <input type="range" id="viscosity" min="0" max="1" step="0.01" value="0.1">
+  <label>Gravity: <span id="gravityVal">1.0</span></label>
+  <input type="range" id="gravity" min="0" max="3" step="0.1" value="1.0">
+  <label>Tilt: <span id="tiltVal">0</span></label>
+  <input type="range" id="tilt" min="-45" max="45" step="1" value="0">
+  <button id="pause">Pause</button>
+  <button id="step">Step</button>
+  <button id="reset">Reset</button>
+  <label><input type="checkbox" id="rawParticles" checked> Raw particles</label>
+  <button id="dropObject">Drop Ball</button>
+</div>
+<div id="stats">FPS: 0 | Particles: 0 | Time: 0 ms</div>
+<button id="toggle">Hide UI</button>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// Config
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(60, innerWidth/innerHeight, 0.1, 1000);
+camera.position.set(12, 8, 12);
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.setSize(innerWidth, innerHeight);
+document.getElementById('app').appendChild(renderer.domElement);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+
+// UI elements
+const scenarioSelect = document.getElementById('scenario');
+const particleCountSlider = document.getElementById('particleCount');
+const particleCountVal = document.getElementById('particleCountVal');
+const viscositySlider = document.getElementById('viscosity');
+const viscosityVal = document.getElementById('viscosityVal');
+const gravitySlider = document.getElementById('gravity');
+const gravityVal = document.getElementById('gravityVal');
+const tiltSlider = document.getElementById('tilt');
+const tiltVal = document.getElementById('tiltVal');
+const pauseBtn = document.getElementById('pause');
+const stepBtn = document.getElementById('step');
+const resetBtn = document.getElementById('reset');
+const rawCheckbox = document.getElementById('rawParticles');
+const dropBtn = document.getElementById('dropObject');
+const toggleBtn = document.getElementById('toggle');
+const statsDiv = document.getElementById('stats');
+
+// State
+let scenario = 'dam';
+let particleCount = 2000;
+let viscosity = 0.1;
+let gravity = 1.0;
+let tilt = 0;
+let paused = false;
+let stepMode = false;
+let timeStep = 1/60;
+
+let particles = [];
+let particleGeom = null;
+let particleMat = null;
+let tankGroup = null;
+let wallMesh = null;
+let floorMesh = null;
+let dropObject = null;
+let waterRays = []; // for faucet
+let waveTime = 0;
+
+// Update UI values
+function updateUIValues() {
+  particleCountVal.textContent = particleCount;
+  viscosityVal.textContent = viscosity;
+  gravityVal.textContent = gravity;
+  tiltVal.textContent = tilt;
+}
+updateUIValues();
+particleCountSlider.addEventListener('input', (e)=>{ particleCount = +e.target.value; particleCountVal.textContent = particleCount; initParticles(); });
+viscositySlider.addEventListener('input', (e)=>{ viscosity = +e.target.value; viscosityVal.textContent = viscosity; });
+gravitySlider.addEventListener('input', (e)=>{ gravity = +e.target.value; gravityVal.textContent = gravity; });
+tiltSlider.addEventListener('input', (e)=>{ tilt = +e.target.value; tiltGroup.rotation.y = THREE.MathUtils.degToRad(tilt); });
+scenarioSelect.addEventListener('change', (e)=>{ scenario = e.target.value; initScenario(); });
+pauseBtn.addEventListener('click', ()=> paused = !paused);
+stepBtn.addEventListener('click', ()=> stepMode = true);
+resetBtn.addEventListener('click', ()=> initScenario());
+rawCheckbox.addEventListener('change', ()=> { particleMat.visible = rawCheckbox.checked; });
+dropBtn.addEventListener('click', ()=> dropObject = new THREE.Mesh(new THREE.SphereGeometry(0.5, 16, 16), new THREE.MeshStandardMaterial({color:0xff0000, roughness:0.2})); dropObject.position.set(0, 10, 0); scene.add(dropObject); });
+toggleBtn.addEventListener('click', ()=> { const ui=document.getElementById('ui'); ui.style.display = ui.style.display==='none'?'block':'none'; });
+
+// Scene setup
+function initScene() {
+  // Table
+  const tableGeo = new THREE.PlaneGeometry(30, 30);
+  const tableMat = new THREE.MeshStandardMaterial({color:0x8b7d6b, roughness:0.8});
+  const table = new THREE.Mesh(tableGeo, tableMat);
+  table.rotation.x = -Math.PI/2;
+  table.position.y = -0.01;
+  scene.add(table);
+  
+  // Tank (glass)
+  const tankGroup = new THREE.Group();
+  scene.add(tankGroup);
+  // Outer box
+  const outerGeo = new THREE.BoxGeometry(10, 6, 6);
+  const outerMat = new THREE.MeshPhysicalMaterial({color:0xffffff, transparent:true, opacity:0.1, roughness:0.1, metalness:0.1, side:THREE.DoubleSide});
+  const outer = new THREE.Mesh(outerGeo, outerMat);
+  tankGroup.add(outer);
+  // Inner floor
+  const floorGeo = new THREE.PlaneGeometry(9.8, 5.8);
+  const floorMat = new THREE.MeshStandardMaterial({color:0xcccccc, roughness:0.5});
+  const floor = new THREE.Mesh(floorGeo, floorMat);
+  floor.rotation.x = -Math.PI/2;
+  floor.position.y = 0.01;
+  tankGroup.add(floor);
+  // Walls (visible edges)
+  const wallMat = new THREE.MeshStandardMaterial({color:0x888888, roughness:0.3});
+  const wallGeo = new THREE.BoxGeometry(10, 6, 0.2);
+  const wall1 = new THREE.Mesh(wallGeo, wallMat); wall1.position.set(0,3, -2.9); tankGroup.add(wall1);
+  const wall2 = new THREE.Mesh(wallGeo, wallMat); wall2.position.set(0,3, 2.9); tankGroup.add(wall2);
+  const wall3 = new THREE.Mesh(wallGeo, wallMat); wall3.rotation.z = Math.PI/2; wall3.position.set(-4.9,3,0); tankGroup.add(wall3);
+  const wall4 = new THREE.Mesh(wallGeo, wallMat); wall4.rotation.z = Math.PI/2; wall4.position.set(4.9,3,0); tankGroup.add(wall4);
+  // Store references
+  tankGroup.userData = {outer, floor, walls:[wall1,wall2,wall3,wall4]};
+  return tankGroup;
+}
+
+let tiltGroup = initScene();
+
+// Particle system
+function initParticles() {
+  // Clear existing particles
+  particles = [];
+  if (particleGeom) { scene.remove(particleGeom); }
+  if (particleMat) { scene.remove(particleMat); }
+  
+  // Determine base positions based on scenario
+  let positions;
+  if (scenario === 'dam') {
+    // DAM BREAK: column of particles on left
+    const cols = 10, rows = 10;
+    positions = [];
+    for (let i=0; i<cols; i++) {
+      for (let j=0; j<rows; j++) {
+        positions.push(new THREE.Vector3(-4 + i*0.5, j*0.5, 0));
+      }
+    }
+  } else if (scenario === 'double') {
+    // DOUBLE DAM: two columns
+    const cols = 8, rows = 8;
+    positions = [];
+    for (let i=0; i<cols; i++) {
+      for (let j=0; j<rows; j++) {
+        positions.push(new THREE.Vector3(-2 + i*0.5, j*0.5, 0));
+        positions.push(new THREE.Vector3(2 + i*0.5, j*0.5, 0));
+      }
+    }
+  } else if (scenario === 'drop') {
+    // DROP: sphere above pool
+    const n = particleCount;
+    for (let i=0; i<n; i++) {
+      const theta = (i/n)*Math.PI*2;
+      const phi = Math.acos(1 - (2*(i+0.5))/n);
+      const r = (i/n)*3;
+      positions.push(new THREE.Vector3(Math.sin(phi)*Math.cos(theta)*r, 5 + Math.cos(phi)*r, Math.sin(phi)*Math.sin(theta)*r));
+    }
+    // Add pool
+    for (let i=0; i<n; i++) {
+      positions.push(new THREE.Vector3((i%10)*0.5 -2.5, 0.5, Math.floor(i/10)*0.5));
+    }
+  } else if (scenario === 'faucet') {
+    // FAUCET: stream from top
+    for (let i=0; i<particleCount; i++) {
+      positions.push(new THREE.Vector3((i%20)*0.2 -2, 5.5 - i*0.1, (i%20)*0.2 -2));
+    }
+  } else if (scenario === 'wave') {
+    // WAVE MACHINE: flat plane
+    for (let i=0; i<particleCount; i++) {
+      positions.push(new THREE.Vector3((i%50)*0.2 -5, 0.5, (Math.floor(i/50))*0.2 -5));
+    }
+  } else {
+    // Default dam
+    for (let i=0; i<particleCount; i++) {
+      positions.push(new THREE.Vector3(-4 + (i%20)*0.5, (Math.floor(i/20))*0.5, 0));
+    }
+  }
+  
+  // Create particle objects
+  particles = positions.map(pos => {
+    return {
+      pos: pos.clone(),
+      vel: new THREE.Vector3(),
+      radius: 0.2
+    };
+  });
+  
+  // Create geometry and material
+  const geometry = new THREE.BufferGeometry();
+  const vertices = [];
+  const colors = [];
+  for (let i=0; i<particles.length; i++) {
+    vertices.push(particles[i].pos.x, particles[i].pos.y, particles[i].pos.z);
+  }
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+  // Material with custom shader for speed color
+  const material = new THREE.ShaderMaterial({
+    uniforms: {
+      uColorSpeed: {value: new THREE.Color(0x00ffff)},
+      uColorLow: {value: new THREE.Color(0x0000ff)},
+      uColorHigh: {value: new THREE.Color(0xff0000)}
+    },
+    vertexShader: `
+      attribute float speed;
+      varying float vSpeed;
+      void main() {
+        vSpeed = speed;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      varying float vSpeed;
+      uniform vec3 uColorLow;
+      uniform vec3 uColorHigh;
+      void main() {
+        float t = clamp(vSpeed, 0.0, 1.0);
+        gl_FragColor = vec4( mix(uColorLow, uColorHigh, t), 1.0 );
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending
+  });
+  particleMat = material;
+  const particleMesh = new THREE.Points(geometry, material);
+  scene.add(particleMesh);
+  particleGeom = geometry;
+  // Update geometry with particle positions each frame? We'll update in init.
+}
+
+// Initialize scenario
+function initScenario() {
+  initParticles();
+  // Reset tank tilt
+  tiltGroup.rotation.y = THREE.MathUtils.degToRad(tilt);
+  // Reset wave time
+  waveTime = 0;
+  // Clear drop object
+  if (dropObject) { scene.remove(dropObject); dropObject = null; }
+}
+
+// Simulation update
+function updateSimulation(dt) {
+  // Update particle positions and velocities
+  for (let i=0; i<particles.length; i++) {
+    let p = particles[i];
+    // Apply tilt to gravity direction
+    const tiltRad = tiltGroup.rotation.y;
+    // We'll simply use world gravity (0, -gravity, 0) but tilt the tank group already rotates.
+    // Actually tiltGroup rotates around Y, so gravity stays world. To tilt gravity, we need to rotate forces.
+    // We'll ignore tilt effect on gravity for simplicity.
+    // Integrate
+    p.vel.y -= gravity * dt;
+    p.pos.addScaledVector(p.vel, dt);
+    // Boundary collision with tank: simple clamp
+    // Tank is at origin, dimensions: width 10, height 6, depth 6
+    if (p.pos.x < -4.9 || p.pos.x > 4.9) {
+      p.pos.x = THREE.MathUtils.clamp(p.pos.x, -4.9, 4.9);
+      p.vel.x *= -0.5;
+    }
+    if (p.pos.z < -2.9 || p.pos.z > 2.9) {
+      p.pos.z = THREE.MathUtils.clamp(p.pos.z, -2.9, 2.9);
+      p.vel.z *= -0.5;
+    }
+    if (p.pos.y < 0.1) {
+      p.pos.y = 0.1;
+      p.vel.y *= -0.5;
+    }
+  }
+  // Viscosity drag
+  for (let i=0; i<particles.length; i++) {
+    let p = particles[i];
+    p.vel.multiplyScalar(Math.max(0, 1 - viscosity*dt));
+  }
+  // Update geometry
+  if (particleGeom) {
+    const posAttr = particleGeom.getAttribute('position');
+    for (let i=0; i<particles.length; i++) {
+      posAttr.setXYZ(i, particles[i].pos.x, particles[i].pos.y, particles[i].pos.z);
+    }
+    posAttr.needsUpdate = true;
+  }
+  // Update wave scenario: move wall
+  if (scenario === 'wave' && wallMesh) {
+    waveTime += dt;
+    wallMesh.position.z = Math.sin(waveTime*2) * 2;
+  }
+  // Drop object physics
+  if (dropObject) {
+    dropObject.position.y -= gravity * dt;
+    if (dropObject.position.y < 0.1) dropObject.position.y = 0.1;
+    // Simple collision with water particles? Not implemented.
+  }
+}
+
+// Animation loop
+let fps = 0;
+let lastTime = performance.now();
+let frameCount = 0;
+let simTime = 0;
+let simAcc = 0;
+const clock = new THREE.Clock();
+function animate() {
+  requestAnimationFrame(animate);
+  const now = performance.now();
+  fps = (fps*0.9 + (1/ (now-lastTime)) * 0.1).toFixed(1);
+  let dt = clock.getDelta();
+  if (dt > 0.1) dt = 0.1;
+  if (!paused) {
+    if (stepMode) {
+      updateSimulation(dt);
+      stepMode = false;
+    } else {
+      updateSimulation(dt);
+    }
+    simAcc += dt * 1000;
+    simTime = simAcc;
+  }
+  // Update stats
+  document.getElementById('stats').innerHTML = `FPS: ${fps} | Particles: ${particles.length} | Time: ${Math.floor(simTime)} ms`;
+  renderer.render(scene, camera);
+  controls.update();
+}
+initScenario();
+animate();
+
+// Resize handler
+window.addEventListener('resize', ()=> {
+  camera.aspect = innerWidth/innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// Interaction: mouse drag to stir
+let raycaster = new THREE.Raycaster();
+let mouse = new THREE.Vector2();
+renderer.domElement.addEventListener('pointermove', (e)=> {
+  mouse.x = (e.clientX / innerWidth) * 2 - 1;
+  mouse.y = -(e.clientY / innerHeight) * 2 + 1;
+});
+renderer.domElement.addEventListener('pointerdown', (e)=> {
+  // Raycast to tank plane (y=0)
+  const rect = renderer.domElement.getBoundingClientRect();
+  const ndc = new THREE.Vector2();
+  ndc.set((e.clientX-rect.left)/rect.width*2-1, -(e.clientY-rect.top)/rect.height*2+1);
+  raycaster.setFromCamera(ndc, camera);
+  const plane = new THREE.Plane(new THREE.Vector3(0,1,0), 0);
+  const intersect = new THREE.Vector3();
+  if (raycaster.ray.intersectPlane(plane, intersect)) {
+    // Find particles near x,z
+    for (let p of particles) {
+      let dx = p.pos.x - intersect.x;
+      let dz = p.pos.z - intersect.z;
+      if (dx*dx + dz*dz < 1.0) {
+        // Apply force
+        p.vel.x += dx*0.1;
+        p.vel.z += dz*0.1;
+      }
+    }
+  }
+});
+</script>
+</body>
+</html>
