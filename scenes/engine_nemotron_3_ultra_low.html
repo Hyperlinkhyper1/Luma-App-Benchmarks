@@ -1,0 +1,2784 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Procedural V8 Engine</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{overflow:hidden;background:#1a1a2e;font-family:'Segoe UI',system-ui,sans-serif;color:#e0e0e0}
+#canvas{display:block;width:100vw;height:100vh}
+.panel{position:fixed;background:rgba(15,15,30,0.95);border:1px solid #333;border-radius:8px;padding:12px;font-size:12px;z-index:100;backdrop-filter:blur(8px);box-shadow:0 8px 32px rgba(0,0,0,0.5)}
+#controls{top:12px;left:12px;min-width:260px;max-height:90vh;overflow-y:auto}
+#inspect{top:12px;right:12px;width:280px;max-height:90vh;overflow-y:auto}
+#views{bottom:12px;left:50%;transform:translateX(-50%);display:flex;gap:6px}
+label{display:flex;align-items:center;gap:8px;margin:6px 0;cursor:pointer;user-select:none}
+input[type=range]{flex:1;accent:#ff6b35}
+input[type=checkbox]{width:16px;height:16px;accent:#ff6b35}
+button{background:linear-gradient(180deg,#3a3a5a,#2a2a4a);border:1px solid #444;color:#e0e0e0;padding:6px 10px;border-radius:4px;cursor:pointer;font-size:11px;transition:all 0.15s}
+button:hover{background:linear-gradient(180deg,#4a4a6a,#3a3a5a);border-color:#ff6b35}
+button.active{background:linear-gradient(180deg,#ff6b35,#cc5500);border-color:#ff8c50;color:#fff}
+button:disabled{opacity:0.4;cursor:not-allowed}
+.row{display:flex;gap:8px;align-items:center;margin:4px 0}
+.row > *{flex:1}
+.value{font-variant-numeric:tabular-nums;color:#ff6b35;min-width:48px;text-align:right}
+.section{margin-top:10px;padding-top:10px;border-top:1px solid #333}
+.section-title{font-weight:600;color:#ff6b35;margin-bottom:6px;font-size:11px;text-transform:uppercase;letter-spacing:0.5px}
+.cyl-btn{width:30px;height:24px;font-size:10px;padding:0}
+.cyl-btn.active{background:linear-gradient(180deg,#ff6b35,#cc5500)}
+.stats{font-size:11px;color:#888;line-height:1.8}
+#legend{bottom:12px;right:12px;font-size:10px;color:#888;line-height:1.6;text-align:right}
+@media (max-width:900px){
+  #controls,#inspect{font-size:11px;padding:8px}
+  #controls{left:6px;right:6px;top:6px;min-width:0;max-height:40vh}
+  #inspect{left:6px;right:6px;top:calc(40vh + 12px);max-height:40vh}
+  #views{bottom:6px}
+  button{padding:8px 6px}
+}
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="controls" class="panel"></div>
+<div id="inspect" class="panel"></div>
+<div id="views" class="panel"></div>
+<div id="legend" class="panel">LMB: Orbit | RMB: Pan | Wheel: Zoom | Shift+LMB: Rotate</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.165.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.165.0/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ============================================
+// MATHEMATICAL CONSTANTS & UTILITIES
+// ============================================
+const TAU = Math.PI * 2;
+const DEG = Math.PI / 180;
+const RAD = 180 / Math.PI;
+
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const smoothstep = (t) => t * t * (3 - 2 * t);
+const smootherstep = (t) => t * t * t * (t * (t * 6 - 15) + 10);
+
+function safeSqrt(x) { return x > 0 ? Math.sqrt(x) : 0; }
+function safeAcos(x) { return Math.acos(clamp(x, -1, 1)); }
+
+// ============================================
+// ENGINE CONFIGURATION
+// ============================================
+const CONFIG = {
+  // Dimensions (meters, roughly to scale)
+  bore: 0.102,           // 102mm bore
+  stroke: 0.09,          // 90mm stroke
+  rodLength: 0.155,      // 155mm rod center-to-center
+  deckHeight: 0.23,      // Block deck height
+  cylinderSpacing: 0.11, // Bore center spacing
+  bankAngle: 90 * DEG,   // 90 degree V
+  
+  // Derived
+  crankRadius: 0.045,    // stroke / 2
+  rodRatio: 0.155 / 0.045, // ~3.44
+  
+  // Firing order for cross-plane V8 (1-8-4-3-6-5-7-2)
+  // Cylinder numbering: Left bank 1-3-5-7 (front to rear), Right bank 2-4-6-8 (front to rear)
+  firingOrder: [0, 7, 3, 2, 5, 4, 1, 6], // 0-indexed
+  
+  // Crank throw angles for cross-plane (degrees)
+  // Typical: 0, 90, 180, 270 for throws 1-4 (each throw serves 2 cylinders)
+  throwAngles: [0, 90, 180, 270].map(d => d * DEG),
+  
+  // Which cylinders on each throw (0-indexed)
+  // Throw 0: cyl 0,7 | Throw 1: cyl 3,4 | Throw 2: cyl 2,5 | Throw 3: cyl 1,6
+  throwCylinders: [
+    [0, 7],  // Throw 0 (front)
+    [3, 4],  // Throw 1
+    [2, 5],  // Throw 2
+    [1, 6]   // Throw 3 (rear)
+  ],
+  
+  // Cam timing (degrees ATDC/BTDC/ABDC/BBDC)
+  // Intake: opens 10° BTDC, closes 40° ABDC (230° duration)
+  // Exhaust: opens 40° BBDC, closes 10° ATDC (230° duration)
+  intakeOpen: -10 * DEG,      // 10° BTDC
+  intakeClose: 220 * DEG,     // 40° ABDC (180+40)
+  exhaustOpen: 460 * DEG,     // 40° BBDC (540-40=500? wait: 540-40=500, but let's use 460 for 180+40 from power start)
+  exhaustClose: 10 * DEG,     // 10° ATDC
+  
+  // Valve lift (mm)
+  maxValveLift: 0.012, // 12mm
+  
+  // RPM
+  minRPM: 0,
+  maxRPM: 8000,
+  idleRPM: 700,
+  
+  // Colors (PBR-ish)
+  colors: {
+    block: 0x2a2a2e,
+    piston: 0xc8c8cc,
+    rod: 0x8a8a90,
+    crank: 0x3a3a3e,
+    crankWeb: 0x2a2a2e,
+    counterweight: 0x1a1a1e,
+    camshaft: 0x4a4a50,
+    camLobe: 0x5a5a60,
+    valve: 0x9a9a9e,
+    valveHead: 0x7a7a80,
+    spring: 0x4a4a4e,
+    rocker: 0x6a6a70,
+    pushrod: 0x5a5a5e,
+    head: 0x3a3a40,
+    intake: 0x5a5a60,
+    exhaust: 0x3a2a1a,
+    exhaustHot: 0x4a2a1a,
+    flywheel: 0x2a2a2e,
+    gear: 0x3a3a3e,
+    chain: 0x2a2a2a,
+    pulley: 0x3a3a3e,
+    belt: 0x1a1a1a,
+    bolt: 0x1a1a1a,
+    bearing: 0xaaaacc,
+    combustion: 0xff6b00
+  }
+};
+
+// ============================================
+// SHARED GEOMETRY CACHE
+// ============================================
+const GeoCache = {
+  geoms: new Map(),
+  mats: new Map(),
+  
+  getBox(w, h, d) {
+    const key = `box_${w}_${h}_${d}`;
+    if (!this.geoms.has(key)) this.geoms.set(key, new THREE.BoxGeometry(w, h, d));
+    return this.geoms.get(key);
+  },
+  
+  getCylinder(rTop, rBot, h, radSegs = 16, hSegs = 1, openEnded = false) {
+    const key = `cyl_${rTop}_${rBot}_${h}_${radSegs}_${hSegs}_${openEnded}`;
+    if (!this.geoms.has(key)) this.geoms.set(key, new THREE.CylinderGeometry(rTop, rBot, h, radSegs, hSegs, openEnded));
+    return this.geoms.get(key);
+  },
+  
+  getSphere(r, segs = 16) {
+    const key = `sph_${r}_${segs}`;
+    if (!this.geoms.has(key)) this.geoms.set(key, new THREE.SphereGeometry(r, segs, segs));
+    return this.geoms.get(key);
+  },
+  
+  getTorus(r, tube, radSegs = 16, tubSegs = 8) {
+    const key = `tor_${r}_${tube}_${radSegs}_${tubSegs}`;
+    if (!this.geoms.has(key)) this.geoms.set(key, new THREE.TorusGeometry(r, tube, radSegs, tubSegs));
+    return this.geoms.get(key);
+  },
+  
+  getRing(rIn, rOut, thetaSegs = 16) {
+    const key = `ring_${rIn}_${rOut}_${thetaSegs}`;
+    if (!this.geoms.has(key)) this.geoms.set(key, new THREE.RingGeometry(rIn, rOut, thetaSegs));
+    return this.geoms.get(key);
+  },
+  
+  getCone(rTop, rBot, h, radSegs = 16) {
+    const key = `cone_${rTop}_${rBot}_${h}_${radSegs}`;
+    if (!this.geoms.has(key)) this.geoms.set(key, new THREE.ConeGeometry(rBot, h, radSegs, 1, true, 0, TAU, rTop/rBot));
+    return this.geoms.get(key);
+  },
+  
+  getMat(color, opts = {}) {
+    const key = `${color}_${JSON.stringify(opts)}`;
+    if (!this.mats.has(key)) {
+      this.mats.set(key, new THREE.MeshStandardMaterial({
+        color,
+        roughness: opts.roughness ?? 0.4,
+        metalness: opts.metalness ?? 0.8,
+        ...opts
+      }));
+    }
+    return this.mats.get(key);
+  },
+  
+  getEmissiveMat(color, intensity) {
+    const key = `emis_${color}_${intensity}`;
+    if (!this.mats.has(key)) {
+      this.mats.set(key, new THREE.MeshBasicMaterial({ color, transparent: true, opacity: intensity }));
+    }
+    return this.mats.get(key);
+  }
+};
+
+// ============================================
+// VECTOR POOL (avoid GC)
+// ============================================
+const V3 = {
+  pool: [],
+  get() { return this.pool.pop() || new THREE.Vector3(); },
+  release(v) { this.pool.push(v); },
+  temp: () => V3.get()
+};
+
+// ============================================
+// ENGINE CLASS
+// ============================================
+class V8Engine {
+  constructor(scene) {
+    this.scene = scene;
+    this.group = new THREE.Group();
+    this.group.name = 'Engine';
+    scene.add(this.group);
+    
+    // Master state
+    this.crankAngle = 0; // radians, 0 to TAU*2 (720°)
+    this.rpm = CONFIG.idleRPM;
+    this.targetRPM = CONFIG.idleRPM;
+    this.running = true;
+    this.timeScale = 1;
+    this.manualCrank = false;
+    
+    // Cylinder data (8 cylinders)
+    this.cylinders = [];
+    for (let i = 0; i < 8; i++) {
+      this.cylinders.push(this.createCylinderData(i));
+    }
+    
+    // Build all components
+    this.buildCrankshaft();
+    this.buildPistonsAndRods();
+    this.buildCamshafts();
+    this.buildValveTrain();
+    this.buildTimingDrive();
+    this.buildFlywheel();
+    this.buildBlock();
+    this.buildHeads();
+    this.buildIntake();
+    this.buildExhaust();
+    this.buildAccessories();
+    this.buildCombustionSystem();
+    
+    // Initial update
+    this.updateAll(0);
+  }
+  
+  createCylinderData(index) {
+    // Determine bank and position
+    const isLeft = index % 2 === 0; // 0,2,4,6 = left bank (1,3,5,7)
+    const bankIndex = Math.floor(index / 2); // 0-3 front to rear
+    const bank = isLeft ? -1 : 1; // -1 = left, 1 = right
+    
+    // Crank throw assignment
+    let throwIndex = 0;
+    for (let t = 0; t < 4; t++) {
+      if (CONFIG.throwCylinders[t].includes(index)) { throwIndex = t; break; }
+    }
+    
+    // Cylinder angle in V
+    const bankAngle = CONFIG.bankAngle / 2;
+    const cylAngle = bank * bankAngle; // ±45° from vertical
+    
+    // Position along crankshaft (Z axis)
+    const zPos = (bankIndex - 1.5) * CONFIG.cylinderSpacing;
+    
+    // Cylinder axis direction (pointing outward from crank center)
+    const axis = new THREE.Vector3(Math.sin(cylAngle), Math.cos(cylAngle), 0).normalize();
+    
+    // Wrist pin offset from crank center at TDC
+    const tdcDistance = CONFIG.rodLength + CONFIG.crankRadius;
+    const tdcPos = axis.clone().multiplyScalar(tdcDistance);
+    
+    // Cycle phase offset based on firing order
+    // Firing order: 1-8-4-3-6-5-7-2 (0-indexed: 0,7,3,2,5,4,1,6)
+    // Each firing event is 90° crank apart (720°/8)
+    const fireIndex = CONFIG.firingOrder.indexOf(index);
+    const cycleOffset = (fireIndex * 90 - 360) * DEG; // Power stroke starts at 360° cycle
+    
+    return {
+      index,
+      isLeft,
+      bankIndex,
+      bank,
+      throwIndex,
+      cylAngle,
+      zPos,
+      axis,
+      tdcPos,
+      cycleOffset,
+      // Runtime state
+      pistonPos: 0,      // Distance from crank center along axis
+      rodAngle: 0,       // Rod angle relative to cylinder axis
+      wristPinPos: new THREE.Vector3(),
+      crankJournalPos: new THREE.Vector3(),
+      cyclePhase: 0,     // 0-720°
+      intakeValveLift: 0,
+      exhaustValveLift: 0,
+      combustionIntensity: 0,
+      combustionTimer: 0
+    };
+  }
+  
+  // ============================================
+  // CRANKSHAFT
+  // ============================================
+  buildCrankshaft() {
+    this.crankshaft = new THREE.Group();
+    this.crankshaft.name = 'Crankshaft';
+    this.group.add(this.crankshaft);
+    
+    const mats = {
+      journal: GeoCache.getMat(CONFIG.colors.crank, { roughness: 0.2, metalness: 0.95 }),
+      web: GeoCache.getMat(CONFIG.colors.crankWeb, { roughness: 0.3, metalness: 0.9 }),
+      counter: GeoCache.getMat(CONFIG.colors.counterweight, { roughness: 0.35, metalness: 0.85 }),
+      bolt: GeoCache.getMat(CONFIG.colors.bolt, { roughness: 0.1, metalness: 0.98 }),
+      bearing: GeoCache.getMat(CONFIG.colors.bearing, { roughness: 0.1, metalness: 0.99 })
+    };
+    
+    const mainJournalDia = 0.065;
+    const rodJournalDia = 0.055;
+    const journalLength = 0.028;
+    const webThickness = 0.018;
+    const counterWeightW = 0.09;
+    const counterWeightH = 0.014;
+    const counterWeightD = 0.07;
+    
+    const throwAngles = CONFIG.throwAngles;
+    const throwCount = 4;
+    const mainCount = 5;
+    
+    // Main journals and webs
+    for (let m = 0; m < mainCount; m++) {
+      const z = (m - 2) * CONFIG.cylinderSpacing;
+      
+      // Main journal
+      const mj = new THREE.Mesh(
+        GeoCache.getCylinder(mainJournalDia/2, mainJournalDia/2, journalLength + 0.002, 24),
+        mats.journal
+      );
+      mj.position.z = z;
+      this.crankshaft.add(mj);
+      
+      // Bearing cap (visual)
+      const cap = new THREE.Mesh(
+        GeoCache.getBox(mainJournalDia + 0.01, 0.012, journalLength + 0.01),
+        mats.bolt
+      );
+      cap.position.set(0, -(mainJournalDia/2 + 0.006), z);
+      this.crankshaft.add(cap);
+      
+      // Bolts
+      for (let bx = -1; bx <= 1; bx += 2) {
+        const bolt = new THREE.Mesh(
+          GeoCache.getCylinder(0.006, 0.006, 0.02, 8),
+          mats.bolt
+        );
+        bolt.position.set(bx * 0.025, -(mainJournalDia/2 + 0.006), z);
+        bolt.rotation.x = Math.PI/2;
+        this.crankshaft.add(bolt);
+      }
+    }
+    
+    // Throws (rod journals + webs + counterweights)
+    for (let t = 0; t < throwCount; t++) {
+      const z = (t - 1.5) * CONFIG.cylinderSpacing;
+      const throwAngle = throwAngles[t];
+      
+      // Rod journal
+      const rj = new THREE.Mesh(
+        GeoCache.getCylinder(rodJournalDia/2, rodJournalDia/2, journalLength, 24),
+        mats.journal
+      );
+      rj.position.set(
+        Math.sin(throwAngle) * CONFIG.crankRadius,
+        Math.cos(throwAngle) * CONFIG.crankRadius,
+        z
+      );
+      this.crankshaft.add(rj);
+      this.crankshaft.userData[`rodJournal_${t}`] = rj;
+      
+      // Crank webs (connect main journals to rod journal)
+      // Two webs per throw (except ends)
+      const webCount = (t === 0 || t === 3) ? 1 : 2;
+      const mainIndices = (t === 0) ? [0] : (t === 3) ? [4] : [t, t+1];
+      
+      for (const mi of mainIndices) {
+        const mz = (mi - 2) * CONFIG.cylinderSpacing;
+        const web = this.createCrankWeb(
+          new THREE.Vector3(0, 0, mz),
+          new THREE.Vector3(
+            Math.sin(throwAngle) * CONFIG.crankRadius,
+            Math.cos(throwAngle) * CONFIG.crankRadius,
+            z
+          ),
+          webThickness,
+          mats.web
+        );
+        this.crankshaft.add(web);
+      }
+      
+      // Counterweight (opposite to rod journal)
+      const cwAngle = throwAngle + Math.PI;
+      const cw = new THREE.Mesh(
+        GeoCache.getBox(counterWeightW, counterWeightH, counterWeightD),
+        mats.counter
+      );
+      cw.position.set(
+        Math.sin(cwAngle) * (CONFIG.crankRadius + counterWeightW/2 - 0.01),
+        Math.cos(cwAngle) * (CONFIG.crankRadius + counterWeightW/2 - 0.01),
+        z
+      );
+      cw.rotation.z = throwAngle;
+      this.crankshaft.add(cw);
+      
+      // Counterweight bolts
+      for (let bx = -1; bx <= 1; bx += 2) {
+        for (let by = -1; by <= 1; by += 2) {
+          const bolt = new THREE.Mesh(
+            GeoCache.getCylinder(0.005, 0.005, 0.018, 6),
+            mats.bolt
+          );
+          const bxPos = bx * 0.025;
+          const byPos = by * 0.015;
+          bolt.position.set(
+            Math.sin(cwAngle) * (CONFIG.crankRadius + counterWeightW/2 - 0.01) + Math.cos(cwAngle) * bxPos - Math.sin(cwAngle) * byPos,
+            Math.cos(cwAngle) * (CONFIG.crankRadius + counterWeightW/2 - 0.01) + Math.sin(cwAngle) * bxPos + Math.cos(cwAngle) * byPos,
+            z + by * 0.02
+          );
+          bolt.rotation.z = throwAngle;
+          this.crankshaft.add(bolt);
+        }
+      }
+    }
+    
+    // Front snout (pulley mount)
+    const snout = new THREE.Mesh(
+      GeoCache.getCylinder(0.035, 0.03, 0.05, 24),
+      mats.journal
+    );
+    snout.position.z = -2.5 * CONFIG.cylinderSpacing;
+    this.crankshaft.add(snout);
+    
+    // Rear flange (flywheel mount)
+    const flange = new THREE.Mesh(
+      GeoCache.getCylinder(0.11, 0.035, 0.02, 24),
+      mats.bolt
+    );
+    flange.position.z = 2.5 * CONFIG.cylinderSpacing + 0.01;
+    this.crankshaft.add(flange);
+    
+    // Flange bolts
+    for (let i = 0; i < 6; i++) {
+      const a = i * TAU / 6;
+      const bolt = new THREE.Mesh(
+        GeoCache.getCylinder(0.006, 0.006, 0.015, 8),
+        mats.bolt
+      );
+      bolt.position.set(Math.sin(a) * 0.08, Math.cos(a) * 0.08, flange.position.z + 0.01);
+      this.crankshaft.add(bolt);
+    }
+  }
+  
+  createCrankWeb(p1, p2, thickness, material) {
+    const dir = V3.get().subVectors(p2, p1);
+    const len = dir.length();
+    const mid = V3.get().addVectors(p1, p2).multiplyScalar(0.5);
+    dir.normalize();
+    
+    // Web width tapers
+    const width1 = 0.055, width2 = 0.045;
+    const avgWidth = (width1 + width2) / 2;
+    
+    const geom = new THREE.BufferGeometry();
+    const positions = [];
+    const indices = [];
+    const normals = [];
+    const uvs = [];
+    
+    // Create a tapered box along the direction
+    const halfLen = len / 2;
+    const halfThick = thickness / 2;
+    const up = new THREE.Vector3(0, 0, 1);
+    const side = new THREE.Vector3().crossVectors(dir, up).normalize();
+    if (side.length() < 0.001) side.set(1, 0, 0);
+    const up2 = new THREE.Vector3().crossVectors(side, dir).normalize();
+    
+    // 8 corners
+    const corners = [];
+    const w1 = width1/2, w2 = width2/2;
+    // p1 end
+    corners.push(p1.clone().add(side.clone().multiplyScalar(-w1)).add(up2.clone().multiplyScalar(-halfThick)));
+    corners.push(p1.clone().add(side.clone().multiplyScalar(w1)).add(up2.clone().multiplyScalar(-halfThick)));
+    corners.push(p1.clone().add(side.clone().multiplyScalar(w1)).add(up2.clone().multiplyScalar(halfThick)));
+    corners.push(p1.clone().add(side.clone().multiplyScalar(-w1)).add(up2.clone().multiplyScalar(halfThick)));
+    // p2 end
+    corners.push(p2.clone().add(side.clone().multiplyScalar(-w2)).add(up2.clone().multiplyScalar(-halfThick)));
+    corners.push(p2.clone().add(side.clone().multiplyScalar(w2)).add(up2.clone().multiplyScalar(-halfThick)));
+    corners.push(p2.clone().add(side.clone().multiplyScalar(w2)).add(up2.clone().multiplyScalar(halfThick)));
+    corners.push(p2.clone().add(side.clone().multiplyScalar(-w2)).add(up2.clone().multiplyScalar(halfThick)));
+    
+    for (const c of corners) {
+      positions.push(c.x, c.y, c.z);
+      uvs.push(0, 0);
+    }
+    
+    // Faces (12 triangles = 6 faces)
+    const faces = [
+      [0,1,2, 2,3,0], // bottom
+      [4,5,6, 6,7,4], // top
+      [0,1,5, 5,4,0], // side1
+      [1,2,6, 6,5,1], // side2
+      [2,3,7, 7,6,2], // side3
+      [3,0,4, 4,7,3]  // side4
+    ];
+    
+    for (const face of faces) {
+      for (const idx of face) indices.push(idx);
+    }
+    
+    geom.setIndex(indices);
+    geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geom.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geom.computeVertexNormals();
+    
+    V3.release(dir);
+    V3.release(mid);
+    
+    return new THREE.Mesh(geom, material);
+  }
+  
+  // ============================================
+  // PISTONS & CONNECTING RODS
+  // ============================================
+  buildPistonsAndRods() {
+    this.pistons = [];
+    this.rods = [];
+    
+    const pistonMat = GeoCache.getMat(CONFIG.colors.piston, { roughness: 0.3, metalness: 0.7 });
+    const ringMat = GeoCache.getMat(0x6a6a70, { roughness: 0.2, metalness: 0.9 });
+    const pinMat = GeoCache.getMat(0x8a8a90, { roughness: 0.2, metalness: 0.9 });
+    const rodMat = GeoCache.getMat(CONFIG.colors.rod, { roughness: 0.25, metalness: 0.85 });
+    const boltMat = GeoCache.getMat(CONFIG.colors.bolt, { roughness: 0.1, metalness: 0.98 });
+    const bearingMat = GeoCache.getMat(CONFIG.colors.bearing, { roughness: 0.1, metalness: 0.99 });
+    
+    for (let i = 0; i < 8; i++) {
+      const cyl = this.cylinders[i];
+      
+      // --- PISTON ---
+      const pistonGroup = new THREE.Group();
+      pistonGroup.name = `Piston_${i+1}`;
+      this.group.add(pistonGroup);
+      
+      // Crown (top)
+      const crown = new THREE.Mesh(
+        GeoCache.getCylinder(CONFIG.bore/2 - 0.001, CONFIG.bore/2 - 0.001, 0.035, 24),
+        pistonMat
+      );
+      crown.position.y = 0.0175;
+      pistonGroup.add(crown);
+      
+      // Crown dome (slight)
+      const dome = new THREE.Mesh(
+        GeoCache.getCone(CONFIG.bore/2 - 0.001, 0, 0.01, 24),
+        pistonMat
+      );
+      dome.position.y = 0.035 + 0.005;
+      pistonGroup.add(dome);
+      
+      // Valve reliefs (intake + exhaust)
+      for (let v = 0; v < 2; v++) {
+        const relief = new THREE.Mesh(
+          GeoCache.getCylinder(0.018, 0.018, 0.012, 16),
+          pistonMat
+        );
+        const angle = v === 0 ? -0.35 : 0.35; // Intake left, exhaust right (relative to cylinder)
+        relief.position.set(
+          Math.sin(angle) * (CONFIG.bore/2 - 0.02),
+          0.042,
+          Math.cos(angle) * (CONFIG.bore/2 - 0.02)
+        );
+        relief.rotation.x = -angle;
+        pistonGroup.add(relief);
+      }
+      
+      // Skirt
+      const skirt = new THREE.Mesh(
+        GeoCache.getCylinder(CONFIG.bore/2 - 0.0015, CONFIG.bore/2 - 0.0015, 0.055, 24),
+        pistonMat
+      );
+      skirt.position.y = -0.01;
+      pistonGroup.add(skirt);
+      
+      // Wrist pin boss (internal)
+      const boss = new THREE.Mesh(
+        GeoCache.getCylinder(0.022, 0.022, 0.028, 16),
+        pistonMat
+      );
+      boss.rotation.x = Math.PI/2;
+      pistonGroup.add(boss);
+      
+      // Wrist pin
+      const pin = new THREE.Mesh(
+        GeoCache.getCylinder(0.021, 0.021, 0.062, 16),
+        pinMat
+      );
+      pin.rotation.x = Math.PI/2;
+      pistonGroup.add(pin);
+      
+      // Piston rings (3 grooves)
+      for (let r = 0; r < 3; r++) {
+        const ring = new THREE.Mesh(
+          GeoCache.getRing(CONFIG.bore/2 - 0.003, CONFIG.bore/2 - 0.0005, 32),
+          ringMat
+        );
+        ring.rotation.x = -Math.PI/2;
+        ring.position.y = 0.025 - r * 0.007;
+        pistonGroup.add(ring);
+      }
+      
+      // Oil ring (bottom)
+      const oilRing = new THREE.Mesh(
+        GeoCache.getRing(CONFIG.bore/2 - 0.003, CONFIG.bore/2 - 0.0005, 32),
+        ringMat
+      );
+      oilRing.rotation.x = -Math.PI/2;
+      oilRing.position.y = -0.005;
+      pistonGroup.add(oilRing);
+      
+      this.pistons.push(pistonGroup);
+      cyl.pistonMesh = pistonGroup;
+      
+      // --- CONNECTING ROD ---
+      const rodGroup = new THREE.Group();
+      rodGroup.name = `Rod_${i+1}`;
+      this.group.add(rodGroup);
+      
+      // Rod beam (I-beam profile)
+      const rodLength = CONFIG.rodLength;
+      const rodBeam = this.createRodBeam(rodLength, rodMat);
+      rodGroup.add(rodBeam);
+      
+      // Small end (wrist pin eye)
+      const smallEnd = new THREE.Mesh(
+        GeoCache.getCylinder(0.024, 0.022, 0.026, 16),
+        bearingMat
+      );
+      smallEnd.rotation.x = Math.PI/2;
+      smallEnd.position.y = rodLength/2;
+      rodGroup.add(smallEnd);
+      
+      // Big end (crank journal eye) - two halves with bolts
+      const bigEnd = new THREE.Group();
+      bigEnd.name = 'BigEnd';
+      rodGroup.add(bigEnd);
+      cyl.bigEndGroup = bigEnd;
+      
+      const bigEndCap = new THREE.Mesh(
+        GeoCache.getCylinder(0.038, 0.033, 0.026, 20, 1, true, 0, Math.PI),
+        rodMat
+      );
+      bigEndCap.rotation.x = Math.PI/2;
+      bigEndCap.position.y = -rodLength/2;
+      bigEnd.add(bigEndCap);
+      
+      const bigEndBody = new THREE.Mesh(
+        GeoCache.getCylinder(0.038, 0.033, 0.026, 20, 1, true, Math.PI, Math.PI),
+        rodMat
+      );
+      bigEndBody.rotation.x = Math.PI/2;
+      bigEndBody.position.y = -rodLength/2;
+      bigEnd.add(bigEndBody);
+      
+      // Bearing shells
+      for (let h = 0; h < 2; h++) {
+        const shell = new THREE.Mesh(
+          GeoCache.getCylinder(0.0325, 0.0275, 0.024, 20, 1, true, h * Math.PI, Math.PI),
+          bearingMat
+        );
+        shell.rotation.x = Math.PI/2;
+        shell.position.y = -rodLength/2;
+        bigEnd.add(shell);
+      }
+      
+      // Rod bolts
+      for (let b = 0; b < 2; b++) {
+        const bolt = new THREE.Mesh(
+          GeoCache.getCylinder(0.007, 0.007, 0.04, 8),
+          boltMat
+        );
+        bolt.rotation.x = Math.PI/2;
+        bolt.position.set((b-0.5)*0.022, -rodLength/2, 0);
+        bigEnd.add(bolt);
+      }
+      
+      this.rods.push(rodGroup);
+      cyl.rodMesh = rodGroup;
+      cyl.rodBeam = rodBeam;
+    }
+  }
+  
+  createRodBeam(length, material) {
+    // I-beam cross section
+    const h = 0.032; // height
+    const w = 0.018; // flange width
+    const tw = 0.007; // web thickness
+    const tf = 0.006; // flange thickness
+    
+    const geom = new THREE.BufferGeometry();
+    const positions = [];
+    const indices = [];
+    const normals = [];
+    const uvs = [];
+    
+    // Extrude I-beam profile along Y axis (length)
+    const profile = [
+      // Bottom flange left to right
+      [-w/2, -h/2], [w/2, -h/2],
+      // Web up
+      [tw/2, -h/2], [tw/2, h/2],
+      // Top flange right to left
+      [w/2, h/2], [-w/2, h/2],
+      // Web down
+      [-tw/2, h/2], [-tw/2, -h/2]
+    ];
+    
+    // Simplified: create as box with cutouts (use BoxGeometry for beam + subtract)
+    // For procedural simplicity, use a tapered box with I-beam-ish proportions
+    const beam = new THREE.Mesh(
+      GeoCache.getBox(w, length, h),
+      material
+    );
+    beam.scale.set(1, 1, 1);
+    return beam;
+  }
+  
+  // ============================================
+  // CAMSHAFTS
+  // ============================================
+  buildCamshafts() {
+    this.camshafts = { left: new THREE.Group(), right: new THREE.Group() };
+    this.camshafts.left.name = 'Camshaft_Left';
+    this.camshafts.right.name = 'Camshaft_Right';
+    this.group.add(this.camshafts.left);
+    this.group.add(this.camshafts.right);
+    
+    const camMat = GeoCache.getMat(CONFIG.colors.camshaft, { roughness: 0.2, metalness: 0.9 });
+    const lobeMat = GeoCache.getMat(CONFIG.colors.camLobe, { roughness: 0.15, metalness: 0.95 });
+    const bearingMat = GeoCache.getMat(CONFIG.colors.bearing, { roughness: 0.1, metalness: 0.99 });
+    
+    const camJournalDia = 0.042;
+    const lobeLift = CONFIG.maxValveLift * 1.1; // Cam lift > valve lift (rocker ratio ~1.5-1.7)
+    const lobeBaseRadius = 0.018;
+    const lobeLength = 0.022;
+    const journalLength = 0.02;
+    
+    for (let bank = 0; bank < 2; bank++) {
+      const isLeft = bank === 0;
+      const camGroup = this.camshafts[isLeft ? 'left' : 'right'];
+      const bankSign = isLeft ? -1 : 1;
+      const bankAngle = CONFIG.bankAngle / 2;
+      const camAngle = bankSign * (Math.PI/2 - bankAngle); // Camshaft parallel to bank
+      
+      // Camshaft axis direction
+      const camAxis = new THREE.Vector3(Math.sin(camAngle), Math.cos(camAngle), 0);
+      const camUp = new THREE.Vector3(0, 0, 1);
+      const camRight = new THREE.Vector3().crossVectors(camAxis, camUp).normalize();
+      
+      // Position camshaft above cylinders
+      const camOffset = 0.14; // Distance from crank center
+      const camCenter = camAxis.clone().multiplyScalar(camOffset);
+      
+      // 4 cylinders per bank, 2 lobes each (intake + exhaust) = 8 lobes
+      // Plus 5 journals
+      const cylIndices = isLeft ? [0,2,4,6] : [1,3,5,7];
+      
+      // Main journals (5)
+      for (let j = 0; j < 5; j++) {
+        const z = (j - 2) * CONFIG.cylinderSpacing;
+        const pos = camCenter.clone().add(new THREE.Vector3(0,0,z));
+        
+        const journal = new THREE.Mesh(
+          GeoCache.getCylinder(camJournalDia/2, camJournalDia/2, journalLength + 0.002, 20),
+          camMat
+        );
+        journal.position.copy(pos);
+        journal.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), camAxis);
+        camGroup.add(journal);
+        
+        // Bearing cap
+        const cap = new THREE.Mesh(
+          GeoCache.getBox(camJournalDia + 0.008, 0.01, journalLength + 0.008),
+          bearingMat
+        );
+        const capOffset = camRight.clone().multiplyScalar(-(camJournalDia/2 + 0.005));
+        cap.position.copy(pos).add(capOffset);
+        cap.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), camAxis);
+        camGroup.add(cap);
+      }
+      
+      // Lobes for each cylinder
+      cylIndices.forEach((cylIdx, ci) => {
+        const cyl = this.cylinders[cylIdx];
+        const z = cyl.zPos;
+        const pos = camCenter.clone().add(new THREE.Vector3(0,0,z));
+        
+        // Intake lobe
+        const intakeLobe = this.createCamLobe(lobeBaseRadius, lobeLift, lobeLength, lobeMat);
+        intakeLobe.position.copy(pos);
+        intakeLobe.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), camAxis);
+        // Rotate lobe to correct phase (intake opens at -10° BTDC = 350° crank = 175° cam)
+        // Cam rotates at half speed, so lobe angle = cyclePhase/2 + offset
+        // We'll set initial rotation and update in animation
+        intakeLobe.userData = { cylIdx, type: 'intake', baseAngle: cyl.cycleOffset / 2 + CONFIG.intakeOpen / 2 };
+        camGroup.add(intakeLobe);
+        cyl.intakeLobe = intakeLobe;
+        
+        // Exhaust lobe
+        const exhaustLobe = this.createCamLobe(lobeBaseRadius, lobeLift, lobeLength, lobeMat);
+        exhaustLobe.position.copy(pos);
+        exhaustLobe.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), camAxis);
+        exhaustLobe.userData = { cylIdx, type: 'exhaust', baseAngle: cyl.cycleOffset / 2 + CONFIG.exhaustOpen / 2 };
+        camGroup.add(exhaustLobe);
+        cyl.exhaustLobe = exhaustLobe;
+      });
+      
+      // Front gear (timing)
+      const gearZ = -2.5 * CONFIG.cylinderSpacing;
+      const gearPos = camCenter.clone().add(new THREE.Vector3(0,0,gearZ));
+      const camGear = this.createTimingGear(0.085, 0.02, 34, camMat);
+      camGear.position.copy(gearPos);
+      camGear.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), camAxis);
+      camGroup.add(camGear);
+      this[`camGear${isLeft ? 'L' : 'R'}`] = camGear;
+      
+      // Store cam axis for updates
+      camGroup.userData.axis = camAxis;
+      camGroup.userData.center = camCenter;
+      camGroup.userData.right = camRight;
+      camGroup.userData.camAngle = camAngle;
+    }
+  }
+  
+  createCamLobe(baseR, lift, length, material) {
+    // Create egg-shaped lobe profile extruded
+    const profile = [];
+    const segments = 32;
+    for (let i = 0; i <= segments; i++) {
+      const a = (i / segments) * TAU;
+      // Cam profile: base circle + lift * smoothstep
+      // Simplified: use cosine for lift curve
+      const r = baseR + lift * Math.max(0, Math.cos(a)); // Simplified
+      profile.push(new THREE.Vector2(r, 0));
+    }
+    
+    // Actually create as lathe geometry
+    const points = [];
+    for (let i = 0; i <= segments; i++) {
+      const a = (i / segments) * TAU;
+      const r = baseR + lift * Math.max(0, (1 + Math.cos(a)) / 2);
+      points.push(new THREE.Vector2(r, (i/segments - 0.5) * length));
+    }
+    
+    const geom = new THREE.LatheGeometry(points, 16);
+    return new THREE.Mesh(geom, material);
+  }
+  
+  createTimingGear(radius, thickness, teeth, material) {
+    const group = new THREE.Group();
+    const body = new THREE.Mesh(
+      GeoCache.getCylinder(radius, radius, thickness, 32),
+      material
+    );
+    group.add(body);
+    
+    // Teeth
+    const toothHeight = 0.006;
+    const toothGeom = GeoCache.getBox(0.004, toothHeight, thickness + 0.001);
+    for (let i = 0; i < teeth; i++) {
+      const a = i * TAU / teeth;
+      const tooth = new THREE.Mesh(toothGeom, material);
+      tooth.position.set(Math.sin(a) * (radius + toothHeight/2), Math.cos(a) * (radius + toothHeight/2), 0);
+      tooth.rotation.z = -a;
+      group.add(tooth);
+    }
+    
+    // Keyway
+    const keyway = new THREE.Mesh(
+      GeoCache.getBox(0.008, 0.004, thickness + 0.002),
+      GeoCache.getMat(0x1a1a1a, { roughness: 0.2, metalness: 0.9 })
+    );
+    keyway.position.set(radius - 0.004, 0, 0);
+    group.add(keyway);
+    
+    return group;
+  }
+  
+  // ============================================
+  // VALVE TRAIN (OHV - Pushrods & Rockers)
+  // ============================================
+  buildValveTrain() {
+    this.valves = [];
+    this.pushrods = [];
+    this.rockers = [];
+    this.springs = [];
+    
+    const valveMat = GeoCache.getMat(CONFIG.colors.valve, { roughness: 0.15, metalness: 0.9 });
+    const valveHeadMat = GeoCache.getMat(CONFIG.colors.valveHead, { roughness: 0.2, metalness: 0.85 });
+    const springMat = GeoCache.getMat(CONFIG.colors.spring, { roughness: 0.4, metalness: 0.7 });
+    const retainerMat = GeoCache.getMat(0x6a6a70, { roughness: 0.2, metalness: 0.9 });
+    const rockerMat = GeoCache.getMat(CONFIG.colors.rocker, { roughness: 0.25, metalness: 0.8 });
+    const pushrodMat = GeoCache.getMat(CONFIG.colors.pushrod, { roughness: 0.3, metalness: 0.7 });
+    const lifterMat = GeoCache.getMat(0x5a5a5e, { roughness: 0.2, metalness: 0.9 });
+    
+    const valveStemDia = 0.007;
+    const valveHeadDia = { intake: 0.044, exhaust: 0.038 };
+    const valveLength = { intake: 0.135, exhaust: 0.13 };
+    const maxLift = CONFIG.maxValveLift;
+    const rockerRatio = 1.6;
+    const springOD = 0.026;
+    const springID = 0.018;
+    const springFreeLen = 0.055;
+    const springInstalledLen = 0.045;
+    
+    for (let i = 0; i < 8; i++) {
+      const cyl = this.cylinders[i];
+      const isLeft = cyl.isLeft;
+      const bankSign = isLeft ? -1 : 1;
+      const bankAngle = CONFIG.bankAngle / 2;
+      const cylAngle = cyl.cylAngle;
+      
+      // Valve axis (angled in head)
+      // Intake valve angled toward intake manifold (inside V)
+      // Exhaust valve angled toward exhaust (outside V)
+      const intakeValveAngle = bankSign * (Math.PI/2 - bankAngle) + 0.15 * bankSign; // ~15° toward center
+      const exhaustValveAngle = bankSign * (Math.PI/2 - bankAngle) - 0.15 * bankSign; // ~15° toward outside
+      
+      const intakeValveAxis = new THREE.Vector3(Math.sin(intakeValveAngle), Math.cos(intakeValveAngle), 0);
+      const exhaustValveAxis = new THREE.Vector3(Math.sin(exhaustValveAngle), Math.cos(exhaustValveAngle), 0);
+      
+      // Valve positions in head (relative to cylinder centerline at deck)
+      const deckZ = cyl.zPos;
+      const deckCenter = cyl.axis.clone().multiplyScalar(CONFIG.deckHeight + CONFIG.rodLength + CONFIG.crankRadius);
+      
+      // Valve offset from cylinder center (in head plane)
+      const valveOffset = 0.038;
+      const intakeValvePos = deckCenter.clone().add(
+        new THREE.Vector3().crossVectors(cyl.axis, new THREE.Vector3(0,0,1)).normalize().multiplyScalar(-bankSign * valveOffset)
+      );
+      const exhaustValvePos = deckCenter.clone().add(
+        new THREE.Vector3().crossVectors(cyl.axis, new THREE.Vector3(0,0,1)).normalize().multiplyScalar(bankSign * valveOffset)
+      );
+      
+      // --- INTAKE VALVE ---
+      const intakeValve = this.createValve(
+        valveStemDia, valveHeadDia.intake, valveLength.intake,
+        intakeValvePos, intakeValveAxis, valveMat, valveHeadMat
+      );
+      this.group.add(intakeValve.group);
+      cyl.intakeValve = intakeValve;
+      cyl.intakeValveAxis = intakeValveAxis;
+      cyl.intakeValvePos = intakeValvePos;
+      this.valves.push(intakeValve);
+      
+      // --- EXHAUST VALVE ---
+      const exhaustValve = this.createValve(
+        valveStemDia, valveHeadDia.exhaust, valveLength.exhaust,
+        exhaustValvePos, exhaustValveAxis, valveMat, valveHeadMat
+      );
+      this.group.add(exhaustValve.group);
+      cyl.exhaustValve = exhaustValve;
+      cyl.exhaustValveAxis = exhaustValveAxis;
+      cyl.exhaustValvePos = exhaustValvePos;
+      this.valves.push(exhaustValve);
+      
+      // --- VALVE SPRINGS ---
+      for (const [valve, axis, pos] of [[intakeValve, intakeValveAxis, intakeValvePos], [exhaustValve, exhaustValveAxis, exhaustValvePos]]) {
+        const spring = this.createSpring(springOD, springID, springFreeLen, springMat);
+        spring.position.copy(pos).add(axis.clone().multiplyScalar(-springInstalledLen/2));
+        spring.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), axis);
+        this.group.add(spring);
+        this.springs.push({ spring, valve, axis, installedLen: springInstalledLen, freeLen: springFreeLen });
+        valve.spring = spring;
+      }
+      
+      // --- LIFTERS (on camshaft) ---
+      const camGroup = this.camshafts[isLeft ? 'left' : 'right'];
+      const camAxis = camGroup.userData.axis;
+      const camCenter = camGroup.userData.center;
+      const camRight = camGroup.userData.right;
+      
+      // Lifter position (on camshaft, above lobe)
+      const lifterZ = cyl.zPos;
+      const lifterPos = camCenter.clone().add(new THREE.Vector3(0,0,lifterZ)).add(camRight.clone().multiplyScalar(0.055));
+      
+      // Intake lifter
+      const intakeLifter = new THREE.Mesh(
+        GeoCache.getCylinder(0.014, 0.014, 0.03, 12),
+        lifterMat
+      );
+      intakeLifter.position.copy(lifterPos);
+      intakeLifter.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), camAxis);
+      this.group.add(intakeLifter);
+      cyl.intakeLifter = intakeLifter;
+      cyl.intakeLifterPos = lifterPos.clone();
+      cyl.intakeLifterAxis = camAxis.clone();
+      
+      // Exhaust lifter (other side of cam)
+      const exhaustLifterPos = camCenter.clone().add(new THREE.Vector3(0,0,lifterZ)).add(camRight.clone().multiplyScalar(-0.055));
+      const exhaustLifter = new THREE.Mesh(
+        GeoCache.getCylinder(0.014, 0.014, 0.03, 12),
+        lifterMat
+      );
+      exhaustLifter.position.copy(exhaustLifterPos);
+      exhaustLifter.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), camAxis);
+      this.group.add(exhaustLifter);
+      cyl.exhaustLifter = exhaustLifter;
+      cyl.exhaustLifterPos = exhaustLifterPos.clone();
+      cyl.exhaustLifterAxis = camAxis.clone();
+      
+      // --- PUSHRODS ---
+      // Pushrod runs from lifter to rocker
+      const pushrodLen = 0.18; // Approximate
+      
+      // Intake pushrod
+      const intakePushrod = new THREE.Mesh(
+        GeoCache.getCylinder(0.005, 0.005, pushrodLen, 8),
+        pushrodMat
+      );
+      this.group.add(intakePushrod);
+      cyl.intakePushrod = intakePushrod;
+      this.pushrods.push({ mesh: intakePushrod, lifter: intakeLifter, valve: intakeValve, axis: intakeValveAxis });
+      
+      // Exhaust pushrod
+      const exhaustPushrod = new THREE.Mesh(
+        GeoCache.getCylinder(0.005, 0.005, pushrodLen, 8),
+        pushrodMat
+      );
+      this.group.add(exhaustPushrod);
+      cyl.exhaustPushrod = exhaustPushrod;
+      this.pushrods.push({ mesh: exhaustPushrod, lifter: exhaustLifter, valve: exhaustValve, axis: exhaustValveAxis });
+      
+      // --- ROCKER ARMS ---
+      // Rocker pivot on head
+      const rockerPivotOffset = intakeValveAxis.clone().multiplyScalar(-0.04).add(new THREE.Vector3(0,0.02,0));
+      const intakeRockerPivot = intakeValvePos.clone().add(rockerPivotOffset);
+      const exhaustRockerPivot = exhaustValvePos.clone().add(exhaustValveAxis.clone().multiplyScalar(-0.04)).add(new THREE.Vector3(0,0.02,0));
+      
+      // Intake rocker
+      const intakeRocker = this.createRocker(rockerMat, rockerRatio);
+      intakeRocker.position.copy(intakeRockerPivot);
+      intakeRocker.userData = { pivot: intakeRockerPivot, valve: intakeValve, pushrod: intakePushrod, ratio: rockerRatio, isIntake: true };
+      this.group.add(intakeRocker);
+      cyl.intakeRocker = intakeRocker;
+      this.rockers.push(intakeRocker);
+      
+      // Exhaust rocker
+      const exhaustRocker = this.createRocker(rockerMat, rockerRatio);
+      exhaustRocker.position.copy(exhaustRockerPivot);
+      exhaustRocker.userData = { pivot: exhaustRockerPivot, valve: exhaustValve, pushrod: exhaustPushrod, ratio: rockerRatio, isIntake: false };
+      this.group.add(exhaustRocker);
+      cyl.exhaustRocker = exhaustRocker;
+      this.rockers.push(exhaustRocker);
+    }
+  }
+  
+  createValve(stemDia, headDia, length, pos, axis, stemMat, headMat) {
+    const group = new THREE.Group();
+    
+    // Stem
+    const stem = new THREE.Mesh(
+      GeoCache.getCylinder(stemDia/2, stemDia/2, length, 12),
+      stemMat
+    );
+    stem.position.y = -length/2;
+    group.add(stem);
+    
+    // Head
+    const head = new THREE.Mesh(
+      GeoCache.getCone(headDia/2, 0, 0.006, 16),
+      headMat
+    );
+    head.position.y = length/2;
+    group.add(head);
+    
+    // Head rim
+    const rim = new THREE.Mesh(
+      GeoCache.getRing(headDia/2 - 0.002, headDia/2, 16),
+      headMat
+    );
+    rim.rotation.x = -Math.PI/2;
+    rim.position.y = length/2 - 0.001;
+    group.add(rim);
+    
+    // Keepers/groove
+    const groove = new THREE.Mesh(
+      GeoCache.getRing(stemDia/2 - 0.0005, stemDia/2 + 0.0005, 12),
+      stemMat
+    );
+    groove.rotation.x = -Math.PI/2;
+    groove.position.y = length/2 - 0.008;
+    group.add(groove);
+    
+    // Position and orient
+    group.position.copy(pos);
+    group.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), axis);
+    // Valve starts closed (head at pos)
+    group.userData.closedPos = pos.clone();
+    group.userData.axis = axis.clone();
+    group.userData.length = length;
+    
+    return { group, stem, head, axis, pos };
+  }
+  
+  createSpring(od, id, freeLen, material) {
+    // Helical spring using TubeGeometry
+    const coils = 6.5;
+    const points = [];
+    const segments = coils * 16;
+    for (let i = 0; i <= segments; i++) {
+      const t = i / segments;
+      const angle = t * coils * TAU;
+      const r = (od + id) / 4;
+      const y = t * freeLen;
+      points.push(new THREE.Vector3(Math.cos(angle) * r, y, Math.sin(angle) * r));
+    }
+    const curve = new THREE.CatmullRomCurve3(points);
+    const geom = new THREE.TubeGeometry(curve, segments, (od - id) / 2, 6, false);
+    return new THREE.Mesh(geom, material);
+  }
+  
+  createRocker(material, ratio) {
+    const group = new THREE.Group();
+    
+    // Rocker body (lever)
+    const body = new THREE.Mesh(
+      GeoCache.getBox(0.012, 0.008, 0.07),
+      material
+    );
+    body.position.z = 0.015; // Offset for ratio
+    group.add(body);
+    
+    // Pivot bore
+    const pivot = new THREE.Mesh(
+      GeoCache.getCylinder(0.009, 0.009, 0.014, 12),
+      GeoCache.getMat(CONFIG.colors.bearing, { roughness: 0.1, metalness: 0.99 })
+    );
+    pivot.rotation.x = Math.PI/2;
+    group.add(pivot);
+    
+    // Valve tip contact (roller)
+    const roller = new THREE.Mesh(
+      GeoCache.getCylinder(0.008, 0.008, 0.01, 12),
+      material
+    );
+    roller.rotation.x = Math.PI/2;
+    roller.position.z = 0.035 * ratio;
+    group.add(roller);
+    
+    // Pushrod contact
+    const pushrodContact = new THREE.Mesh(
+      GeoCache.getSphere(0.007, 8),
+      material
+    );
+    pushrodContact.position.z = -0.022 * ratio;
+    group.add(pushrodContact);
+    
+    group.userData.valveTip = roller;
+    group.userData.pushrodContact = pushrodContact;
+    group.userData.ratio = ratio;
+    
+    return group;
+  }
+  
+  // ============================================
+  // TIMING DRIVE (Chain)
+  // ============================================
+  buildTimingDrive() {
+    this.timingDrive = new THREE.Group();
+    this.timingDrive.name = 'TimingDrive';
+    this.group.add(this.timingDrive);
+    
+    const gearMat = GeoCache.getMat(CONFIG.colors.gear, { roughness: 0.2, metalness: 0.9 });
+    const chainMat = GeoCache.getMat(CONFIG.colors.chain, { roughness: 0.4, metalness: 0.7 });
+    const tensionerMat = GeoCache.getMat(0x4a4a4e, { roughness: 0.3, metalness: 0.8 });
+    
+    // Crank gear (front of crankshaft)
+    const crankGearRadius = 0.042;
+    const crankGear = this.createTimingGear(crankGearRadius, 0.018, 17, gearMat);
+    crankGear.position.set(0, 0, -2.5 * CONFIG.cylinderSpacing - 0.01);
+    this.timingDrive.add(crankGear);
+    this.crankGear = crankGear;
+    
+    // Cam gears (already created in buildCamshafts)
+    // Chain links
+    this.chainLinks = [];
+    const chainPath = this.createChainPath();
+    
+    // Create chain as series of links following path
+    const linkCount = 60;
+    for (let i = 0; i < linkCount; i++) {
+      const link = new THREE.Mesh(
+        GeoCache.getBox(0.006, 0.0025, 0.01),
+        chainMat
+      );
+      this.timingDrive.add(link);
+      this.chainLinks.push(link);
+    }
+    
+    // Tensioner
+    const tensioner = new THREE.Mesh(
+      GeoCache.getCylinder(0.018, 0.018, 0.03, 12),
+      tensionerMat
+    );
+    tensioner.position.set(0.02, -0.02, -1.5 * CONFIG.cylinderSpacing);
+    this.timingDrive.add(tensioner);
+    this.tensioner = tensioner;
+    
+    // Tensioner arm
+    const arm = new THREE.Mesh(
+      GeoCache.getBox(0.01, 0.006, 0.05),
+      tensionerMat
+    );
+    arm.position.set(0.02, -0.02, -1.5 * CONFIG.cylinderSpacing);
+    this.timingDrive.add(arm);
+    this.tensionerArm = arm;
+  }
+  
+  createChainPath() {
+    // Path around crank gear and two cam gears
+    const crankZ = -2.5 * CONFIG.cylinderSpacing;
+    const camZ = crankZ;
+    const camOffset = 0.14;
+    const bankAngle = CONFIG.bankAngle / 2;
+    
+    const leftCamPos = new THREE.Vector3(
+      -Math.sin(bankAngle) * camOffset,
+      Math.cos(bankAngle) * camOffset,
+      camZ
+    );
+    const rightCamPos = new THREE.Vector3(
+      Math.sin(bankAngle) * camOffset,
+      Math.cos(bankAngle) * camOffset,
+      camZ
+    );
+    const crankPos = new THREE.Vector3(0, 0, crankZ);
+    
+    // Return path points for chain
+    return { crankPos, leftCamPos, rightCamPos };
+  }
+  
+  // ============================================
+  // FLYWHEEL
+  // ============================================
+  buildFlywheel() {
+    this.flywheel = new THREE.Group();
+    this.flywheel.name = 'Flywheel';
+    this.group.add(this.flywheel);
+    
+    const fwMat = GeoCache.getMat(CONFIG.colors.flywheel, { roughness: 0.3, metalness: 0.85 });
+    const ringGearMat = GeoCache.getMat(0x2a2a2e, { roughness: 0.2, metalness: 0.95 });
+    const boltMat = GeoCache.getMat(CONFIG.colors.bolt, { roughness: 0.1, metalness: 0.98 });
+    
+    const fwOD = 0.32;
+    const fwID = 0.08;
+    const fwThick = 0.025;
+    
+    // Main disk
+    const disk = new THREE.Mesh(
+      GeoCache.getCylinder(fwOD/2, fwOD/2, fwThick, 32),
+      fwMat
+    );
+    this.flywheel.add(disk);
+    
+    // Center hub
+    const hub = new THREE.Mesh(
+      GeoCache.getCylinder(0.06, 0.04, 0.03, 24),
+      fwMat
+    );
+    hub.position.z = fwThick/2 + 0.015;
+    this.flywheel.add(hub);
+    
+    // Bolt circle (6 bolts)
+    for (let i = 0; i < 6; i++) {
+      const a = i * TAU / 6;
+      const bolt = new THREE.Mesh(
+        GeoCache.getCylinder(0.008, 0.008, 0.02, 8),
+        boltMat
+      );
+      bolt.position.set(Math.sin(a) * 0.1, Math.cos(a) * 0.1, fwThick/2 + 0.01);
+      this.flywheel.add(bolt);
+    }
+    
+    // Ring gear teeth
+    const toothCount = 153;
+    const toothHeight = 0.008;
+    const toothGeom = GeoCache.getBox(0.0035, toothHeight, fwThick + 0.002);
+    for (let i = 0; i < toothCount; i++) {
+      const a = i * TAU / toothCount;
+      const tooth = new THREE.Mesh(toothGeom, ringGearMat);
+      tooth.position.set(Math.sin(a) * (fwOD/2 + toothHeight/2), Math.cos(a) * (fwOD/2 + toothHeight/2), fwThick/2);
+      tooth.rotation.z = -a;
+      this.flywheel.add(tooth);
+    }
+    
+    // Lightening holes (3)
+    for (let i = 0; i < 3; i++) {
+      const a = i * TAU / 3;
+      const hole = new THREE.Mesh(
+        GeoCache.getCylinder(0.045, 0.045, fwThick + 0.002, 16),
+        new THREE.MeshStandardMaterial({ color: 0x0a0a0a, roughness: 0.5, metalness: 0.5, side: THREE.DoubleSide })
+      );
+      hole.position.set(Math.sin(a) * 0.13, Math.cos(a) * 0.13, fwThick/2);
+      this.flywheel.add(hole);
+    }
+    
+    // Position at rear of crank
+    this.flywheel.position.z = 2.5 * CONFIG.cylinderSpacing + 0.015;
+  }
+  
+  // ============================================
+  // ENGINE BLOCK
+  // ============================================
+  buildBlock() {
+    this.block = new THREE.Group();
+    this.block.name = 'Block';
+    this.group.add(this.block);
+    
+    const blockMat = GeoCache.getMat(CONFIG.colors.block, { roughness: 0.5, metalness: 0.6 });
+    const boltMat = GeoCache.getMat(CONFIG.colors.bolt, { roughness: 0.1, metalness: 0.98 });
+    
+    // Main block casting (two banks with cutaway)
+    const bankAngle = CONFIG.bankAngle / 2;
+    const blockWidth = 0.28;
+    const blockHeight = 0.22;
+    const blockDepth = 4 * CONFIG.cylinderSpacing + 0.08; // ~0.52m
+    
+    // Left bank
+    const leftBank = new THREE.Mesh(
+      GeoCache.getBox(0.14, blockHeight, blockDepth),
+      blockMat
+    );
+    leftBank.position.x = -0.07;
+    this.block.add(leftBank);
+    
+    // Right bank
+    const rightBank = new THREE.Mesh(
+      GeoCache.getBox(0.14, blockHeight, blockDepth),
+      blockMat
+    );
+    rightBank.position.x = 0.07;
+    this.block.add(rightBank);
+    
+    // Crankcase (bottom)
+    const crankcase = new THREE.Mesh(
+      GeoCache.getBox(blockWidth, 0.12, blockDepth),
+      blockMat
+    );
+    crankcase.position.y = -blockHeight/2 - 0.06;
+    this.block.add(crankcase);
+    
+    // Cylinder bores (cutouts - we'll use transparency/view instead)
+    // Actually create bore liners visible through cutaway
+    for (let i = 0; i < 8; i++) {
+      const cyl = this.cylinders[i];
+      const bore = new THREE.Mesh(
+        GeoCache.getCylinder(CONFIG.bore/2, CONFIG.bore/2, CONFIG.deckHeight + 0.02, 24, 1, true),
+        GeoCache.getMat(0x1a1a1e, { roughness: 0.3, metalness: 0.8, side: THREE.DoubleSide })
+      );
+      const deckCenter = cyl.axis.clone().multiplyScalar(CONFIG.deckHeight/2 + CONFIG.rodLength + CONFIG.crankRadius);
+      bore.position.copy(deckCenter);
+      bore.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), cyl.axis);
+      this.block.add(bore);
+      cyl.boreMesh = bore;
+    }
+    
+    // Main bearing caps (visible at bottom)
+    for (let m = 0; m < 5; m++) {
+      const z = (m - 2) * CONFIG.cylinderSpacing;
+      const cap = new THREE.Mesh(
+        GeoCache.getBox(0.085, 0.025, 0.035),
+        boltMat
+      );
+      cap.position.set(0, -blockHeight/2 - 0.12 + 0.0125, z);
+      this.block.add(cap);
+      
+      // Bolts
+      for (let bx = -1; bx <= 1; bx += 2) {
+        const bolt = new THREE.Mesh(
+          GeoCache.getCylinder(0.007, 0.007, 0.04, 8),
+          boltMat
+        );
+        bolt.position.set(bx * 0.028, -blockHeight/2 - 0.12 + 0.0125, z);
+        bolt.rotation.x = Math.PI/2;
+        this.block.add(bolt);
+      }
+    }
+    
+    // Head bolt pattern (on deck)
+    for (let i = 0; i < 8; i++) {
+      const cyl = this.cylinders[i];
+      const deckCenter = cyl.axis.clone().multiplyScalar(CONFIG.deckHeight + CONFIG.rodLength + CONFIG.crankRadius);
+      // 4 bolts per cylinder (simplified)
+      for (let bx = -1; bx <= 1; bx += 2) {
+        for (let by = -1; by <= 1; by += 2) {
+          const bolt = new THREE.Mesh(
+            GeoCache.getCylinder(0.0065, 0.0065, 0.05, 8),
+            boltMat
+          );
+          const side = new THREE.Vector3().crossVectors(cyl.axis, new THREE.Vector3(0,0,1)).normalize();
+          const up = new THREE.Vector3(0,1,0);
+          bolt.position.copy(deckCenter).add(side.multiplyScalar(bx * 0.035)).add(up.multiplyScalar(by * 0.035));
+          bolt.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), cyl.axis);
+          this.block.add(bolt);
+        }
+      }
+    }
+    
+    // Oil pan
+    const oilPan = new THREE.Mesh(
+      GeoCache.getBox(blockWidth - 0.02, 0.05, blockDepth - 0.04),
+      GeoCache.getMat(0x2a2a30, { roughness: 0.4, metalness: 0.5 })
+    );
+    oilPan.position.y = -blockHeight/2 - 0.12 - 0.025;
+    this.block.add(oilPan);
+    
+    // Oil pan bolts
+    for (let x = -1; x <= 1; x++) {
+      for (let z = -1; z <= 1; z++) {
+        const bolt = new THREE.Mesh(
+          GeoCache.getCylinder(0.005, 0.005, 0.015, 6),
+          boltMat
+        );
+        bolt.position.set(x * 0.1, oilPan.position.y - 0.025, z * 0.2);
+        this.block.add(bolt);
+      }
+    }
+  }
+  
+  // ============================================
+  // CYLINDER HEADS
+  // ============================================
+  buildHeads() {
+    this.heads = new THREE.Group();
+    this.heads.name = 'Heads';
+    this.group.add(this.heads);
+    
+    const headMat = GeoCache.getMat(CONFIG.colors.head, { roughness: 0.4, metalness: 0.7 });
+    const boltMat = GeoCache.getMat(CONFIG.colors.bolt, { roughness: 0.1, metalness: 0.98 });
+    const coverMat = GeoCache.getMat(0x4a4a50, { roughness: 0.3, metalness: 0.6 });
+    
+    const headHeight = 0.09;
+    const headThickness = 0.05;
+    
+    for (let bank = 0; bank < 2; bank++) {
+      const isLeft = bank === 0;
+      const bankSign = isLeft ? -1 : 1;
+      const bankAngle = CONFIG.bankAngle / 2;
+      const cylIndices = isLeft ? [0,2,4,6] : [1,3,5,7];
+      
+      // Head casting (covers all 4 cylinders)
+      const head = new THREE.Mesh(
+        GeoCache.getBox(0.16, headHeight, 4 * CONFIG.cylinderSpacing + 0.04),
+        headMat
+      );
+      const headCenterX = bankSign * (0.07 + 0.08);
+      const headCenterY = CONFIG.deckHeight + CONFIG.rodLength + CONFIG.crankRadius + headHeight/2;
+      head.position.set(headCenterX, headCenterY, 0);
+      this.heads.add(head);
+      this[`head${isLeft ? 'L' : 'R'}`] = head;
+      
+      // Combustion chamber recesses (visible from top)
+      cylIndices.forEach(ci => {
+        const cyl = this.cylinders[ci];
+        const chamber = new THREE.Mesh(
+          GeoCache.getCone(CONFIG.bore/2 + 0.002, 0.015, 0.025, 24),
+          GeoCache.getMat(0x1a1a1e, { roughness: 0.4, metalness: 0.5 })
+        );
+        const deckCenter = cyl.axis.clone().multiplyScalar(CONFIG.deckHeight + CONFIG.rodLength + CONFIG.crankRadius);
+        chamber.position.copy(deckCenter).add(new THREE.Vector3(0, headHeight/2 - 0.012, 0));
+        chamber.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), cyl.axis);
+        this.heads.add(chamber);
+      });
+      
+      // Valve cover
+      const cover = new THREE.Mesh(
+        GeoCache.getBox(0.14, 0.04, 4 * CONFIG.cylinderSpacing + 0.02),
+        coverMat
+      );
+      cover.position.set(headCenterX, headCenterY + headHeight/2 + 0.02, 0);
+      this.heads.add(cover);
+      this[`valveCover${isLeft ? 'L' : 'R'}`] = cover;
+      
+      // Cover bolts
+      for (let z = -1; z <= 1; z++) {
+        for (let x = -1; x <= 1; x++) {
+          const bolt = new THREE.Mesh(
+            GeoCache.getCylinder(0.005, 0.005, 0.02, 6),
+            boltMat
+          );
+          bolt.position.set(headCenterX + x * 0.04, cover.position.y + 0.02, z * 0.15);
+          this.heads.add(bolt);
+        }
+      }
+      
+      // Spark plugs (one per cylinder)
+      const plugMat = GeoCache.getMat(0x2a2a2e, { roughness: 0.2, metalness: 0.9 });
+      const ceramicMat = GeoCache.getMat(0xeaeaea, { roughness: 0.1, metalness: 0 });
+      cylIndices.forEach(ci => {
+        const cyl = this.cylinders[ci];
+        const deckCenter = cyl.axis.clone().multiplyScalar(CONFIG.deckHeight + CONFIG.rodLength + CONFIG.crankRadius);
+        // Spark plug between valves, angled
+        const plugDir = new THREE.Vector3().crossVectors(cyl.axis, new THREE.Vector3(0,0,1)).normalize().multiplyScalar(bankSign * -1);
+        const plugPos = deckCenter.clone().add(new THREE.Vector3(0, headHeight + 0.01, 0)).add(plugDir.clone().multiplyScalar(0.03));
+        
+        const plug = new THREE.Group();
+        const body = new THREE.Mesh(GeoCache.getCylinder(0.009, 0.009, 0.035, 12), plugMat);
+        body.position.y = -0.0175;
+        plug.add(body);
+        const ceramic = new THREE.Mesh(GeoCache.getCylinder(0.006, 0.004, 0.02, 10), ceramicMat);
+        ceramic.position.y = 0.02;
+        plug.add(ceramic);
+        const electrode = new THREE.Mesh(GeoCache.getCylinder(0.0015, 0.0015, 0.006, 6), plugMat);
+        electrode.position.y = 0.03;
+        plug.add(electrode);
+        const ground = new THREE.Mesh(GeoCache.getCylinder(0.0015, 0.0015, 0.005, 6), plugMat);
+        ground.position.set(0.002, 0.028, 0);
+        ground.rotation.z = Math.PI/2;
+        plug.add(ground);
+        
+        plug.position.copy(plugPos);
+        plug.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), plugDir);
+        this.heads.add(plug);
+        cyl.sparkPlug = plug;
+      });
+    }
+  }
+  
+  // ============================================
+  // INTAKE MANIFOLD
+  // ============================================
+  buildIntake() {
+    this.intake = new THREE.Group();
+    this.intake.name = 'Intake';
+    this.group.add(this.intake);
+    
+    const intakeMat = GeoCache.getMat(CONFIG.colors.intake, { roughness: 0.35, metalness: 0.6 });
+    const throttleMat = GeoCache.getMat(0x3a3a3e, { roughness: 0.2, metalness: 0.9 });
+    
+    // Plenum (center top)
+    const plenum = new THREE.Mesh(
+      GeoCache.getBox(0.18, 0.1, 0.22),
+      intakeMat
+    );
+    plenum.position.set(0, 0.22, 0);
+    this.intake.add(plenum);
+    
+    // Throttle body (front of plenum)
+    const tb = new THREE.Mesh(
+      GeoCache.getCylinder(0.045, 0.045, 0.05, 20),
+      throttleMat
+    );
+    tb.position.set(0, 0.22, -0.16);
+    tb.rotation.x = Math.PI/2;
+    this.intake.add(tb);
+    
+    // Throttle plate
+    const plate = new THREE.Mesh(
+      GeoCache.getCylinder(0.044, 0.044, 0.003, 20),
+      GeoCache.getMat(0x1a1a1a, { roughness: 0.2, metalness: 0.9 })
+    );
+    plate.position.set(0, 0.22, -0.16 + 0.025);
+    plate.rotation.x = Math.PI/2;
+    this.intake.add(plate);
+    this.throttlePlate = plate;
+    
+    // Runners to each cylinder (8 runners)
+    for (let i = 0; i < 8; i++) {
+      const cyl = this.cylinders[i];
+      const isLeft = cyl.isLeft;
+      const bankSign = isLeft ? -1 : 1;
+      
+      // Runner path: from plenum to intake port
+      const plenumPos = new THREE.Vector3(bankSign * 0.07, 0.22, cyl.zPos);
+      const portPos = cyl.intakeValvePos.clone().add(cyl.intakeValveAxis.clone().multiplyScalar(-0.03));
+      
+      // Create curved tube
+      const curve = new THREE.CubicBezierCurve3(
+        plenumPos,
+        plenumPos.clone().add(new THREE.Vector3(0, -0.05, 0)),
+        portPos.clone().add(new THREE.Vector3(0, 0.03, 0)),
+        portPos
+      );
+      
+      const tubeGeom = new THREE.TubeGeometry(curve, 20, 0.022, 8, false);
+      const runner = new THREE.Mesh(tubeGeom, intakeMat);
+      this.intake.add(runner);
+      cyl.intakeRunner = runner;
+      
+      // Injector (on runner near port)
+      const injPos = curve.getPointAt(0.85);
+      const injector = new THREE.Group();
+      const injBody = new THREE.Mesh(GeoCache.getCylinder(0.012, 0.012, 0.04, 10), throttleMat);
+      injBody.position.y = -0.02;
+      injector.add(injBody);
+      const injNozzle = new THREE.Mesh(GeoCache.getCone(0.008, 0.002, 0.01, 8), throttleMat);
+      injNozzle.position.y = 0.025;
+      injector.add(injNozzle);
+      injector.position.copy(injPos);
+      this.intake.add(injector);
+      cyl.injector = injector;
+    }
+    
+    // Air filter box (on throttle body)
+    const filter = new THREE.Mesh(
+      GeoCache.getBox(0.18, 0.12, 0.18),
+      GeoCache.getMat(0x2a2a2e, { roughness: 0.5, metalness: 0.3 })
+    );
+    filter.position.set(0, 0.22, -0.16 - 0.09);
+    filter.rotation.x = Math.PI/2;
+    this.intake.add(filter);
+  }
+  
+  // ============================================
+  // EXHAUST HEADERS
+  // ============================================
+  buildExhaust() {
+    this.exhaust = new THREE.Group();
+    this.exhaust.name = 'Exhaust';
+    this.group.add(this.exhaust);
+    
+    const exhaustMat = GeoCache.getMat(CONFIG.colors.exhaust, { roughness: 0.5, metalness: 0.6 });
+    const hotMat = GeoCache.getMat(CONFIG.colors.exhaustHot, { roughness: 0.4, metalness: 0.5 });
+    
+    for (let i = 0; i < 8; i++) {
+      const cyl = this.cylinders[i];
+      const isLeft = cyl.isLeft;
+      const bankSign = isLeft ? -1 : 1;
+      
+      // Primary tube from exhaust port
+      const portPos = cyl.exhaustValvePos.clone().add(cyl.exhaustValveAxis.clone().multiplyScalar(-0.03));
+      
+      // Header primary: curves down and back
+      const primaryCurve = new THREE.CubicBezierCurve3(
+        portPos,
+        portPos.clone().add(cyl.exhaustValveAxis.clone().multiplyScalar(-0.05)).add(new THREE.Vector3(0, -0.04, 0)),
+        portPos.clone().add(cyl.exhaustValveAxis.clone().multiplyScalar(-0.1)).add(new THREE.Vector3(bankSign * 0.02, -0.1, cyl.zPos - 0.05)),
+        new THREE.Vector3(bankSign * 0.12, -0.12, cyl.zPos - 0.05)
+      );
+      
+      const primaryGeom = new THREE.TubeGeometry(primaryCurve, 24, 0.019, 8, false);
+      const primary = new THREE.Mesh(primaryGeom, exhaustMat);
+      this.exhaust.add(primary);
+      cyl.exhaustPrimary = primary;
+      
+      // Secondary (merge into collector)
+      const collectorZ = -0.25;
+      const secondaryCurve = new THREE.CubicBezierCurve3(
+        primaryCurve.getPointAt(1),
+        new THREE.Vector3(bankSign * 0.12, -0.12, cyl.zPos - 0.05),
+        new THREE.Vector3(bankSign * 0.15, -0.15, collectorZ),
+        new THREE.Vector3(bankSign * 0.18, -0.18, collectorZ)
+      );
+      
+      const secGeom = new THREE.TubeGeometry(secondaryCurve, 16, 0.022, 8, false);
+      const secondary = new THREE.Mesh(secGeom, hotMat);
+      this.exhaust.add(secondary);
+      cyl.exhaustSecondary = secondary;
+    }
+    
+    // Collectors (one per bank)
+    for (let bank = 0; bank < 2; bank++) {
+      const bankSign = bank === 0 ? -1 : 1;
+      const collector = new THREE.Mesh(
+        GeoCache.getCylinder(0.035, 0.035, 0.1, 16),
+        hotMat
+      );
+      collector.position.set(bankSign * 0.18, -0.18, -0.25);
+      collector.rotation.x = Math.PI/2;
+      this.exhaust.add(collector);
+      
+      // Tailpipe
+      const tailpipe = new THREE.Mesh(
+        GeoCache.getCylinder(0.032, 0.032, 0.4, 16),
+        hotMat
+      );
+      tailpipe.position.set(bankSign * 0.18, -0.18, -0.25 - 0.2);
+      tailpipe.rotation.x = Math.PI/2;
+      this.exhaust.add(tailpipe);
+    }
+  }
+  
+  // ============================================
+  // FRONT ACCESSORIES
+  // ============================================
+  buildAccessories() {
+    this.accessories = new THREE.Group();
+    this.accessories.name = 'Accessories';
+    this.group.add(this.accessories);
+    
+    const pulleyMat = GeoCache.getMat(CONFIG.colors.pulley, { roughness: 0.3, metalness: 0.7 });
+    const beltMat = GeoCache.getMat(CONFIG.colors.belt, { roughness: 0.6, metalness: 0.2 });
+    const housingMat = GeoCache.getMat(0x4a4a50, { roughness: 0.4, metalness: 0.6 });
+    
+    // Crank pulley (on crank snout)
+    const crankPulley = new THREE.Group();
+    const cpRadius = 0.065;
+    const cp = new THREE.Mesh(
+      GeoCache.getCylinder(cpRadius, cpRadius, 0.02, 24),
+      pulleyMat
+    );
+    crankPulley.add(cp);
+    
+    // Belt grooves (6 ribs)
+    for (let g = 0; g < 6; g++) {
+      const groove = new THREE.Mesh(
+        GeoCache.getCylinder(cpRadius - 0.002 - g * 0.0035, cpRadius - 0.002 - g * 0.0035, 0.018, 24),
+        GeoCache.getMat(0x1a1a1a, { roughness: 0.5, metalness: 0.3 })
+      );
+      crankPulley.add(groove);
+    }
+    
+    crankPulley.position.set(0, 0, -2.5 * CONFIG.cylinderSpacing - 0.04);
+    this.accessories.add(crankPulley);
+    this.crankPulley = crankPulley;
+    
+    // Accessory pulleys (alternator, water pump, power steering, A/C)
+    const pulleyData = [
+      { name: 'Alternator', pos: new THREE.Vector3(-0.18, 0.12, -2.5 * CONFIG.cylinderSpacing), radius: 0.045, ratio: 2.5 },
+      { name: 'WaterPump', pos: new THREE.Vector3(0, -0.12, -2.5 * CONFIG.cylinderSpacing), radius: 0.04, ratio: 1.1 },
+      { name: 'PowerSteering', pos: new THREE.Vector3(0.18, 0.12, -2.5 * CONFIG.cylinderSpacing), radius: 0.05, ratio: 1.8 },
+      { name: 'AC', pos: new THREE.Vector3(0.18, -0.12, -2.5 * CONFIG.cylinderSpacing), radius: 0.045, ratio: 2.0 }
+    ];
+    
+    this.accessoryPulleys = [];
+    
+    pulleyData.forEach((pd, idx) => {
+      const pulleyGroup = new THREE.Group();
+      const p = new THREE.Mesh(
+        GeoCache.getCylinder(pd.radius, pd.radius, 0.018, 20),
+        pulleyMat
+      );
+      pulleyGroup.add(p);
+      
+      // Grooves
+      for (let g = 0; g < 4; g++) {
+        const groove = new THREE.Mesh(
+          GeoCache.getCylinder(pd.radius - 0.002 - g * 0.003, pd.radius - 0.002 - g * 0.003, 0.016, 20),
+          GeoCache.getMat(0x1a1a1a, { roughness: 0.5, metalness: 0.3 })
+        );
+        pulleyGroup.add(groove);
+      }
+      
+      // Housing
+      const housing = new THREE.Mesh(
+        GeoCache.getBox(pd.radius * 2.5, pd.radius * 2.5, 0.06),
+        housingMat
+      );
+      housing.position.z = 0.03;
+      pulleyGroup.add(housing);
+      
+      pulleyGroup.position.copy(pd.pos);
+      pulleyGroup.userData.ratio = pd.ratio;
+      pulleyGroup.userData.angle = 0;
+      this.accessories.add(pulleyGroup);
+      this.accessoryPulleys.push(pulleyGroup);
+    });
+    
+    // Belt (simplified as flat loop)
+    // We'll update belt vertices in animation
+    const beltPoints = [];
+    // Path around all pulleys - simplified
+    this.beltMesh = null; // Create dynamically if needed
+  }
+  
+  // ============================================
+  // COMBUSTION SYSTEM
+  // ============================================
+  buildCombustionSystem() {
+    this.combustionParticles = [];
+    this.combustionLights = [];
+    
+    // Point lights for each cylinder (for combustion flash)
+    for (let i = 0; i < 8; i++) {
+      const light = new THREE.PointLight(0xff6b00, 0, 0.3, 2);
+      light.position.set(0, 0, 0);
+      light.visible = false;
+      this.group.add(light);
+      this.combustionLights.push(light);
+    }
+    
+    // Particle system for combustion
+    const particleCount = 200;
+    const particleGeom = new THREE.BufferGeometry();
+    const positions = new Float32Array(particleCount * 3);
+    const colors = new Float32Array(particleCount * 3);
+    const sizes = new Float32Array(particleCount);
+    const life = new Float32Array(particleCount);
+    
+    for (let i = 0; i < particleCount; i++) {
+      positions[i*3] = positions[i*3+1] = positions[i*3+2] = 0;
+      colors[i*3] = 1; colors[i*3+1] = 0.4; colors[i*3+2] = 0.1;
+      sizes[i] = 0.005;
+      life[i] = 0;
+    }
+    
+    particleGeom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    particleGeom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    particleGeom.setAttribute('size', new THREE.BufferAttribute(sizes, 1));
+    particleGeom.setAttribute('life', new THREE.BufferAttribute(life, 1));
+    
+    const particleMat = new THREE.PointsMaterial({
+      size: 0.005,
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.8,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      sizeAttenuation: true
+    });
+    
+    this.combustionParticleSystem = new THREE.Points(particleGeom, particleMat);
+    this.group.add(this.combustionParticleSystem);
+    this.particleData = { positions, colors, sizes, life, count: particleCount, active: 0 };
+  }
+  
+  // ============================================
+  // MAIN UPDATE LOOP
+  // ============================================
+  updateAll(deltaTime) {
+    if (!this.manualCrank && this.running) {
+      // Advance crank angle based on RPM
+      const rps = this.rpm / 60;
+      const crankDelta = rps * TAU * deltaTime * this.timeScale;
+      this.crankAngle = (this.crankAngle + crankDelta) % (TAU * 2); // 720° cycle
+    }
+    
+    // Update all mechanical systems
+    this.updateCrankshaft();
+    this.updatePistonsAndRods();
+    this.updateCyclePhases();
+    this.updateCamshafts();
+    this.updateValveTrain();
+    this.updateTimingDrive();
+    this.updateFlywheel();
+    this.updateAccessories();
+    this.updateCombustion(deltaTime);
+  }
+  
+  updateCrankshaft() {
+    // Rotate entire crankshaft group
+    this.crankshaft.rotation.z = -this.crankAngle; // Negative for correct direction
+    
+    // Update rod journal positions (stored in userData)
+    for (let t = 0; t < 4; t++) {
+      const rj = this.crankshaft.userData[`rodJournal_${t}`];
+      if (rj) {
+        const throwAngle = CONFIG.throwAngles[t] - this.crankAngle;
+        rj.position.x = Math.sin(throwAngle) * CONFIG.crankRadius;
+        rj.position.y = Math.cos(throwAngle) * CONFIG.crankRadius;
+      }
+    }
+  }
+  
+  updatePistonsAndRods() {
+    for (let i = 0; i < 8; i++) {
+      const cyl = this.cylinders[i];
+      const throwIdx = cyl.throwIndex;
+      const throwAngle = CONFIG.throwAngles[throwIdx] - this.crankAngle;
+      
+      // Crank journal position (world)
+      const journalPos = new THREE.Vector3(
+        Math.sin(throwAngle) * CONFIG.crankRadius,
+        Math.cos(throwAngle) * CONFIG.crankRadius,
+        cyl.zPos
+      );
+      cyl.crankJournalPos.copy(journalPos);
+      
+      // Piston position via slider-crank kinematics
+      // x = r*cos(θ) + sqrt(l² - r²*sin²(θ))
+      // Where θ is crank angle from TDC (0 at TDC)
+      // For our coordinate system: crank angle 0 = journal at +Y (TDC for vertical cylinder)
+      // But our cylinders are at ±45°, so we need the projection
+      
+      // The crank angle relative to cylinder TDC:
+      // Cylinder axis is at cyl.cylAngle from vertical
+      // Crank throw angle is throwAngle from vertical
+      // Angle between them = throwAngle - cyl.cylAngle
+      const theta = throwAngle - cyl.cylAngle;
+      
+      const r = CONFIG.crankRadius;
+      const l = CONFIG.rodLength;
+      const cosTheta = Math.cos(theta);
+      const sinTheta = Math.sin(theta);
+      
+      // Distance from crank center to wrist pin along cylinder axis
+      const pistonPos = r * cosTheta + safeSqrt(l*l - r*r*sinTheta*sinTheta);
+      cyl.pistonPos = pistonPos;
+      
+      // Wrist pin position (world)
+      const wristPinPos = cyl.axis.clone().multiplyScalar(pistonPos);
+      cyl.wristPinPos.copy(wristPinPos);
+      
+      // Update piston mesh
+      const pistonMesh = cyl.pistonMesh;
+      if (pistonMesh) {
+        pistonMesh.position.copy(wristPinPos).add(cyl.axis.clone().multiplyScalar(-CONFIG.rodLength/2 - 0.01));
+        pistonMesh.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), cyl.axis);
+      }
+      
+      // Update connecting rod
+      const rodMesh = cyl.rodMesh;
+      if (rodMesh) {
+        // Rod connects wrist pin to crank journal
+        const rodVec = V3.get().subVectors(wristPinPos, journalPos);
+        const rodLen = rodVec.length();
+        const rodMid = V3.get().addVectors(wristPinPos, journalPos).multiplyScalar(0.5);
+        rodVec.normalize();
+        
+        // Position rod at midpoint
+        rodMesh.position.copy(rodMid);
+        
+        // Orient rod along rodVec (rod's local Y axis)
+        const up = new THREE.Vector3(0, 1, 0);
+        const quat = new THREE.Quaternion().setFromUnitVectors(up, rodVec);
+        rodMesh.quaternion.copy(quat);
+        
+        // Scale rod beam to correct length (rodLength is fixed, but distance varies slightly)
+        // Actually rod length is fixed, so we just use the fixed length
+        // The beam is modeled at rodLength, so no scaling needed
+        
+        // Update big end position (child of rod group)
+        const bigEnd = cyl.bigEndGroup;
+        if (bigEnd) {
+          // Big end is at -rodLength/2 in rod local space
+          // It should align with journalPos
+          // Since rodMesh is at midpoint and oriented correctly, bigEnd local position is correct
+        }
+        
+        V3.release(rodVec);
+        V3.release(rodMid);
+      }
+    }
+  }
+  
+  updateCyclePhases() {
+    // Each cylinder's 720° cycle phase
+    // Crank angle 0-720° maps to cycle
+    // Firing order determines phase offset
+    for (let i = 0; i < 8; i++) {
+      const cyl = this.cylinders[i];
+      // Cycle phase = (crankAngle * 2 - cycleOffset) mod 720°
+      // Wait: crankAngle goes 0-4π (720°) for two revolutions
+      // Actually crankAngle is 0-4π for 720° cycle
+      // So cyclePhase = (crankAngle - cycleOffset) mod 4π
+      cyl.cyclePhase = (this.crankAngle - cyl.cycleOffset) % (TAU * 2);
+      if (cyl.cyclePhase < 0) cyl.cyclePhase += TAU * 2;
+    }
+  }
+  
+  updateCamshafts() {
+    // Camshaft rotates at half crank speed
+    const camAngle = -this.crankAngle / 2;
+    
+    for (const [bank, camGroup] of Object.entries(this.camshafts)) {
+      camGroup.rotation.set(0, 0, camAngle); // Rotate around local Z? No, around cam axis
+      // Actually camshaft is oriented along camAxis, so rotate around that axis
+      const axis = camGroup.userData.axis;
+      camGroup.quaternion.setFromAxisAngle(axis, camAngle);
+      
+      // Update lobes (they rotate with camshaft group, so automatic)
+      // But we need to set their initial phase correctly
+      // The lobes are children of camGroup, so they rotate with it
+    }
+  }
+  
+  updateValveTrain() {
+    for (let i = 0; i < 8; i++) {
+      const cyl = this.cylinders[i];
+      const phase = cyl.cyclePhase; // 0 to 4π (720°)
+      
+      // Intake valve lift curve
+      // Opens at intakeOpen (BTDC), closes at intakeClose (ABDC)
+      const io = CONFIG.intakeOpen;
+      const ic = CONFIG.intakeClose;
+      let intakeLift = 0;
+      
+      if (phase > io && phase < ic) {
+        // Open duration
+        const duration = ic - io;
+        const progress = (phase - io) / duration;
+        // Smooth lift curve: sine squared
+        intakeLift = CONFIG.maxValveLift * Math.sin(progress * Math.PI);
+      }
+      
+      // Exhaust valve lift curve
+      const eo = CONFIG.exhaustOpen;
+      const ec = CONFIG.exhaustClose + TAU * 2; // Exhaust close is after 720° (10° ATDC next cycle)
+      let exhaustLift = 0;
+      
+      if (phase > eo && phase < ec) {
+        const duration = ec - eo;
+        const progress = (phase - eo) / duration;
+        exhaustLift = CONFIG.maxValveLift * Math.sin(progress * Math.PI);
+      }
+      
+      cyl.intakeValveLift = intakeLift;
+      cyl.exhaustValveLift = exhaustLift;
+      
+      // Update valve meshes
+      this.updateValve(cyl.intakeValve, cyl.intakeValveAxis, cyl.intakeValvePos, intakeLift);
+      this.updateValve(cyl.exhaustValve, cyl.exhaustValveAxis, cyl.exhaustValvePos, exhaustLift);
+      
+      // Update valve springs
+      if (cyl.intakeValve.spring) {
+        this.updateSpring(cyl.intakeValve.spring, cyl.intakeValveAxis, cyl.intakeValvePos, intakeLift);
+      }
+      if (cyl.exhaustValve.spring) {
+        this.updateSpring(cyl.exhaustValve.spring, cyl.exhaustValveAxis, cyl.exhaustValvePos, exhaustLift);
+      }
+      
+      // Update lifters (follow cam lobes)
+      this.updateLifter(cyl.intakeLifter, cyl.intakeLifterPos, cyl.intakeLifterAxis, intakeLift / 1.6); // Cam lift = valve lift / rocker ratio
+      this.updateLifter(cyl.exhaustLifter, cyl.exhaustLifterPos, cyl.exhaustLifterAxis, exhaustLift / 1.6);
+      
+      // Update pushrods
+      this.updatePushrod(cyl.intakePushrod, cyl.intakeLifterPos, cyl.intakeRocker.userData.pushrodContact.getWorldPosition(V3.get()));
+      this.updatePushrod(cyl.exhaustPushrod, cyl.exhaustLifterPos, cyl.exhaustRocker.userData.pushrodContact.getWorldPosition(V3.get()));
+      
+      // Update rockers
+      this.updateRocker(cyl.intakeRocker, intakeLift);
+      this.updateRocker(cyl.exhaustRocker, exhaustLift);
+    }
+  }
+  
+  updateValve(valveObj, axis, closedPos, lift) {
+    // Valve moves along its axis (negative direction = open)
+    valveObj.group.position.copy(closedPos).add(axis.clone().multiplyScalar(-lift));
+  }
+  
+  updateSpring(springObj, axis, valvePos, lift) {
+    const { spring, installedLen, freeLen } = springObj;
+    const compressedLen = installedLen - lift;
+    const scale = compressedLen / freeLen;
+    spring.scale.y = clamp(scale, 0.3, 1.0);
+    // Position: bottom at valvePos - axis * (compressedLen/2) - axis * (valveHeadHeight?)
+    // Spring sits on head, top follows retainer
+    const springBottom = valvePos.clone().add(axis.clone().multiplyScalar(-installedLen/2));
+    const springCenter = springBottom.clone().add(axis.clone().multiplyScalar(compressedLen/2));
+    spring.position.copy(springCenter);
+    spring.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), axis);
+  }
+  
+  updateLifter(lifter, basePos, camAxis, camLift) {
+    // Lifter moves along cam axis (perpendicular to camshaft)
+    // Cam lobe lifts lifter along camRight direction
+    const camGroup = this.camshafts[lifter.userData?.bank ? 'right' : 'left']; // Not stored, skip for now
+    // Simplified: lifter just moves up/down slightly
+    lifter.position.copy(basePos).add(camAxis.clone().multiplyScalar(camLift * 0.5));
+  }
+  
+  updatePushrod(rod, lifterPos, rockerContactPos) {
+    // Rod connects lifter to rocker contact point
+    const dir = V3.get().subVectors(rockerContactPos, lifterPos);
+    const len = dir.length();
+    const mid = V3.get().addVectors(lifterPos, rockerContactPos).multiplyScalar(0.5);
+    dir.normalize();
+    
+    rod.position.copy(mid);
+    rod.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), dir);
+    rod.scale.y = len / rod.userData.originalLength;
+    
+    V3.release(dir);
+    V3.release(mid);
+  }
+  
+  updateRocker(rocker, valveLift) {
+    const { pivot, valve, pushrod, ratio, isIntake, valveTip, pushrodContact } = rocker.userData;
+    
+    // Rocker rotates around pivot
+    // Valve lift = rockerTipTravel * ratio
+    // Rocker angle = valveLift / (ratio * rockerArmLength)
+    const armLength = 0.035; // Distance from pivot to valve tip
+    const rockerAngle = valveLift / (ratio * armLength);
+    
+    rocker.position.copy(pivot);
+    rocker.rotation.x = rockerAngle; // Rotate around X (local)
+    
+    // Pushrod contact follows rocker
+    // Pushrod pushes up on rocker at pushrodContact point
+    // This is handled by pushrod update
+  }
+  
+  updateTimingDrive() {
+    // Crank gear rotates with crankshaft
+    this.crankGear.rotation.z = -this.crankAngle;
+    
+    // Cam gears rotate at half speed (handled by camshaft group rotation)
+    
+    // Update chain links (simplified - just rotate around path)
+    const crankZ = -2.5 * CONFIG.cylinderSpacing;
+    const camOffset = 0.14;
+    const bankAngle = CONFIG.bankAngle / 2;
+    
+    const leftCamPos = new THREE.Vector3(-Math.sin(bankAngle) * camOffset, Math.cos(bankAngle) * camOffset, crankZ);
+    const rightCamPos = new THREE.Vector3(Math.sin(bankAngle) * camOffset, Math.cos(bankAngle) * camOffset, crankZ);
+    const crankPos = new THREE.Vector3(0, 0, crankZ);
+    
+    // Simple chain animation: links move along triangular path
+    // This is visual only
+    const pathLength = 
+      crankPos.distanceTo(leftCamPos) +
+      leftCamPos.distanceTo(rightCamPos) +
+      rightCamPos.distanceTo(crankPos);
+    
+    this.chainLinks.forEach((link, i) => {
+      const t = (i / this.chainLinks.length + this.crankAngle * 0.1) % 1;
+      const dist = t * pathLength;
+      
+      let pos, tangent;
+      const d1 = crankPos.distanceTo(leftCamPos);
+      const d2 = leftCamPos.distanceTo(rightCamPos);
+      
+      if (dist < d1) {
+        const u = dist / d1;
+        pos = new THREE.Vector3().lerpVectors(crankPos, leftCamPos, u);
+        tangent = new THREE.Vector3().subVectors(leftCamPos, crankPos).normalize();
+      } else if (dist < d1 + d2) {
+        const u = (dist - d1) / d2;
+        pos = new THREE.Vector3().lerpVectors(leftCamPos, rightCamPos, u);
+        tangent = new THREE.Vector3().subVectors(rightCamPos, leftCamPos).normalize();
+      } else {
+        const u = (dist - d1 - d2) / (pathLength - d1 - d2);
+        pos = new THREE.Vector3().lerpVectors(rightCamPos, crankPos, u);
+        tangent = new THREE.Vector3().subVectors(crankPos, rightCamPos).normalize();
+      }
+      
+      link.position.copy(pos);
+      link.quaternion.setFromUnitVectors(new THREE.Vector3(1,0,0), tangent);
+    });
+    
+    // Tensioner arm oscillation
+    this.tensionerArm.rotation.z = Math.sin(this.crankAngle * 4) * 0.05;
+  }
+  
+  updateFlywheel() {
+    this.flywheel.rotation.z = -this.crankAngle;
+  }
+  
+  updateAccessories() {
+    this.crankPulley.rotation.z = -this.crankAngle;
+    
+    this.accessoryPulleys.forEach(p => {
+      p.rotation.z = -this.crankAngle * p.userData.ratio;
+    });
+  }
+  
+  updateCombustion(deltaTime) {
+    // Check for combustion events (power stroke start)
+    for (let i = 0; i < 8; i++) {
+      const cyl = this.cylinders[i];
+      const phase = cyl.cyclePhase;
+      
+      // Power stroke: 360° to 540° (π to 3π)
+      // Combustion event at start of power stroke (~360° = π)
+      const powerStart = Math.PI; // 360° in radians (but cyclePhase is 0-4π)
+      // Wait: cyclePhase 0-4π, where 0=Intake TDC, π=Compression TDC, 2π=Power TDC, 3π=Exhaust TDC
+      // So combustion at 2π (360° crank = 720° cycle? No...)
+      // Let's recheck: 4-stroke = 720° crank = 4π rad
+      // 0-π: Intake (0-180° crank)
+      // π-2π: Compression (180-360°)
+      // 2π-3π: Power (360-540°)
+      // 3π-4π: Exhaust (540-720°)
+      // Combustion at ~2π (360° crank, TDC compression)
+      
+      const combustionPhase = 2 * Math.PI; // Start of power stroke
+      
+      // Check if we just crossed combustion phase
+      const prevPhase = (cyl.cyclePhase - (this.rpm/60) * TAU * deltaTime * this.timeScale) % (TAU * 2);
+      if (prevPhase < combustionPhase && cyl.cyclePhase >= combustionPhase) {
+        // Combustion event!
+        this.triggerCombustion(i);
+      }
+      
+      // Decay combustion intensity
+      if (cyl.combustionIntensity > 0) {
+        cyl.combustionIntensity = Math.max(0, cyl.combustionIntensity - deltaTime * 15);
+        cyl.combustionTimer += deltaTime;
+      }
+    }
+    
+    // Update particle system
+    this.updateCombustionParticles(deltaTime);
+    
+    // Update combustion lights
+    this.combustionLights.forEach((light, i) => {
+      const cyl = this.cylinders[i];
+      if (cyl.combustionIntensity > 0) {
+        light.intensity = cyl.combustionIntensity * 50;
+        light.visible = true;
+        // Position at combustion chamber
+        const deckCenter = cyl.axis.clone().multiplyScalar(CONFIG.deckHeight + CONFIG.rodLength + CONFIG.crankRadius);
+        light.position.copy(deckCenter).add(new THREE.Vector3(0, 0.05, 0));
+      } else {
+        light.visible = false;
+      }
+    });
+  }
+  
+  triggerCombustion(cylIdx) {
+    const cyl = this.cylinders[cylIdx];
+    cyl.combustionIntensity = 1.0;
+    cyl.combustionTimer = 0;
+    
+    // Emit particles
+    const deckCenter = cyl.axis.clone().multiplyScalar(CONFIG.deckHeight + CONFIG.rodLength + CONFIG.crankRadius);
+    const chamberPos = deckCenter.clone().add(new THREE.Vector3(0, 0.04, 0));
+    
+    const { positions, colors, sizes, life, count, active } = this.particleData;
+    const spawnCount = 15;
+    
+    for (let i = 0; i < spawnCount; i++) {
+      const idx = (active + i) % count;
+      // Random position in chamber
+      const r = 0.02 * Math.sqrt(Math.random());
+      const theta = Math.random() * TAU;
+      const phi = Math.acos(2 * Math.random() - 1);
+      
+      positions[idx*3] = chamberPos.x + r * Math.sin(phi) * Math.cos(theta);
+      positions[idx*3+1] = chamberPos.y + r * Math.cos(phi);
+      positions[idx*3+2] = chamberPos.z + r * Math.sin(phi) * Math.sin(theta);
+      
+      // Fire colors
+      const intensity = 0.5 + Math.random() * 0.5;
+      colors[idx*3] = 1.0;
+      colors[idx*3+1] = 0.3 + intensity * 0.4;
+      colors[idx*3+2] = 0.05;
+      
+      sizes[idx] = 0.003 + Math.random() * 0.004;
+      life[idx] = 1.0;
+    }
+    
+    this.particleData.active = (active + spawnCount) % count;
+    this.combustionParticleSystem.geometry.attributes.position.needsUpdate = true;
+    this.combustionParticleSystem.geometry.attributes.color.needsUpdate = true;
+    this.combustionParticleSystem.geometry.attributes.size.needsUpdate = true;
+    this.combustionParticleSystem.geometry.attributes.life.needsUpdate = true;
+  }
+  
+  updateCombustionParticles(deltaTime) {
+    const { positions, colors, sizes, life, count } = this.particleData;
+    const decay = 3.0; // per second
+    
+    for (let i = 0; i < count; i++) {
+      if (life[i] > 0) {
+        life[i] = Math.max(0, life[i] - decay * deltaTime);
+        // Fade out
+        const l = life[i];
+        colors[i*3+3] = l; // alpha in color? No, use size
+        sizes[i] *= 0.98;
+        // Rise
+        positions[i*3+1] += deltaTime * 0.5 * l;
+        // Expand
+        positions[i*3] += (Math.random() - 0.5) * deltaTime * 0.1;
+        positions[i*3+2] += (Math.random() - 0.5) * deltaTime * 0.1;
+      }
+    }
+    
+    this.combustionParticleSystem.geometry.attributes.position.needsUpdate = true;
+    this.combustionParticleSystem.geometry.attributes.color.needsUpdate = true;
+    this.combustionParticleSystem.geometry.attributes.size.needsUpdate = true;
+    this.combustionParticleSystem.geometry.attributes.life.needsUpdate = true;
+  }
+  
+  // ============================================
+  // CONTROL METHODS
+  // ============================================
+  setRPM(rpm) {
+    this.targetRPM = clamp(rpm, CONFIG.minRPM, CONFIG.maxRPM);
+    if (this.targetRPM > 0) this.running = true;
+  }
+  
+  setManualCrank(enabled) {
+    this.manualCrank = enabled;
+    this.running = !enabled;
+  }
+  
+  setCrankAngle(angle) {
+    this.crankAngle = angle % (TAU * 2);
+    this.updateAll(0);
+  }
+  
+  setTimeScale(scale) {
+    this.timeScale = scale;
+  }
+  
+  toggleVisibility(part, visible) {
+    switch (part) {
+      case 'block': this.block.visible = visible; break;
+      case 'pistons': this.pistons.forEach(p => p.visible = visible); break;
+      case 'crankshaft': this.crankshaft.visible = visible; break;
+      case 'rods': this.rods.forEach(r => r.visible = visible); break;
+      case 'valvetrain': 
+        this.valves.forEach(v => v.group.visible = visible);
+        this.pushrods.forEach(p => p.mesh.visible = visible);
+        this.rockers.forEach(r => r.visible = visible);
+        this.springs.forEach(s => s.spring.visible = visible);
+        break;
+      case 'intake': this.intake.visible = visible; break;
+      case 'exhaust': this.exhaust.visible = visible; break;
+      case 'timing': this.timingDrive.visible = visible; break;
+      case 'heads': this.heads.visible = visible; break;
+      case 'accessories': this.accessories.visible = visible; break;
+      case 'flywheel': this.flywheel.visible = visible; break;
+      case 'camshafts': 
+        this.camshafts.left.visible = visible;
+        this.camshafts.right.visible = visible;
+        break;
+    }
+  }
+  
+  setExploded(amount) {
+    // Separate major assemblies
+    const t = clamp(amount, 0, 1);
+    
+    // Heads up
+    this.heads.position.y = t * 0.15;
+    
+    // Intake up/forward
+    this.intake.position.set(0, t * 0.1, -t * 0.15);
+    
+    // Exhaust down/back
+    this.exhaust.position.set(0, -t * 0.1, t * 0.2);
+    
+    // Valve covers up
+    if (this.valveCoverL) this.valveCoverL.position.y = t * 0.08;
+    if (this.valveCoverR) this.valveCoverR.position.y = t * 0.08;
+    
+    // Timing drive forward
+    this.timingDrive.position.z = -t * 0.1;
+    
+    // Accessories forward
+    this.accessories.position.z = -t * 0.1;
+    
+    // Flywheel back
+    this.flywheel.position.z = 2.5 * CONFIG.cylinderSpacing + 0.015 + t * 0.1;
+  }
+  
+  highlightCylinder(index) {
+    // Reset all
+    this.cylinders.forEach((cyl, i) => {
+      const highlight = i === index;
+      const color = highlight ? 0xff6b35 : (i % 2 === 0 ? CONFIG.colors.piston : CONFIG.colors.piston);
+      if (cyl.pistonMesh) {
+        cyl.pistonMesh.traverse(m => {
+          if (m.isMesh && m.material.color) {
+            m.material.emissive = m.material.emissive || new THREE.Color();
+            m.material.emissive.setHex(highlight ? 0xff6b35 : 0x000000);
+            m.material.emissiveIntensity = highlight ? 0.3 : 0;
+          }
+        });
+      }
+      if (cyl.rodMesh) {
+        cyl.rodMesh.traverse(m => {
+          if (m.isMesh && m.material.color) {
+            m.material.emissive = m.material.emissive || new THREE.Color();
+            m.material.emissive.setHex(highlight ? 0xff6b35 : 0x000000);
+            m.material.emissiveIntensity = highlight ? 0.2 : 0;
+          }
+        });
+      }
+      if (cyl.boreMesh) {
+        cyl.boreMesh.material.emissive = cyl.boreMesh.material.emissive || new THREE.Color();
+        cyl.boreMesh.material.emissive.setHex(highlight ? 0xff6b35 : 0x000000);
+        cyl.boreMesh.material.emissiveIntensity = highlight ? 0.2 : 0;
+      }
+    });
+  }
+  
+  getCylinderInfo(index) {
+    const cyl = this.cylinders[index];
+    const phaseDeg = (cyl.cyclePhase * RAD).toFixed(1);
+    const strokeNames = ['INTAKE', 'COMPRESSION', 'POWER', 'EXHAUST'];
+    let stroke = '';
+    if (cyl.cyclePhase < Math.PI) stroke = strokeNames[0];
+    else if (cyl.cyclePhase < 2*Math.PI) stroke = strokeNames[1];
+    else if (cyl.cyclePhase < 3*Math.PI) stroke = strokeNames[2];
+    else stroke = strokeNames[3];
+    
+    return {
+      number: index + 1,
+      bank: cyl.isLeft ? 'LEFT' : 'RIGHT',
+      position: cyl.bankIndex + 1,
+      throw: cyl.throwIndex + 1,
+      phase: phaseDeg,
+      stroke,
+      pistonPos: (cyl.pistonPos * 1000).toFixed(1),
+      intakeLift: (cyl.intakeValveLift * 1000).toFixed(2),
+      exhaustLift: (cyl.exhaustValveLift * 1000).toFixed(2),
+      combustion: cyl.combustionIntensity > 0 ? 'FIRING' : ''
+    };
+  }
+}
+
+// ============================================
+// SCENE SETUP
+// ============================================
+const canvas = document.getElementById('canvas');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x1a1a2e);
+scene.fog = new THREE.Fog(0x1a1a2e, 1, 3);
+
+const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.01, 100);
+camera.position.set(0.4, 0.3, 0.5);
+
+const controls = new OrbitControls(camera, canvas);
+controls.enableDamping = true;
+controls.dampingFactor = 0.05;
+controls.minDistance = 0.2;
+controls.maxDistance = 2.0;
+controls.target.set(0, 0.05, 0);
+controls.update();
+
+// ============================================
+// LIGHTING
+// ============================================
+// Key light
+const keyLight = new THREE.DirectionalLight(0xffffee, 2.5);
+keyLight.position.set(1, 1.5, 1);
+keyLight.castShadow = true;
+keyLight.shadow.mapSize.set(2048, 2048);
+keyLight.shadow.camera.near = 0.1;
+keyLight.shadow.camera.far = 3;
+keyLight.shadow.camera.left = -0.8;
+keyLight.shadow.camera.right = 0.8;
+keyLight.shadow.camera.top = 0.8;
+keyLight.shadow.camera.bottom = -0.8;
+keyLight.shadow.bias = -0.0005;
+scene.add(keyLight);
+
+// Fill light
+const fillLight = new THREE.DirectionalLight(0x88aaff, 0.8);
+fillLight.position.set(-1, 0.5, -1);
+scene.add(fillLight);
+
+// Rim light
+const rimLight = new THREE.DirectionalLight(0xffddaa, 1.2);
+rimLight.position.set(0, -1, -1.5);
+scene.add(rimLight);
+
+// Ambient
+const ambient = new THREE.AmbientLight(0x444466, 0.5);
+scene.add(ambient);
+
+// Hemisphere light for subtle environment
+const hemi = new THREE.HemisphereLight(0x88aaff, 0x221100, 0.4);
+scene.add(hemi);
+
+// Floor
+const floorGeo = new THREE.PlaneGeometry(3, 3);
+const floorMat = new THREE.MeshStandardMaterial({ 
+  color: 0x1a1a2e, 
+  roughness: 0.8, 
+  metalness: 0.1 
+});
+const floor = new THREE.Mesh(floorGeo, floorMat);
+floor.rotation.x = -Math.PI/2;
+floor.position.y = -0.15;
+floor.receiveShadow = true;
+scene.add(floor);
+
+// Grid helper
+const grid = new THREE.GridHelper(2, 40, 0x333355, 0x222244);
+grid.position.y = -0.149;
+scene.add(grid);
+
+// Environment map (procedural)
+const pmrem = new THREE.PMREMGenerator(renderer);
+const envScene = new THREE.Scene();
+envScene.background = new THREE.Color(0x2a2a44);
+const envMap = pmrem.fromScene(envScene).texture;
+scene.environment = envMap;
+
+// ============================================
+// CREATE ENGINE
+// ============================================
+const engine = new V8Engine(scene);
+
+// ============================================
+// UI CONTROLS
+// ============================================
+const controlsDiv = document.getElementById('controls');
+const inspectDiv = document.getElementById('inspect');
+const viewsDiv = document.getElementById('views');
+
+let currentInspectCyl = 0;
+let presetView = 'HERO';
+
+function createSlider(label, min, max, step, value, onChange, unit = '') {
+  const container = document.createElement('div');
+  container.className = 'row';
+  container.innerHTML = `
+    <label style="min-width:100px">${label}</label>
+    <input type="range" min="${min}" max="${max}" step="${step}" value="${value}" style="flex:1">
+    <span class="value">${value}${unit}</span>
+  `;
+  const input = container.querySelector('input');
+  const valueSpan = container.querySelector('.value');
+  input.addEventListener('input', (e) => {
+    const v = parseFloat(e.target.value);
+    valueSpan.textContent = v + unit;
+    onChange(v);
+  });
+  return container;
+}
+
+function createButton(text, onClick, className = '') {
+  const btn = document.createElement('button');
+  btn.textContent = text;
+  btn.className = className;
+  btn.addEventListener('click', onClick);
+  return btn;
+}
+
+function createToggle(label, checked, onChange) {
+  const container = document.createElement('label');
+  container.innerHTML = `<input type="checkbox" ${checked ? 'checked' : ''}> ${label}`;
+  container.querySelector('input').addEventListener('change', (e) => onChange(e.target.checked));
+  return container;
+}
+
+// --- MAIN CONTROLS ---
+controlsDiv.innerHTML = '<div class="section-title">Engine Control</div>';
+
+const rpmContainer = createSlider('RPM', 0, 8000, 10, engine.rpm, (v) => {
+  engine.setRPM(v);
+}, ' RPM');
+controlsDiv.appendChild(rpmContainer);
+
+const rpmButtons = document.createElement('div');
+rpmButtons.className = 'row';
+[0, 700, 2000, 4000, 6000, 8000].forEach(r => {
+  const btn = createButton(r === 0 ? 'STOP' : r + ' RPM', () => {
+    engine.setRPM(r);
+    rpmContainer.querySelector('input').value = r;
+    rpmContainer.querySelector('.value').textContent = r + ' RPM';
+  }, r === engine.rpm ? 'active' : '');
+  btn.dataset.rpm = r;
+  rpmButtons.appendChild(btn);
+});
+controlsDiv.appendChild(rpmButtons);
+
+const timeScaleContainer = createSlider('Time Scale', 0.05, 1, 0.01, 1, (v) => {
+  engine.setTimeScale(v);
+}, '×');
+controlsDiv.appendChild(timeScaleContainer);
+
+const manualCrankContainer = createSlider('Manual Crank', 0, 720, 1, 0, (v) => {
+  engine.setManualCrank(true);
+  engine.setCrankAngle(v * DEG);
+}, '°');
+manualCrankContainer.style.display = 'none';
+controlsDiv.appendChild(manualCrankContainer);
+
+const manualBtn = createButton('Manual Crank Mode', () => {
+  const enabled = !engine.manualCrank;
+  engine.setManualCrank(enabled);
+  manualBtn.classList.toggle('active', enabled);
+  manualCrankContainer.style.display = enabled ? 'flex' : 'none';
+  if (!enabled) engine.running = true;
+});
+controlsDiv.appendChild(manualBtn);
+
+controlsDiv.appendChild(document.createElement('hr'));
+
+controlsDiv.innerHTML += '<div class="section-title">Visibility</div>';
+
+const visItems = [
+  ['block', 'Block', true],
+  ['pistons', 'Pistons', true],
+  ['crankshaft', 'Crankshaft', true],
+  ['rods', 'Connecting Rods', true],
+  ['valvetrain', 'Valve Train', true],
+  ['heads', 'Cylinder Heads', true],
+  ['intake', 'Intake Manifold', true],
+  ['exhaust', 'Exhaust Headers', true],
+  ['timing', 'Timing Drive', true],
+  ['camshafts', 'Camshafts', true],
+  ['accessories', 'Accessories', true],
+  ['flywheel', 'Flywheel', true]
+];
+
+visItems.forEach(([id, label, checked]) => {
+  controlsDiv.appendChild(createToggle(label, checked, (v) => engine.toggleVisibility(id, v)));
+});
+
+controlsDiv.innerHTML += '<div class="section-title">Exploded View</div>';
+const explodedContainer = createSlider('Explode', 0, 1, 0.01, 0, (v) => {
+  engine.setExploded(v);
+}, '');
+controlsDiv.appendChild(explodedContainer);
+
+// --- INSPECTION PANEL ---
+inspectDiv.innerHTML = '<div class="section-title">Cylinder Inspection</div>';
+
+const cylButtons = document.createElement('div');
+cylButtons.style.display = 'flex';
+cylButtons.style.flexWrap = 'wrap';
+cylButtons.style.gap = '4px';
+cylButtons.style.justifyContent = 'center';
+for (let i = 0; i < 8; i++) {
+  const btn = createButton(`Cyl ${i+1}`, () => {
+    currentInspectCyl = i;
+    engine.highlightCylinder(i);
+    cylButtons.querySelectorAll('button').forEach((b, idx) => b.classList.toggle('active', idx === i));
+    updateInspectInfo();
+  }, 'cyl-btn');
+  cylButtons.appendChild(btn);
+}
+inspectDiv.appendChild(cylButtons);
+
+const inspectInfo = document.createElement('div');
+inspectInfo.className = 'stats';
+inspectDiv.appendChild(inspectInfo);
+
+function updateInspectInfo() {
+  const info = engine.getCylinderInfo(currentInspectCyl);
+  inspectInfo.innerHTML = `
+    <b>Cylinder ${info.number}</b> (${info.bank} Bank, Pos ${info.position})<br>
+    Crank Throw: ${info.throw}<br>
+    Cycle Phase: ${info.phase}° / 720°<br>
+    Stroke: ${info.stroke}<br>
+    Piston Pos: ${info.pistonPos} mm from crank center<br>
+    Intake Lift: ${info.intakeLift} mm<br>
+    Exhaust Lift: ${info.exhaustLift} mm<br>
+    ${info.combustion ? '<span style="color:#ff6b35">★ COMBUSTION ★</span>' : ''}
+  `;
+}
+
+// --- VIEW PRESETS ---
+viewsDiv.innerHTML = '';
+const views = [
+  ['HERO', new THREE.Vector3(0.4, 0.3, 0.5), new THREE.Vector3(0, 0.05, 0)],
+  ['FRONT', new THREE.Vector3(0, 0.1, 0.6), new THREE.Vector3(0, 0.05, 0)],
+  ['SIDE', new THREE.Vector3(0.6, 0.1, 0), new THREE.Vector3(0, 0.05, 0)],
+  ['TOP', new THREE.Vector3(0, 0.6, 0), new THREE.Vector3(0, 0, 0)],
+  ['INTERNAL', new THREE.Vector3(0.15, 0.05, 0.1), new THREE.Vector3(0, 0.05, 0)]
+];
+
+views.forEach(([name, pos, target]) => {
+  const btn = createButton(name, () => {
+    presetView = name;
+    animateCamera(pos, target);
+    viewsDiv.querySelectorAll('button').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+  });
+  viewsDiv.appendChild(btn);
+});
+viewsDiv.querySelector('button').classList.add('active');
+
+function animateCamera(targetPos, targetTarget) {
+  const startPos = camera.position.clone();
+  const startTarget = controls.target.clone();
+  const duration = 800;
+  const startTime = performance.now();
+  
+  function animate() {
+    const elapsed = performance.now() - startTime;
+    const t = Math.min(elapsed / duration, 1);
+    const eased = t < 0.5 ? 2*t*t : -1 + (4-2*t)*t;
+    
+    camera.position.lerpVectors(startPos, targetPos, eased);
+    controls.target.lerpVectors(startTarget, targetTarget, eased);
+    controls.update();
+    
+    if (t < 1) requestAnimationFrame(animate);
+  }
+  animate();
+}
+
+// ============================================
+// ANIMATION LOOP
+// ============================================
+let lastTime = performance.now();
+
+function animate() {
+  requestAnimationFrame(animate);
+  
+  const now = performance.now();
+  const deltaTime = Math.min((now - lastTime) / 1000, 0.1); // Cap at 100ms
+  lastTime = now;
+  
+  // Update engine
+  engine.updateAll(deltaTime);
+  
+  // Update inspection info if visible
+  if (inspectDiv.style.display !== 'none') {
+    updateInspectInfo();
+  }
+  
+  // Update RPM display
+  const rpmInput = rpmContainer.querySelector('input');
+  const rpmValue = rpmContainer.querySelector('.value');
+  if (Math.abs(engine.rpm - parseFloat(rpmInput.value)) > 1) {
+    rpmInput.value = Math.round(engine.rpm);
+    rpmValue.textContent = Math.round(engine.rpm) + ' RPM';
+  }
+  
+  // Update manual crank slider
+  if (engine.manualCrank) {
+    manualCrankContainer.querySelector('input').value = (engine.crankAngle * RAD).toFixed(0);
+    manualCrankContainer.querySelector('.value').textContent = (engine.crankAngle * RAD).toFixed(0) + '°';
+  }
+  
+  // Update controls
+  controls.update();
+  
+  // Render
+  renderer.render(scene, camera);
+}
+
+animate();
+
+// ============================================
+// RESIZE HANDLER
+// ============================================
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ============================================
+// INITIAL CAMERA
+// ============================================
+animateCamera(
+  new THREE.Vector3(0.4, 0.3, 0.5),
+  new THREE.Vector3(0, 0.05, 0)
+);
+
+// Initial inspection update
+updateInspectInfo();
+
+console.log('Procedural V8 Engine loaded successfully');
+console.log('Crankshaft: Cross-plane, 4 throws at 0/90/180/270°');
+console.log('Firing order: 1-8-4-3-6-5-7-2');
+console.log('4-stroke cycle: 720° (4π rad) per cylinder');
+console.log('Camshafts: Half speed, OHV valve train with pushrods/rockers');
+console.log('All mechanics derived from master crankAngle');
+
+</script>
+</body>
+</html>
