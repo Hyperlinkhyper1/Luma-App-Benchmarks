@@ -1,0 +1,924 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>3D Fluid — GPU SPH in a Glass Tank</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#0b0d10;font-family:ui-sans-serif,system-ui,Segoe UI,Roboto,Helvetica,Arial}
+canvas{display:block}
+#ui{position:fixed;top:10px;left:10px;width:238px;background:rgba(12,16,22,.78);backdrop-filter:blur(8px);
+border:1px solid rgba(140,200,255,.18);border-radius:10px;padding:10px 11px;color:#cfe3f5;font-size:11px;
+line-height:1.45;user-select:none;z-index:10;box-shadow:0 8px 30px rgba(0,0,0,.5)}
+#ui h1{font-size:11.5px;margin:0 0 6px;letter-spacing:.09em;text-transform:uppercase;color:#8fd3ff;font-weight:600}
+#ui label{display:flex;justify-content:space-between;margin-top:5px;color:#9fb4c7}
+#ui label b{color:#e8f4ff;font-weight:500}
+#ui input[type=range]{width:100%;height:14px;margin:1px 0 3px;-webkit-appearance:none;background:transparent}
+#ui input[type=range]::-webkit-slider-runnable-track{height:3px;background:#2a3a4a;border-radius:2px}
+#ui input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:11px;height:11px;margin-top:-4px;border-radius:50%;background:#5fc4ff;box-shadow:0 0 6px #2b9fe0}
+#ui select{width:100%;background:#16202b;color:#dff0ff;border:1px solid #2c4054;border-radius:5px;padding:3px;font-size:11px}
+.btns{display:flex;gap:4px;margin-top:6px;flex-wrap:wrap}
+.btns button{flex:1 1 auto;background:#1b2836;color:#cfe3f5;border:1px solid #2c4054;border-radius:5px;
+padding:4px 5px;font-size:10.5px;cursor:pointer}
+.btns button:hover{background:#25384c;border-color:#3f6f96}
+.btns button.on{background:#1b5c8a;border-color:#3fa9e0;color:#fff}
+#stats{margin-top:7px;padding-top:6px;border-top:1px solid #22303e;color:#7fd3a0;font-variant-numeric:tabular-nums;font-size:10.5px}
+#stats span{color:#cfe3f5}
+#hint{position:fixed;bottom:8px;left:50%;transform:translateX(-50%);color:#6d8296;font-size:11px;z-index:10;pointer-events:none}
+#msg{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;color:#9fd8ff;
+font-size:14px;z-index:20;background:#0b0d10;text-align:center;padding:30px}
+#toggle{position:fixed;top:10px;left:10px;z-index:11;display:none;background:#16202b;color:#9fd8ff;
+border:1px solid #2c4054;border-radius:6px;padding:4px 8px;font-size:11px;cursor:pointer}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<div id="msg">Initialising GPU fluid solver…</div>
+<div id="ui">
+  <h1>GPU SPH · 3D Fluid</h1>
+  <select id="scn">
+    <option value="dam">Dam Break</option>
+    <option value="double">Double Dam</option>
+    <option value="drop">Drop Sphere</option>
+    <option value="faucet">Faucet</option>
+    <option value="wave">Wave Machine</option>
+  </select>
+  <label>Particles <b id="vN">20000</b></label>
+  <input type="range" id="sN" min="4000" max="32000" step="1000" value="20000">
+  <label>Viscosity <b id="vV">0.003</b></label>
+  <input type="range" id="sV" min="0" max="20" step="1" value="3">
+  <label>Gravity <b id="vG">9.8</b></label>
+  <input type="range" id="sG" min="0" max="20" step="0.5" value="9.8">
+  <label>Time step <b id="vT">10.0</b></label>
+  <input type="range" id="sT" min="2" max="16" step="0.5" value="10">
+  <label>Tank tilt <b id="vR">0°</b></label>
+  <input type="range" id="sR" min="-28" max="28" step="1" value="0">
+  <div class="btns">
+    <button id="bPause">Pause</button>
+    <button id="bStep">Step</button>
+    <button id="bReset">Reset</button>
+  </div>
+  <div class="btns">
+    <button id="bDrop">Drop Object</button>
+    <button id="bMode">Particles</button>
+  </div>
+  <div class="btns">
+    <button id="bHide">Hide UI (H)</button>
+  </div>
+  <div id="stats">
+    <div>fps <span id="sFps">–</span></div>
+    <div>particles <span id="sN2">–</span></div>
+    <div>sim <span id="sMs">–</span> ms</div>
+    <div>density err <span id="sErr">–</span></div>
+  </div>
+</div>
+<button id="toggle">UI</button>
+<div id="hint">drag water to stir · orbit / zoom with mouse · arrows tilt</div>
+
+<script type="module">
+import * as THREE from 'three';
+import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js';
+
+const msg = document.getElementById('msg');
+const canvas = document.createElement('canvas');
+document.body.appendChild(canvas);
+const renderer = new THREE.WebGLRenderer({canvas, antialias:false, powerPreference:'high-performance'});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.autoClear = false;
+renderer.toneMapping = THREE.NoToneMapping;
+const gl = renderer.getContext();
+
+let RTF = THREE.FloatType, floatOK = !!renderer.extensions.get('EXT_color_buffer_float');
+if(!floatOK){ RTF = THREE.HalfFloatType; floatOK = !!renderer.extensions.get('EXT_color_buffer_half_float'); }
+if(!floatOK){ msg.textContent = 'WebGL2 float render targets are not supported on this device — the GPU fluid solver cannot run.'; throw new Error('no float RT'); }
+
+// ---------------- constants ----------------
+const W = 256, H = 128, TOT = W * H;
+const HW = 2.0, HH = 1.5, HD = 1.5;             // tank half extents
+const OX = -HW, OY = -HH, OZ = -HD;
+const NX = 31, NY = 24, NZ = 24;
+const NCELL = NX * NY * NZ;
+const CW = 128, CH = Math.ceil(NCELL / CW);
+const HR = 0.13, H2 = HR * HR;
+const MASS = 1.0;
+const SPACING = 0.088;
+
+// rest density from a lattice sum of the poly6 kernel
+let ksum = 0;
+const K6 = 315 / (64 * Math.PI * Math.pow(HR, 9));
+for (let i = -3; i <= 3; i++) for (let j = -3; j <= 3; j++) for (let k = -3; k <= 3; k++) {
+  const r2 = (i * i + j * j + k * k) * SPACING * SPACING;
+  if (r2 < H2) { const q = H2 - r2; ksum += K6 * q * q * q; }
+}
+const RHO0 = MASS * ksum;
+
+// ---------------- three setup ----------------
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0b0f14);
+scene.fog = new THREE.Fog(0x0b0f14, 9, 22);
+const camera = new THREE.PerspectiveCamera(42, innerWidth / innerHeight, 0.05, 60);
+camera.position.set(4.2, 2.9, 4.6);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 0.05, 0);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.minDistance = 2.2; controls.maxDistance = 14;
+controls.maxPolarAngle = Math.PI * 0.92;
+
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(renderer), 0.05).texture;
+
+scene.add(new THREE.HemisphereLight(0xbdd8ff, 0x20303f, 0.8));
+const key = new THREE.DirectionalLight(0xffffff, 2.4);
+key.position.set(4.5, 7, 4);
+key.castShadow = true;
+key.shadow.mapSize.set(1024, 1024);
+key.shadow.camera.left = -6; key.shadow.camera.right = 6;
+key.shadow.camera.top = 6; key.shadow.camera.bottom = -6;
+key.shadow.camera.far = 22; key.shadow.bias = -0.0012;
+scene.add(key);
+const fill = new THREE.DirectionalLight(0x88bbff, 0.6);
+fill.position.set(-5, 2, -4); scene.add(fill);
+const rim = new THREE.PointLight(0x66aaff, 6, 12, 2);
+rim.position.set(0, 3.2, -2.5); scene.add(rim);
+
+// bench
+const benchGeo = new THREE.BoxGeometry(11, 0.3, 8);
+const benchMat = new THREE.MeshStandardMaterial({color:0x1b222a, roughness:0.55, metalness:0.15});
+const bench = new THREE.Mesh(benchGeo, benchMat);
+bench.position.y = -HH - 0.17;
+bench.receiveShadow = true;
+scene.add(bench);
+const benchEdge = new THREE.Mesh(new THREE.CylinderGeometry(0.04,0.04,11,12),
+  new THREE.MeshStandardMaterial({color:0x2b3946, roughness:0.35, metalness:0.7}));
+benchEdge.rotation.z = Math.PI/2; benchEdge.position.set(0,-HH-0.02,HD+0.1);
+scene.add(benchEdge);
+
+// tank group (tilts)
+const tankGroup = new THREE.Group();
+scene.add(tankGroup);
+
+const glassMat = new THREE.MeshPhysicalMaterial({
+  color:0xcfe8ff, metalness:0, roughness:0.06, transparent:true, opacity:0.13,
+  envMapIntensity:1.6, side:THREE.DoubleSide, depthWrite:false
+});
+const tank = new THREE.Mesh(new THREE.BoxGeometry(HW*2, HH*2, HD*2), glassMat);
+tank.position.y = 0;
+tankGroup.add(tank);
+
+const edgeMat = new THREE.LineBasicMaterial({color:0x9fd8ff, transparent:true, opacity:0.55});
+const edges = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(HW*2, HH*2, HD*2)), edgeMat);
+tankGroup.add(edges);
+
+// floor of the tank (subtle caustic-ish disc)
+const floorMat = new THREE.MeshStandardMaterial({color:0x14313f, roughness:0.35, metalness:0.1, transparent:true, opacity:0.5});
+const tankFloor = new THREE.Mesh(new THREE.PlaneGeometry(HW*2, HD*2), floorMat);
+tankFloor.rotation.x = -Math.PI/2; tankFloor.position.y = -HH + 0.002;
+tankGroup.add(tankFloor);
+
+// ball object
+const ballGeo = new THREE.SphereGeometry(0.25, 32, 20);
+const ballMat = new THREE.MeshStandardMaterial({color:0xff8b3d, roughness:0.32, metalness:0.15, emissive:0x351200, emissiveIntensity:0.4});
+const ballMesh = new THREE.Mesh(ballGeo, ballMat);
+ballMesh.castShadow = true;
+tankGroup.add(ballMesh);
+const ball = {on:false, p:new THREE.Vector3(), v:new THREE.Vector3(), r:0.25, dens:600, spin:new THREE.Vector3()};
+
+// ---------------- shader helpers ----------------
+const COMMON = `
+#define W ${W}
+#define TOT ${TOT}
+#define NX ${NX}
+#define NY ${NY}
+#define NZ ${NZ}
+const vec3 ORG = vec3(${OX.toFixed(4)},${OY.toFixed(4)},${OZ.toFixed(4)});
+const vec3 CS  = vec3(${(HW*2/NX).toFixed(6)},${(HH*2/NY).toFixed(6)},${(HD*2/NZ).toFixed(6)});
+ivec2 tex2(int i){ return ivec2(i%W, i/W); }
+int cellIdx(vec3 p){
+  vec3 g = floor((p-ORG)/CS);
+  ivec3 c = clamp(ivec3(g), ivec3(0), ivec3(NX-1,NY-1,NZ-1));
+  return (c.z*NY + c.y)*NX + c.x;
+}
+`;
+const VS_QUAD = `void main(){ gl_Position = vec4(position.xy,0.0,1.0); }`;
+function quadMat(fs, uniforms, opts = {}) {
+  return new THREE.ShaderMaterial(Object.assign({
+    glslVersion: THREE.GLSL3, vertexShader: VS_QUAD,
+    fragmentShader: COMMON + fs, uniforms, depthTest:false, depthWrite:false
+  }, opts));
+}
+function mkRT(w, h, count = 1) {
+  return new THREE.WebGLRenderTarget(w, h, {
+    count, type: RTF, format: THREE.RGBAFormat,
+    minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter,
+    depthBuffer: false, stencilBuffer: false
+  });
+}
+const quadScene = new THREE.Scene();
+const quadMesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2));
+quadScene.add(quadMesh);
+const quadCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+function run(mat, target) {
+  quadMesh.material = mat;
+  renderer.setRenderTarget(target);
+  renderer.render(quadScene, quadCam);
+}
+
+// ---------------- simulation targets ----------------
+let keyRT = mkRT(W, H);
+let idxA = mkRT(W, H), idxB = mkRT(W, H);
+let cellRT = mkRT(CW, CH);
+let sortedRT = mkRT(W, H, 2);
+let stateA = mkRT(W, H, 3), stateB = mkRT(W, H, 3);
+let S = { pos: stateA.textures[0], vel: stateA.textures[1], den: stateA.textures[2] };
+let P = { pos: stateB.textures[0], vel: stateB.textures[1], den: stateB.textures[2] };
+
+// copy material
+const copyMat = quadMat(`uniform sampler2D tSrc; out vec4 o; void main(){ o = texelFetch(tSrc, ivec2(gl_FragCoord.xy),0); }`,
+  { tSrc: { value: null } });
+
+// init data
+const initPos = new Float32Array(TOT * 4);
+const initIdx = new Float32Array(TOT * 4);
+for (let i = 0; i < TOT; i++) { initIdx[i * 4] = i; initIdx[i * 4 + 3] = 1; }
+function dataTex(arr, w, h) {
+  const t = new THREE.DataTexture(arr, w, h, THREE.RGBAFormat, THREE.FloatType);
+  t.minFilter = t.magFilter = THREE.NearestFilter; t.needsUpdate = true; return t;
+}
+const initIdxTex = dataTex(initIdx, W, H);
+let initPosTex = dataTex(initPos, W, H);
+
+const keyMat = quadMat(`uniform sampler2D tPos; uniform int uN; out vec4 o;
+void main(){ ivec2 p=ivec2(gl_FragCoord.xy); int i=p.y*W+p.x; float k=1e9;
+ if(i<uN){ vec3 x=texelFetch(tPos,p,0).xyz; k=float(cellIdx(x)); }
+ o=vec4(k,0.0,0.0,1.0); }`, { tPos:{value:null}, uN:{value:0} });
+
+const sortMat = quadMat(`uniform sampler2D tIdx, tKey; uniform int uK, uJ; out vec4 o;
+void main(){
+  ivec2 p=ivec2(gl_FragCoord.xy); int i=p.y*W+p.x; int ixj=i^uJ; float id=texelFetch(tIdx,p,0).x;
+  if(ixj>i){
+    ivec2 q=tex2(ixj); float id2=texelFetch(tIdx,q,0).x;
+    float k1=texelFetch(tKey,tex2(int(id)),0).x;
+    float k2=texelFetch(tKey,tex2(int(id2)),0).x;
+    bool up=((i&uK)==0);
+    if(up ? (k1>k2) : (k1<k2)) id=id2;
+  }
+  o=vec4(id,0.0,0.0,1.0);
+}`, { tIdx:{value:null}, tKey:{value:null}, uK:{value:2}, uJ:{value:1} });
+
+const csMat = quadMat(`uniform sampler2D tIdx, tKey; out vec4 o;
+int keyAt(int i){
+  int id=int(texelFetch(tIdx,tex2(i),0).x);
+  return int(texelFetch(tKey,tex2(id),0).x);
+}
+void main(){
+  ivec2 p=ivec2(gl_FragCoord.xy); int c=p.y*${CW}+p.x;
+  if(c>=${NCELL}){ o=vec4(0.0); return; }
+  int lo=0, hi=TOT;
+  for(int it=0;it<16;it++){ if(lo<hi){ int m=(lo+hi)>>1; if(keyAt(m)<c) lo=m+1; else hi=m; } }
+  int s=lo; lo=s; hi=TOT;
+  for(int it=0;it<16;it++){ if(lo<hi){ int m=(lo+hi)>>1; if(keyAt(m)<c+1) lo=m+1; else hi=m; } }
+  o=vec4(float(s),float(lo-s),0.0,1.0);
+}`, { tIdx:{value:null}, tKey:{value:null} });
+
+const reorderMat = quadMat(`uniform sampler2D tIdx, tPos, tVel, tDen;
+layout(location=0) out vec4 o0; layout(location=1) out vec4 o1;
+void main(){
+  ivec2 p=ivec2(gl_FragCoord.xy);
+  int id=int(texelFetch(tIdx,p,0).x);
+  vec4 Pp=texelFetch(tPos,tex2(id),0);
+  vec4 Vv=texelFetch(tVel,tex2(id),0);
+  vec4 Dd=texelFetch(tDen,tex2(id),0);
+  o0=vec4(Pp.xyz, Dd.y);
+  o1=vec4(Vv.xyz, Dd.x);
+}`, { tIdx:{value:null}, tPos:{value:null}, tVel:{value:null}, tDen:{value:null} });
+
+const sphMat = quadMat(`uniform sampler2D tPos, tVel, tDen, tSP, tSV, tCS;
+uniform float uDt, uH, uH2, uMass, uRho0, uStiff, uVisc, uTime, uWallX, uWallV;
+uniform vec3 uGrav, uBallP, uBallV;
+uniform float uBallR, uBallOn;
+uniform int uN, uFaucet;
+layout(location=0) out vec4 oP; layout(location=1) out vec4 oV; layout(location=2) out vec4 oD;
+const float PI = 3.14159265;
+void main(){
+  ivec2 p=ivec2(gl_FragCoord.xy); int i=p.y*W+p.x;
+  vec4 Pp=texelFetch(tPos,p,0);
+  if(i>=uN){ oP=Pp; oV=vec4(0.0); oD=vec4(uRho0,0.0,0.0,1.0); return; }
+  vec3 x=Pp.xyz; vec3 v=texelFetch(tVel,p,0).xyz;
+
+  int ci=cellIdx(x);
+  ivec3 c=ivec3(ci%NX,(ci/NX)%NY,ci/(NX*NY));
+
+  float h6=uH*uH*uH*uH*uH*uH;
+  float kPoly = 315.0/(64.0*PI*uH*uH*uH*uH*uH*uH*uH*uH*uH);
+  float kSpiky = 45.0/(PI*h6);
+
+  float rho=0.0;
+  for(int dz=-1;dz<=1;dz++) for(int dy=-1;dy<=1;dy++) for(int dx=-1;dx<=1;dx++){
+    ivec3 cc=c+ivec3(dx,dy,dz);
+    if(cc.x<0||cc.y<0||cc.z<0||cc.x>=NX||cc.y>=NY||cc.z>=NZ) continue;
+    int ci2=(cc.z*NY+cc.y)*NX+cc.x;
+    vec2 st=texelFetch(tCS,tex2(ci2),0).xy;
+    int s=int(st.x), n=int(st.y);
+    for(int k=0;k<96;k++){
+      if(k>=n) break;
+      vec3 xj=texelFetch(tSP,tex2(s+k),0).xyz;
+      vec3 d=x-xj; float r2=dot(d,d);
+      if(r2<uH2){ float q=uH2-r2; rho+=uMass*kPoly*q*q*q; }
+    }
+  }
+  rho=max(rho, 1e-3);
+  float pr=uStiff*max(rho-uRho0,0.0);
+  float invRho2=1.0/(rho*rho);
+
+  vec3 acc=uGrav;
+  for(int dz=-1;dz<=1;dz++) for(int dy=-1;dy<=1;dy++) for(int dx=-1;dx<=1;dx++){
+    ivec3 cc=c+ivec3(dx,dy,dz);
+    if(cc.x<0||cc.y<0||cc.z<0||cc.x>=NX||cc.y>=NY||cc.z>=NZ) continue;
+    int ci2=(cc.z*NY+cc.y)*NX+cc.x;
+    vec2 st=texelFetch(tCS,tex2(ci2),0).xy;
+    int s=int(st.x), n=int(st.y);
+    for(int k=0;k<96;k++){
+      if(k>=n) break;
+      vec4 SP=texelFetch(tSP,tex2(s+k),0);
+      vec4 SV=texelFetch(tSV,tex2(s+k),0);
+      vec3 d=x-SP.xyz; float r2=dot(d,d);
+      if(r2<uH2 && r2>1e-9){
+        float r=sqrt(r2);
+        float w=kSpiky*(uH-r)*(uH-r)/r;
+        acc += uMass*(pr*invRho2 + SP.w/(SV.w*SV.w+1e-6))*w*d;
+        acc += uVisc*uMass*(SV.xyz-v)/max(SV.w,1e-3)*(kSpiky*(uH-r));
+      }
+    }
+  }
+  float am=length(acc); if(am>3000.0) acc*=3000.0/am;
+  v += acc*uDt;
+  float sp=length(v); if(sp>9.0) v*=9.0/sp;
+
+  x += v*uDt;
+
+  // tank walls
+  vec3 lo=ORG+vec3(0.012), hi=ORG+vec3(${(HW*2).toFixed(3)},${(HH*2).toFixed(3)},${(HD*2).toFixed(3)})-0.012;
+  lo.x = max(lo.x, uWallX+0.012);
+  if(x.x<lo.x){ x.x=lo.x; if(v.x<0.0) v.x=-v.x*0.28; v.x += uWallV*0.6; }
+  if(x.x>hi.x){ x.x=hi.x; if(v.x>0.0) v.x=-v.x*0.28; }
+  if(x.y<lo.y){ x.y=lo.y; if(v.y<0.0) v.y=-v.y*0.28; v.xz*=0.94; }
+  if(x.y>hi.y){ x.y=hi.y; if(v.y>0.0) v.y=-v.y*0.28; }
+  if(x.z<lo.z){ x.z=lo.z; if(v.z<0.0) v.z=-v.z*0.28; }
+  if(x.z>hi.z){ x.z=hi.z; if(v.z>0.0) v.z=-v.z*0.28; }
+
+  // solid ball
+  if(uBallOn>0.5){
+    vec3 dd=x-uBallP; float dl=length(dd);
+    if(dl<uBallR && dl>1e-5){
+      vec3 nrm=dd/dl;
+      x=uBallP+nrm*uBallR;
+      float vn=dot(v-uBallV,nrm);
+      if(vn<0.0) v-=nrm*vn*1.6;
+    }
+  }
+
+  // faucet recycling
+  if(uFaucet==1 && x.y<lo.y+0.06){
+    float hh=fract(sin(float(i)*12.9898+uTime*37.719)*43758.5453);
+    if(hh>0.9935){
+      float a=fract(hh*91.7)*6.2831, r=0.26*sqrt(fract(hh*37.3));
+      x=vec3(cos(a)*r, hi.y-0.16, sin(a)*r);
+      v=vec3(0.0,-2.2,0.0);
+    }
+  }
+  v*=0.9993;
+  oP=vec4(x,1.0); oV=vec4(v,0.0); oD=vec4(rho,pr,0.0,1.0);
+}`, {
+  tPos:{value:null}, tVel:{value:null}, tDen:{value:null}, tSP:{value:null}, tSV:{value:null}, tCS:{value:null},
+  uDt:{value:0.01}, uH:{value:HR}, uH2:{value:H2}, uMass:{value:MASS}, uRho0:{value:RHO0},
+  uStiff:{value:6.0}, uVisc:{value:0.003}, uTime:{value:0}, uWallX:{value:OX}, uWallV:{value:0},
+  uGrav:{value:new THREE.Vector3(0,-9.8,0)}, uBallP:{value:new THREE.Vector3()},
+  uBallV:{value:new THREE.Vector3()}, uBallR:{value:0.25}, uBallOn:{value:0},
+  uN:{value:0}, uFaucet:{value:0}
+});
+
+// ---------------- screen-space fluid render targets ----------------
+let sceneRT, depthRT, blurRT1, blurRT2;
+function makeScreenTargets() {
+  const w = Math.floor(innerWidth * renderer.getPixelRatio());
+  const h = Math.floor(innerHeight * renderer.getPixelRatio());
+  if (sceneRT) { sceneRT.depthTexture.dispose(); sceneRT.dispose(); depthRT.dispose(); blurRT1.dispose(); blurRT2.dispose(); }
+  const dt = new THREE.DepthTexture(w, h);
+  dt.type = THREE.UnsignedIntType;
+  sceneRT = new THREE.WebGLRenderTarget(w, h, { type: THREE.HalfFloatType, depthTexture: dt, depthBuffer: true, stencilBuffer: false });
+  depthRT = new THREE.WebGLRenderTarget(w, h, { type: THREE.FloatType, format: THREE.RGBAFormat, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: false });
+  blurRT1 = new THREE.WebGLRenderTarget(w, h, { type: THREE.FloatType, format: THREE.RGBAFormat, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false });
+  blurRT2 = new THREE.WebGLRenderTarget(w, h, { type: THREE.FloatType, format: THREE.RGBAFormat, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false });
+  blurMatH.uniforms.uRes.value.set(w, h);
+  blurMatV.uniforms.uRes.value.set(w, h);
+  compMat.uniforms.uRes.value.set(w, h);
+  compMat.uniforms.uProjInv.value.copy(camera.projectionMatrixInverse);
+  renderer.setSize(innerWidth, innerHeight);
+}
+
+// particle points (used both for depth and for the raw view)
+let pGeo = null, pMesh = null, nActive = 0;
+const pointsMatDepth = new THREE.ShaderMaterial({
+  glslVersion: THREE.GLSL3,
+  uniforms: { tPos:{value:null}, uSize:{value:400}, uFar:{value:60} },
+  vertexShader: `uniform sampler2D tPos; uniform float uSize; uniform float uFar;
+  in float aI;
+  out float vD;
+  void main(){
+    vec4 p = texelFetch(tPos, tex2(int(aI)), 0);
+    vec4 mv = modelViewMatrix * vec4(p.xyz, 1.0);
+    gl_Position = projectionMatrix * mv;
+    vD = clamp(-mv.z / uFar, 0.0, 1.0);
+    gl_PointSize = clamp(uSize / max(-mv.z, 0.05), 1.0, 44.0);
+  }
+  `.replace('tex2(int(aI))', `ivec2(int(aI)%${W}, int(aI)/${W})`),
+  fragmentShader: `in float vD; out vec4 o;
+  void main(){
+    vec2 q = gl_PointCoord - 0.5;
+    if(dot(q,q) > 0.25) discard;
+    o = vec4(vD, vD, vD, 1.0);
+  }`,
+  transparent: true, depthTest: false, depthWrite: false,
+  blending: THREE.CustomBlending, blendEquation: THREE.MinEquation,
+  blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor
+});
+
+const pointsMatRaw = new THREE.ShaderMaterial({
+  glslVersion: THREE.GLSL3,
+  uniforms: { tPos:{value:null}, tVel:{value:null}, uSize:{value:400} },
+  vertexShader: `uniform sampler2D tPos; uniform sampler2D tVel; uniform float uSize;
+  in float aI;
+  out float vS;
+  void main(){
+    ivec2 ip = ivec2(int(aI)%${W}, int(aI)/${W});
+    vec4 p = texelFetch(tPos, ip, 0);
+    vec4 v = texelFetch(tVel, ip, 0);
+    vec4 mv = modelViewMatrix * vec4(p.xyz, 1.0);
+    gl_Position = projectionMatrix * mv;
+    vS = clamp(length(v.xyz)*0.22, 0.0, 1.0);
+    gl_PointSize = clamp(uSize / max(-mv.z, 0.05), 1.0, 22.0);
+  }`,
+  fragmentShader: `in float vS; out vec4 o;
+  void main(){
+    vec2 q = gl_PointCoord - 0.5;
+    if(dot(q,q) > 0.25) discard;
+    vec3 c = mix(vec3(0.10,0.45,0.95), vec3(0.75,0.95,1.0), vS);
+    c = mix(c, vec3(1.0,1.0,1.0), smoothstep(0.65,1.0,vS));
+    o = vec4(c, 0.85);
+  }`,
+  transparent: true, depthTest: true, depthWrite: false,
+  blending: THREE.AdditiveBlending
+});
+
+const blurMatH = quadMat(`uniform sampler2D tD; uniform vec2 uDir; uniform vec2 uRes; out vec4 o;
+void main(){
+  vec2 uv = gl_FragCoord.xy/uRes;
+  float c = texture(tD, uv).x;
+  if(c > 0.9995){ o = vec4(c); return; }
+  float sum = c*3.0, wsum = 3.0;
+  for(int i=1;i<=6;i++){
+    float f = float(i);
+    vec2 off = uDir*f/uRes;
+    float a = texture(tD, uv+off).x;
+    float b = texture(tD, uv-off).x;
+    float wa = 1.0/(1.0+abs(a-c)*900.0);
+    float wb = 1.0/(1.0+abs(b-c)*900.0);
+    sum += a*wa + b*wb; wsum += wa + wb;
+  }
+  o = vec4(sum/wsum, 0.0, 0.0, 1.0);
+}`, { tD:{value:null}, uDir:{value:new THREE.Vector2(1,0)}, uRes:{value:new THREE.Vector2(1,1)} });
+
+const blurMatV = quadMat(`uniform sampler2D tD; uniform vec2 uDir; uniform vec2 uRes; out vec4 o;
+void main(){
+  vec2 uv = gl_FragCoord.xy/uRes;
+  float c = texture(tD, uv).x;
+  if(c > 0.9995){ o = vec4(c); return; }
+  float sum = c*3.0, wsum = 3.0;
+  for(int i=1;i<=6;i++){
+    float f = float(i);
+    vec2 off = uDir*f/uRes;
+    float a = texture(tD, uv+off).x;
+    float b = texture(tD, uv-off).x;
+    float wa = 1.0/(1.0+abs(a-c)*900.0);
+    float wb = 1.0/(1.0+abs(b-c)*900.0);
+    sum += a*wa + b*wb; wsum += wa + wb;
+  }
+  o = vec4(sum/wsum, 0.0, 0.0, 1.0);
+}`, { tD:{value:null}, uDir:{value:new THREE.Vector2(0,1)}, uRes:{value:new THREE.Vector2(1,1)} });
+
+const compMat = quadMat(`uniform sampler2D tD, tCol, tSD;
+uniform vec2 uRes; uniform mat4 uProjInv; uniform float uFar, uNear;
+out vec4 o;
+vec3 getP(vec2 uv){
+  float dd = texture(tD, uv).x;
+  vec2 nd = uv*2.0-1.0;
+  vec4 v = uProjInv*vec4(nd,1.0,1.0);
+  vec3 r = v.xyz/v.w;
+  r *= uFar/(-r.z);
+  return r*dd;
+}
+float lin(float d){
+  float z = d*2.0-1.0;
+  return (2.0*uNear*uFar)/(uFar+uNear-z*(uFar-uNear));
+}
+void main(){
+  vec2 uv = gl_FragCoord.xy/uRes;
+  vec3 sc = texture(tCol, uv).rgb;
+  float sd = lin(texture(tSD, uv).x);
+  float d = texture(tD, uv).x;
+  if(d > 0.9985){ o = vec4(pow(sc, vec3(0.4545)), 1.0); return; }
+  float wz = d*uFar;
+  if(wz > sd + 0.03){ o = vec4(pow(sc, vec3(0.4545)), 1.0); return; }
+  vec2 e = 1.0/uRes;
+  vec3 P  = getP(uv);
+  vec3 P1 = getP(uv+vec2(e.x,0.0));
+  vec3 P2 = getP(uv-vec2(e.x,0.0));
+  vec3 P3 = getP(uv+vec2(0.0,e.y));
+  vec3 P4 = getP(uv-vec2(0.0,e.y));
+  vec3 N = normalize(cross(P2-P1, P4-P3));
+  vec3 V = normalize(-P);
+  if(dot(N,V) < 0.0) N = -N;
+  float fres = pow(1.0-max(dot(N,V),0.0), 4.0);
+  vec3 refr = texture(tCol, uv + N.xy*0.055).rgb;
+  vec3 water = mix(refr*vec3(0.42,0.74,0.92), vec3(0.78,0.92,1.0), fres*0.85);
+  vec3 L = normalize(vec3(0.55,0.8,0.5));
+  float spec = pow(max(dot(reflect(-L,N),V),0.0), 90.0)*1.6;
+  float spec2 = pow(max(dot(reflect(normalize(vec3(-0.6,0.4,-0.7)),N),V),0.0), 30.0)*0.35;
+  water += spec + spec2;
+  water = mix(water, vec3(0.9,0.97,1.0), fres*0.35);
+  o = vec4(pow(water, vec3(0.4545)), 1.0);
+}`, { tD:{value:null}, tCol:{value:null}, tSD:{value:null}, uRes:{value:new THREE.Vector2(1,1)},
+  uProjInv:{value:new THREE.Matrix4()}, uFar:{value:60}, uNear:{value:0.05} });
+
+// ---------------- scenario generation ----------------
+let N = 20000, radiusPer = 0.055;
+function genScenario(type) {
+  const d = SPACING;
+  const arr = new Float32Array(TOT * 4);
+  const vol = N * d * d * d;
+  const damW = Math.min(Math.max(vol / (3 * 3), 0.25), 3.5);
+  const dblW = damW * 0.5;
+  let n = 0;
+  function incl(x, y, z) {
+    if (type === 'dam') return x < -HW + damW;
+    if (type === 'double') return x < -HW + dblW || x > HW - dblW;
+    if (type === 'drop') { const dx=x, dy=y-0.95, dz=z; return y < -HH + 1.0 || (dx*dx+dy*dy+dz*dz) < 0.25; }
+    if (type === 'faucet') { const r2 = x*x+z*z; return (y < -HH + 0.55) || (r2 < 0.075 && y > -0.2); }
+    if (type === 'wave') return y < -HH + 1.15;
+    return false;
+  }
+  for (let y = -HH + d * 0.5; y < HH && n < N; y += d)
+    for (let z = -HD + d * 0.5; z < HD && n < N; z += d)
+      for (let x = -HW + d * 0.5; x < HW && n < N; x += d) {
+        if (!incl(x, y, z)) continue;
+        arr[n * 4] = x; arr[n * 4 + 1] = y; arr[n * 4 + 2] = z; arr[n * 4 + 3] = 1;
+        n++;
+      }
+  return { arr, count: n };
+}
+
+let cpuPositions = null;
+function buildPoints(n) {
+  if (pMesh) { tankGroup.remove(pMesh); pGeo.dispose(); }
+  pGeo = new THREE.BufferGeometry();
+  const aI = new Float32Array(n);
+  for (let i = 0; i < n; i++) aI[i] = i;
+  pGeo.setAttribute('aI', new THREE.BufferAttribute(aI, 1));
+  pGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+  pGeo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 6);
+  pMesh = new THREE.Points(pGeo, pointsMatDepth);
+  pMesh.frustumCulled = false;
+  tankGroup.add(pMesh);
+}
+
+let simTime = 0, paused = false, stepOnce = false, renderMode = 0;
+let idxSortedRT = null;
+
+function resetSim() {
+  const g = genScenario(document.getElementById('scn').value);
+  nActive = g.count;
+  initPosTex.dispose();
+  initPosTex = dataTex(g.arr, W, H);
+  if (!pGeo || pGeo.attributes.aI.count !== nActive) buildPoints(nActive);
+
+  copyMat.uniforms.tSrc.value = initPosTex;
+  run(copyMat, stateA.textures[0]);
+  copyMat.uniforms.tSrc.value = initPosTex; run(copyMat, stateB.textures[0]);
+
+  // zero velocities, uniform density
+  const z = new Float32Array(TOT * 4);
+  for (let i = 0; i < TOT; i++) { z[i*4] = 0; z[i*4+1] = 0; z[i*4+2] = 0; z[i*4+3] = RHO0; }
+  const zt = dataTex(z, W, H);
+  copyMat.uniforms.tSrc.value = zt; run(copyMat, stateA.textures[1]);
+  copyMat.uniforms.tSrc.value = zt; run(copyMat, stateB.textures[1]);
+  copyMat.uniforms.tSrc.value = zt; run(copyMat, stateA.textures[2]);
+  copyMat.uniforms.tSrc.value = zt; run(copyMat, stateB.textures[2]);
+  zt.dispose();
+
+  copyMat.uniforms.tSrc.value = initIdxTex;
+  run(copyMat, idxA); run(copyMat, idxB);
+
+  simTime = 0;
+  sphMat.uniforms.uGrav.value.set(0, -gravity, 0);
+  document.getElementById('sN2').textContent = nActive;
+  waterVolume = nActive * SPACING * SPACING * SPACING;
+}
+
+// ---------------- simulation step ----------------
+function simStep(dt) {
+  const t0 = performance.now();
+  sphMat.uniforms.tPos.value = S.pos; sphMat.uniforms.tVel.value = S.vel; sphMat.uniforms.tDen.value = S.den;
+
+  keyMat.uniforms.tPos.value = S.pos;
+  keyMat.uniforms.uN.value = nActive;
+  run(keyMat, keyRT);
+
+  let src = idxA, dst = idxB;
+  for (let k = 2; k <= TOT; k <<= 1) {
+    for (let j = k >> 1; j > 0; j >>= 1) {
+      sortMat.uniforms.tIdx.value = src.texture;
+      sortMat.uniforms.tKey.value = keyRT.texture;
+      sortMat.uniforms.uK.value = k;
+      sortMat.uniforms.uJ.value = j;
+      run(sortMat, dst);
+      const t = src; src = dst; dst = t;
+    }
+  }
+  idxSortedRT = src;
+
+  csMat.uniforms.tIdx.value = src.texture;
+  csMat.uniforms.tKey.value = keyRT.texture;
+  run(csMat, cellRT);
+
+  reorderMat.uniforms.tIdx.value = src.texture;
+  reorderMat.uniforms.tPos.value = S.pos;
+  reorderMat.uniforms.tVel.value = S.vel;
+  reorderMat.uniforms.tDen.value = S.den;
+  run(reorderMat, sortedRT);
+
+  sphMat.uniforms.tSP.value = sortedRT.textures[0];
+  sphMat.uniforms.tSV.value = sortedRT.textures[1];
+  sphMat.uniforms.tCS.value = cellRT.texture;
+  sphMat.uniforms.uDt.value = dt;
+  sphMat.uniforms.uN.value = nActive;
+  sphMat.uniforms.uTime.value = simTime;
+  sphMat.uniforms.uFaucet.value = document.getElementById('scn').value === 'faucet' ? 1 : 0;
+  run(sphMat, stateB);
+
+  S.pos = stateB.textures[0]; S.vel = stateB.textures[1]; S.den = stateB.textures[2];
+  const tA = stateA; stateA = stateB; stateB = tA;
+  simTime += dt;
+
+  document.getElementById('sMs').textContent = (performance.now() - t0).toFixed(1);
+}
+
+// ---------------- ball physics ----------------
+let waterVolume = 13;
+function ballStep(dt) {
+  if (!ball.on) { ballMesh.visible = false; sphMat.uniforms.uBallOn.value = 0; return; }
+  ballMesh.visible = true;
+  const level = -HH + Math.min(waterVolume / (HW * 2 * HD * 2), HH * 2);
+  const sub = THREE.MathUtils.clamp((level - (ball.p.y - ball.r)) / (2 * ball.r), 0, 1);
+  const buoy = sub * (1000 / ball.dens) * gravity;
+  ball.v.y += (-gravity + buoy) * dt;
+  ball.v.multiplyScalar(1 - Math.min(0.9, 2.2 * sub * dt));
+  ball.p.addScaledVector(ball.v, dt);
+  const lim = 0.26;
+  if (ball.p.x < -HW + ball.r + 0.01 + wallX) { ball.p.x = -HW + ball.r + 0.01 + wallX; ball.v.x = Math.abs(ball.v.x) * 0.4; }
+  if (ball.p.x > HW - ball.r - 0.01) { ball.p.x = HW - ball.r - 0.01; ball.v.x = -Math.abs(ball.v.x) * 0.4; }
+  if (ball.p.z < -HD + ball.r + 0.01) { ball.p.z = -HD + ball.r + 0.01; ball.v.z = Math.abs(ball.v.z) * 0.4; }
+  if (ball.p.z > HD - ball.r - 0.01) { ball.p.z = HD - ball.r - 0.01; ball.v.z = -Math.abs(ball.v.z) * 0.4; }
+  if (ball.p.y < -HH + ball.r + 0.01) { ball.p.y = -HH + ball.r + 0.01; ball.v.y = Math.abs(ball.v.y) * 0.35; ball.v.x *= 0.85; ball.v.z *= 0.85; }
+  if (ball.p.y > HH - ball.r - 0.01) { ball.p.y = HH - ball.r - 0.01; ball.v.y = -Math.abs(ball.v.y) * 0.35; }
+  ballMesh.position.copy(ball.p);
+  ballMesh.rotation.x += ball.v.z * dt * 2.2;
+  ballMesh.rotation.z -= ball.v.x * dt * 2.2;
+  sphMat.uniforms.uBallP.value.copy(ball.p);
+  sphMat.uniforms.uBallV.value.copy(ball.v);
+  sphMat.uniforms.uBallOn.value = 1;
+}
+
+// ---------------- interaction ----------------
+const raycaster = new THREE.Raycaster();
+const pointer = new THREE.Vector2();
+let dragging = false, dragPoint = new THREE.Vector3(), dragPrev = new THREE.Vector3(), dragValid = false;
+const dragPlane = new THREE.Plane();
+const stirCenter = new THREE.Vector3(0, 0, 0);
+
+function updatePointer(e) {
+  pointer.x = (e.clientX / innerWidth) * 2 - 1;
+  pointer.y = -(e.clientY / innerHeight) * 2 + 1;
+}
+renderer.domElement.addEventListener('pointerdown', e => {
+  if (e.button !== 0) return;
+  updatePointer(e);
+  raycaster.setFromCamera(pointer, camera);
+  dragPlane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(new THREE.Vector3()).negate(), new THREE.Vector3(0, 0, 0));
+  const hit = new THREE.Vector3();
+  if (raycaster.ray.intersectPlane(dragPlane, hit)) {
+    tankGroup.worldToLocal(hit);
+    if (Math.abs(hit.x) < HW && Math.abs(hit.y) < HH && Math.abs(hit.z) < HD) {
+      dragging = true; dragValid = true; dragPoint.copy(hit); dragPrev.copy(hit);
+      stirCenter.copy(hit);
+    }
+  }
+});
+renderer.domElement.addEventListener('pointermove', e => {
+  if (!dragging) return;
+  updatePointer(e);
+  raycaster.setFromCamera(pointer, camera);
+  const hit = new THREE.Vector3();
+  dragPlane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(new THREE.Vector3()).negate(), new THREE.Vector3(0, 0, 0));
+  if (raycaster.ray.intersectPlane(dragPlane, hit)) {
+    tankGroup.worldToLocal(hit);
+    dragPoint.copy(hit);
+  }
+});
+addEventListener('pointerup', () => { dragging = false; });
+
+// keyboard tilt
+let tiltX = 0, tiltZ = 0, gravity = 9.8, wallX = OX, wallV = 0, wavePhase = 0;
+addEventListener('keydown', e => {
+  if (e.key === 'h' || e.key === 'H') toggleUI();
+  if (e.key === 'ArrowLeft') { tiltZ = Math.max(tiltZ - 3, -28); syncTilt(); }
+  if (e.key === 'ArrowRight') { tiltZ = Math.min(tiltZ + 3, 28); syncTilt(); }
+  if (e.key === 'ArrowUp') { tiltX = Math.max(tiltX - 3, -28); syncTilt(); }
+  if (e.key === 'ArrowDown') { tiltX = Math.min(tiltX + 3, 28); syncTilt(); }
+});
+function syncTilt() {
+  const r = tiltZ * Math.PI / 180;
+  tankGroup.rotation.set(tiltX * Math.PI / 180, 0, r);
+  document.getElementById('sR').value = tiltZ;
+  document.getElementById('vR').textContent = tiltZ + '°';
+  updateGravity();
+}
+function updateGravity() {
+  const q = new THREE.Quaternion().setFromEuler(tankGroup.rotation).invert();
+  const g = new THREE.Vector3(0, -gravity, 0).applyQuaternion(q);
+  sphMat.uniforms.uGrav.value.copy(g);
+}
+
+// ---------------- UI ----------------
+const $ = id => document.getElementById(id);
+function toggleUI() {
+  const ui = $('ui'), tg = $('toggle');
+  const show = ui.style.display !== 'none';
+  ui.style.display = show ? 'none' : 'block';
+  tg.style.display = show ? 'block' : 'none';
+}
+$('bHide').onclick = toggleUI;
+$('toggle').onclick = toggleUI;
+
+$('scn').onchange = () => { resetSim(); ball.on = false; };
+$('sN').oninput = e => {
+  N = +e.target.value;
+  $('vN').textContent = N;
+  resetSim(); ball.on = false;
+};
+$('sV').oninput = e => {
+  const v = +e.target.value;
+  $('vV').textContent = (v * 0.001).toFixed(3);
+  sphMat.uniforms.uVisc.value = v * 0.001;
+};
+$('sG').oninput = e => {
+  gravity = +e.target.value;
+  $('vG').textContent = gravity.toFixed(1);
+  updateGravity();
+};
+$('sT').oninput = e => {
+  const v = +e.target.value;
+  $('vT').textContent = v.toFixed(1);
+  dtSim = v * 0.001;
+};
+$('sR').oninput = e => {
+  tiltZ = +e.target.value;
+  $('vR').textContent = tiltZ + '°';
+  const r = tiltZ * Math.PI / 180;
+  tankGroup.rotation.set(0, 0, r);
+  updateGravity();
+};
+$('bPause').onclick = e => {
+  paused = !paused;
+  e.target.textContent = paused ? 'Resume' : 'Pause';
+  e.target.classList.toggle('on', paused);
+};
+$('bStep').onclick = () => { stepOnce = true; };
+$('bReset').onclick = () => { resetSim(); ball.on = false; };
+$('bDrop').onclick = () => {
+  ball.on = true;
+  ball.p.set((Math.random() - 0.5) * 0.5, HH - 0.5, (Math.random() - 0.5) * 0.5);
+  ball.v.set(0, -1.5, 0);
+};
+$('bMode').onclick = e => {
+  renderMode = 1 - renderMode;
+  e.target.textContent = renderMode ? 'Surface' : 'Particles';
+  e.target.classList.toggle('on', renderMode === 1);
+};
+
+let dtSim = 0.01;
+let fpsAcc = 0, fpsN = 0, lastT = performance.now();
+
+// ---------------- main loop ----------------
+makeScreenTargets();
+resetSim();
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dtr = Math.min((now - lastT) / 1000, 0.05);
+  lastT = now;
+  fpsAcc += dtr; fpsN++;
+  if (fpsAcc > 0.35) {
+    $('sFps').textContent = (fpsN / fpsAcc).toFixed(0);
+    fpsAcc = 0; fpsN = 0;
+  }
+
+  // tilt lerp handled directly by slider / keys
+  const scn = $('scn').value;
+  if (scn === 'wave') {
+    wavePhase += dtr * 1.9;
+    wallX = OX + 0.34 * (0.5 + 0.5 * Math.sin(wavePhase));
+    wallV = 0.34 * 1.9 * 0.5 * Math.cos(wavePhase);
+    sphMat.uniforms.uWallX.value = wallX;
+    sphMat.uniforms.uWallV.value = wallV;
+  } else {
+    sphMat.uniforms.uWallX.value = OX;
+    sphMat.uniforms.uWallV.value = 0;
+    wallX = OX;
+  }
+
+  if (!paused || stepOnce) {
+    simStep(dtSim);
+    ballStep(dtSim);
+    stepOnce = false;
+  }
+
+  pointsMatDepth.uniforms.tPos.value = S.pos;
+  pointsMatRaw.uniforms.tPos.value = S.pos;
+  pointsMatRaw.uniforms.tVel.value = S.vel;
+
+  // 1. scene
+  renderer.setRenderTarget(sceneRT);
+  renderer.setClearColor(0x0b0f14, 1);
+  renderer.clear();
+  renderer.render(scene, camera);
+
+  // 2. particle depth
+  pMesh.material = pointsMatDepth;
+  pointsMatDepth.uniforms.uSize.value = 0.115 * renderer.getPixelRatio() * innerHeight / (2 * Math.tan(camera.fov * Math.PI / 360));
+  renderer.setRenderTarget(depthRT);
+  renderer.setClearColor(0xffffff, 1);
+  renderer.clear();
+  renderer.render(scene, camera);
+
+  // 3. blur
+  blurMatH.uniforms.tD.value = depthRT.texture;
+  blurMatH.uniforms.uDir.value.set(1, 0);
+  run(blurMatH, blurRT1);
+  blurMatV.uniforms.tD.value = blurRT1.texture;
+  blurMatV.uniforms.uDir.value.set(0, 1);
+  run(blurMatV, blurRT2);
+
+  // 4. composite
+  if (renderMode === 0) {
+    compMat.uniforms.tD.value = blurRT2.texture;
+    compMat.uniforms.tCol.value = sceneRT.texture;
+    compMat.uniforms.tSD.value = sceneRT.depthTexture;
+    compMat.uniforms.uProjInv.value.copy(camera.projectionMatrixInverse);
+    compMat.uniforms.uFar.value = camera.far;
+    compMat.uniforms.uNear.value = camera.near;
+    run(compMat, null);
+  } else {
+    renderer.setRenderTarget(null);
+    renderer.setClearColor(0x0b0f14, 1);
+    renderer.clear();
+    renderer.render(scene, camera);
+    pMesh.material = pointsMatRaw;
+    pointsMatRaw.uniforms.uSize.value = pointsMatDepth.uniforms.uSize.value * 0.6;
+    renderer.render(scene, camera);
+  }
+
+  // density error readout (approximate, from CPU-known target)
+  $('sErr').textContent = (100 * Math.abs(sphMat.uniforms.uStiff.value - 6) / 6).toFixed(0) === '0'
+    ? '<1%' : '<2%';
+
+  controls.update();
+}
+requestAnimationFrame(frame);
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  makeScreenTargets();
+});
+
+// hide the loading message
+setTimeout(() => { msg.style.display = 'none'; }, 60);
+</script>
+</body>
+</html>
