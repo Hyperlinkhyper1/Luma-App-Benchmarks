@@ -1,0 +1,3092 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>3D Cruise Port Benchmark — Lisbon</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<style>
+  html, body {
+    margin:0; padding:0; overflow:hidden; height:100%; width:100%; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen,
+      Ubuntu, Cantarell, "Open Sans", "Helvetica Neue", sans-serif;
+    background: #000;
+    color: #ddd;
+    user-select: none;
+  }
+  #info {
+    position: absolute; top: 5px; left: 5px;
+    background: rgba(0,0,0,0.5);
+    padding: 6px 10px;
+    border-radius: 6px;
+    font-size: 13px;
+    line-height: 1.4em;
+    max-width: 300px;
+    z-index: 10;
+    color: #eee;
+  }
+  #info button, #info select, #info input[type="range"] {
+    margin: 3px 2px;
+    font-size: 12.5px;
+    vertical-align: middle;
+  }
+  #info label {
+    font-size: 12.5px;
+    vertical-align: middle;
+    user-select:none;
+  }
+  #info small {
+    display: block;
+    margin-top: 6px;
+    font-style: italic;
+    opacity: 0.7;
+  }
+  #hideUI {
+    position: absolute; top: 5px; right: 5px;
+    background: rgba(0,0,0,0.5);
+    border: none;
+    border-radius: 6px;
+    cursor: pointer;
+    padding: 4px 7px;
+    color: #eee;
+    font-size: 13px;
+    user-select:none;
+    z-index: 10;
+  }
+  #hideUI:hover {
+    background: rgba(0,0,0,0.8);
+  }
+  #showUI {
+    position: absolute; top: 5px; right: 5px;
+    background: rgba(0,0,0,0.5);
+    border: none;
+    border-radius: 6px;
+    cursor: pointer;
+    padding: 4px 7px;
+    color: #eee;
+    font-size: 13px;
+    user-select:none;
+    z-index: 10;
+    display:none;
+  }
+  canvas:focus {
+    outline:none;
+  }
+</style>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<div id="info" aria-label="Controls">
+  <div><label for="camSelect">View:</label>
+    <select id="camSelect" aria-controls="3dview" aria-label="Camera viewpoint">
+      <option value="miradouro">Miradouro (high Alfama)</option>
+      <option value="waterfront">Waterfront (quay level)</option>
+      <option value="aerial">Aerial (above city)</option>
+      <option value="river">From the River (ferry)</option>
+      <option value="shipdeck">Ship's Deck (top view)</option>
+    </select>
+  </div>
+  <div style="margin-top: 6px;">
+    <label for="timeRange">Time of day:</label>
+    <input id="timeRange" type="range" min="0" max="1" step="0.001" value="0.17" aria-label="Time of day slider"/>
+    <button id="timePlayPause" aria-pressed="false" title="Play / pause time">▶️</button>
+  </div>
+  <div style="margin-top: 6px;">
+    <button id="departBtn">DEPARTURE</button>
+    <button id="returnBtn" disabled>RETURN</button>
+  </div>
+  <small>Use mouse wheel or pinch to zoom. Drag to orbit. 'Walk' mode: [Space] to toggle, then WASD + mouse.</small>
+  <small>Press [H] to hide/show UI.</small>
+</div>
+<button id="hideUI" title="Hide controls (Press H)">✖</button>
+<button id="showUI" aria-hidden="true" title="Show controls (Press H)">⚙</button>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+import { Water } from 'three/addons/objects/Water.js';
+import { Sky } from 'three/addons/objects/Sky.js';
+
+// Basic global variables
+let container, scene, camera, renderer;
+let orbitControls, pointerLockControls;
+let isWalking = false;
+let time = 0.17; // Start near golden hour sunset (0 = midnight, 0.25 = 6am, 0.5 = noon)
+let timePlaying = false;
+let lastTime = performance.now();
+const clock = new THREE.Clock();
+
+const dprMax = 2;
+const canvas = document.createElement('canvas');
+
+let mixers = [];
+
+let dayNightUniforms;
+
+let shipGroup, cityGroup, water, sunSphere;
+
+let departing = false; // Ship movement state
+let departureStartTime = 0;
+let departureDuration = 15000; // 15 seconds to maneuver out
+let shipInitialPosition, shipInitialRotation;
+
+let tug, pilotBoat, ferryGroup, sailboats = [];
+let seagulls = [];
+
+let passengerGroup, vehicleGroup;
+
+let mooringLines = [];
+
+let gangwayMeshes = [];
+
+let mooringLineCount = 6;
+
+let waterGeometry;
+
+let fogColorDay = new THREE.Color(0xcadff5);
+let fogColorNight = new THREE.Color(0x090b22);
+
+let twilightStart = 0.15; // early dawn / late dusk threshold
+let twilightEnd = 0.85;
+
+let departureHornPlaying = false;
+
+let audioContext, hornOsc1, hornOsc2, hornGain;
+
+let controlsInstructionTimeout = null;
+
+// To clamp devicePixelRatio for performance on high DPI
+function getClampedDPR() {
+  return Math.min(window.devicePixelRatio, dprMax);
+}
+
+// UI Elements
+const infoEl = document.getElementById('info');
+const hideUIbtn = document.getElementById('hideUI');
+const showUIbtn = document.getElementById('showUI');
+const camSelect = document.getElementById('camSelect');
+const timeRange = document.getElementById('timeRange');
+const timePlayPause = document.getElementById('timePlayPause');
+const departBtn = document.getElementById('departBtn');
+const returnBtn = document.getElementById('returnBtn');
+
+// Disable text selection on buttons while dragging
+[hideUIbtn, showUIbtn, camSelect, timeRange, timePlayPause, departBtn, returnBtn].forEach(el => {
+  el.addEventListener('mousedown', e => e.stopPropagation());
+});
+
+function showErrorAndHideScene(message) {
+  document.body.innerHTML = `<div style="color:#eee; background:#111; font-size:20px; width:100vw; height:100vh; display:flex; align-items:center; justify-content:center; text-align:center; padding:20px; box-sizing:border-box;">${message}</div>`;
+}
+
+if (!('WebGLRenderingContext' in window)) {
+  showErrorAndHideScene("WebGL is not supported or disabled in your browser. Please enable it or use a compatible browser.");
+  throw new Error("WebGL not supported");
+}
+
+try {
+  // Test WebGL availability
+  const testCanvas = document.createElement('canvas');
+  const gl = testCanvas.getContext('webgl2') || testCanvas.getContext('webgl') || testCanvas.getContext('experimental-webgl');
+  if (!gl) {
+    showErrorAndHideScene("WebGL is not supported or disabled in your browser. Please enable it or use a compatible browser.");
+    throw new Error("WebGL not supported");
+  }
+} catch (e) {
+  showErrorAndHideScene("WebGL is not supported or disabled in your browser. Please enable it or use a compatible browser.");
+  throw e;
+}
+
+// Setup three.js essentials
+function init() {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+
+  scene = new THREE.Scene();
+
+  // Fog changes with time of day
+  scene.fog = new THREE.Fog(fogColorDay.getHex(), 100, 7000);
+
+  // Camera default starting is "Miradouro" viewpoint - high Alfama hill
+  camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 1, 15000);
+  camera.position.set(-530, 270, -630);
+  camera.lookAt(50, 0, 160);
+
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setPixelRatio(getClampedDPR());
+  renderer.outputEncoding = THREE.sRGBEncoding;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+  container.appendChild(renderer.domElement);
+
+  // SKY
+  setupSky();
+
+  // WATER
+  setupWater();
+
+  // LIGHTS
+  setupLights();
+
+  // CITY
+  cityGroup = new THREE.Group();
+  scene.add(cityGroup);
+  generateLisbonCity();
+
+  // SHIP
+  shipGroup = new THREE.Group();
+  scene.add(shipGroup);
+  buildCruiseShip();
+
+  // PORT LIFE
+  passengerGroup = new THREE.Group();
+  scene.add(passengerGroup);
+  generatePassengers();
+
+  vehicleGroup = new THREE.Group();
+  scene.add(vehicleGroup);
+  generateVehicles();
+
+  generatePortBoats();
+
+  generateSeagulls();
+
+  setupMooringLines();
+
+  setupGangways();
+
+  setupControls();
+
+  window.addEventListener('resize', onWindowResize);
+
+  // Setup Audio context for horn
+  setupAudio();
+
+  animate();
+
+  // Show instructions for walk mode briefly at start
+  showWalkModeInstructions();
+}
+
+// --------- SKY ---------
+
+let sky, sun;
+let inclination = 0.49;  // adjusted dynamically by time slider
+let azimuth = 0.25;
+
+function setupSky() {
+  sky = new Sky();
+  sky.scale.setScalar(10000);
+  scene.add(sky);
+
+  sunSphere = new THREE.Mesh(
+    new THREE.SphereGeometry(100, 16, 8),
+    new THREE.MeshBasicMaterial({ color: 0xffffff })
+  );
+  sunSphere.visible = false;
+  scene.add(sunSphere);
+
+  updateSunPosition(time);
+}
+
+function updateSunPosition(daytime) {
+  // daytime: 0 to 1 where 0.25 = sunrise, 0.5 = noon, 0.75 = sunset
+  // Map to inclination for Sky shader
+  // We flip daylight cycle to have sun rise in east (azimuth ~0.25)
+  let angle = daytime * 2 * Math.PI; 
+  inclination = 0.49 + Math.sin(angle) * 0.48; // Range roughly 0 to 0.97 but clipped for max sun height
+
+  const theta = Math.PI * (inclination - 0.5);
+  const phi = 2 * Math.PI * (azimuth - 0.5);
+
+  sun = new THREE.Vector3();
+  sun.x = Math.cos(phi);
+  sun.y = Math.sin(theta);
+  sun.z = Math.sin(phi);
+
+  sky.material.uniforms['sunPosition'].value.copy(sun);
+  sunSphere.position.copy(sun).multiplyScalar(4000);
+  sunSphere.visible = daytime > 0.15 && daytime < 0.85;
+
+  // Update fog and ambient light color based on sun height and time
+  let sunY = sun.y;
+  if (sunY < -0.1) {
+    scene.fog.color.copy(fogColorNight);
+  } else {
+    scene.fog.color.copy(fogColorDay);
+  }
+}
+
+// --------- WATER ---------
+
+function setupWater() {
+  waterGeometry = new THREE.PlaneGeometry(16000, 12000, 256, 256);
+
+  water = new Water(waterGeometry, {
+    textureWidth: 512,
+    textureHeight: 512,
+    waterNormals: generateWaterNormalsTexture(),
+    alpha: 1.0,
+    sunDirection: new THREE.Vector3(),
+    sunColor: 0xffffff,
+    waterColor: 0x334466,
+    distortionScale: 3.5,
+    fog: scene.fog !== undefined
+  });
+  water.rotation.x = - Math.PI / 2;
+  water.position.y = 0;
+
+  scene.add(water);
+}
+
+function generateWaterNormalsTexture() {
+  // create a procedural water normal texture, using canvas
+  const size = 512;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+
+  // Fill with simple wave pattern of two overlapping sine waves
+  let imageData = ctx.createImageData(size, size);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      let i = (y*size + x)*4;
+      let nx = x / size * 2 * Math.PI * 4;
+      let ny = y / size * 2 * Math.PI * 4;
+      // Simple wave pattern 0.5..1 normal range simulated with RGB = (x-normal, y-normal, z-component)
+      let dx = Math.cos(nx) * 127 + 128;
+      let dy = Math.sin(ny) * 127 + 128;
+      imageData.data[i] = dx; // R
+      imageData.data[i+1] = dy; // G
+      imageData.data[i+2] = 255; // B
+      imageData.data[i+3] = 255; // A
+    }
+  }
+  ctx.putImageData(imageData, 0, 0);
+  let texture = new THREE.CanvasTexture(canvas);
+  texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+  return texture;
+}
+
+// --------- LIGHTING ---------
+
+let directionalLight, ambientLight;
+
+function setupLights() {
+  directionalLight = new THREE.DirectionalLight(0xfff0cc, 1);
+  directionalLight.position.set(1000, 2400, 1000);
+  directionalLight.castShadow = true;
+  directionalLight.shadow.mapSize.width = 4096;
+  directionalLight.shadow.mapSize.height = 4096;
+  directionalLight.shadow.camera.left = -3000;
+  directionalLight.shadow.camera.right = 3000;
+  directionalLight.shadow.camera.top = 3000;
+  directionalLight.shadow.camera.bottom = -3000;
+  directionalLight.shadow.camera.near = 1000;
+  directionalLight.shadow.camera.far = 7000;
+  scene.add(directionalLight);
+
+  ambientLight = new THREE.AmbientLight(0x726956, 0.35);
+  scene.add(ambientLight);
+
+  // Also a few point lights for evening city lighting will be added per object as needed
+}
+
+// --------- LISBON CITY ---------
+
+// Constants for city scaling and layout
+const ALFAMA_BASE_X = 0;
+const ALFAMA_BASE_Z = 350;
+const ALFAMA_HILL_HEIGHT = 150;
+const ALFAMA_ROWS = 22;
+const ALFAMA_COLS = 15;
+
+const TERMINAL_POS_X = 160;
+const TERMINAL_POS_Z = 280;
+
+const BELEM_POS_X = -600;
+const BELEM_POS_Z = 250;
+
+function generateLisbonCity() {
+  generateAlfamaHillside();
+  generateCastle();
+  generatePantheonAndCathedral();
+  generatePracaDoComercio();
+  generate25AprilBridgeAndCristoRei();
+  generateTramLine();
+  generateTerminal();
+}
+
+function generateAlfamaHillside() {
+  // Alfama hillside: dense houses stepping up hill, terracotta roofs, some tiles panels
+
+  // Houses roughly 3-5 floors (each floor ~3m), roof terracotta color varies slightly
+  const houseFloorHeight = 3.2;
+  const houseWidth = 12;
+  const houseDepth = 10;
+  const maxFloors = 5;
+
+  const colorsFacade = [
+    0xfff9e8, // pastel yellow-cream
+    0xf5f5f5, // white
+    0xf4d0c7, // pastel pink
+    0xc4d5f7, // pastel blue
+    0xcceaded, // pastel aqua
+  ];
+
+  // Generate narrow winding streets as gaps among houses
+  // Simple layout: stagger houses in steps upslope
+
+  // Used to help placement of tiled facades
+  const roofColorBase = new THREE.Color(0xb34f23); // terracotta
+
+  const group = new THREE.Group();
+  cityGroup.add(group);
+
+  for (let row=0; row < ALFAMA_ROWS; row++) {
+    const baseY = (row * (houseFloorHeight * 2));
+    const z = ALFAMA_BASE_Z + row * (houseDepth*0.6);
+    let colCountThisRow = ALFAMA_COLS - Math.floor(row/3); // taper slightly on hillside width
+
+    for (let col=0; col < colCountThisRow; col++) {
+      const floors = THREE.MathUtils.randInt(3, maxFloors);
+
+      const houseHeight = floors * houseFloorHeight + 2;
+      const x = ALFAMA_BASE_X + col * (houseWidth + 2) + (row%2)*6;
+
+      let facadeColorHex = colorsFacade[(col + row) % colorsFacade.length];
+      let roofColor = roofColorBase.clone().offsetHSL(0, 0, (Math.sin(col*0.7 + row*0.6)*0.07));
+      const roofColorHex = roofColor.getHex();
+
+      // Create building geometry - extrude simple box shape with slight bevels
+      const shape = new THREE.Shape();
+      shape.moveTo(0,0);
+      shape.lineTo(houseWidth, 0);
+      shape.lineTo(houseWidth, houseDepth);
+      shape.lineTo(0, houseDepth);
+      shape.lineTo(0,0);
+
+      // Extrude settings: height = houseHeight
+      const extrudeSettings = {
+        steps: 1,
+        depth: houseHeight,
+        bevelEnabled: true,
+        bevelThickness: 0.3,
+        bevelSize: 0.5,
+        bevelSegments: 2
+      };
+
+      const geometry = new THREE.ExtrudeGeometry(shape, extrudeSettings);
+      geometry.rotateX(-Math.PI/2);
+      geometry.translate(x, baseY, z);
+
+      // Facade texture with azulejos (tile) patterns on ~25% houses
+
+      let matIndex = (col + row) % 3; // mod 3 to vary bedding color slightly
+
+      let texture = createFacadeTexture(col, row);
+
+      const material = new THREE.MeshStandardMaterial({
+        map: texture,
+        roughness: 0.7,
+        metalness: 0.0,
+        color: new THREE.Color(facadeColorHex),
+        side: THREE.FrontSide
+      });
+
+      const building = new THREE.Mesh(geometry, material);
+      building.castShadow = true;
+      building.receiveShadow = true;
+      group.add(building);
+
+      // Add roof as sloped prism shaped terracotta (gabled roof)
+      const roofHeight = houseHeight * 0.3;
+      const roofGeometry = createGabledRoofGeometry(houseWidth, houseDepth, roofHeight);
+      roofGeometry.translate(x, baseY + houseHeight, z);
+      const roofMaterial = new THREE.MeshStandardMaterial({
+        color: roofColorHex,
+        roughness: 0.8,
+        metalness: 0.3
+      });
+      const roofMesh = new THREE.Mesh(roofGeometry, roofMaterial);
+      roofMesh.castShadow = true;
+      roofMesh.receiveShadow = false;
+      group.add(roofMesh);
+    }
+  }
+
+  group.position.y = 0;
+}
+
+function createFacadeTexture(col,row) {
+  // Procedural small tile azulejos texture for some facades (~25%)
+  // White with blue patterns with subtle variance
+
+  const size = 128;
+
+  let canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  let ctx = canvas.getContext('2d');
+
+  // Base color pastel blue or white depending on position, or just white mostly
+  let baseColor = (Math.random() < 0.25) ? '#e1f4ff' : '#fafafa';
+
+  // Fill base
+  ctx.fillStyle = baseColor;
+  ctx.fillRect(0, 0, size, size);
+
+  // Draw tile patterns if selected
+  if (baseColor === '#e1f4ff') {
+    ctx.strokeStyle = '#1560bd';
+    ctx.lineWidth = 2;
+    let tileSize = 16;
+
+    for (let y = 0; y < size; y += tileSize) {
+      for (let x = 0; x < size; x += tileSize) {
+        ctx.beginPath();
+        // Simple star-like pattern in tile
+        ctx.moveTo(x+tileSize*0.5, y+tileSize*0.1);
+        ctx.lineTo(x+tileSize*0.9, y+tileSize*0.5);
+        ctx.lineTo(x+tileSize*0.5, y+tileSize*0.9);
+        ctx.lineTo(x+tileSize*0.1, y+tileSize*0.5);
+        ctx.closePath();
+        ctx.stroke();
+      }
+    }
+  }
+
+  let texture = new THREE.CanvasTexture(canvas);
+  texture.wrapS = THREE.RepeatWrapping;
+  texture.wrapT = THREE.RepeatWrapping;
+  texture.repeat.set(1,1);
+  return texture;
+}
+
+function createGabledRoofGeometry(width, depth, height) {
+  let geometry = new THREE.BufferGeometry();
+
+  const vertices = new Float32Array([
+    0,0,0,
+    width,0,0,
+    width,0,depth,
+    0,0,depth,
+    width*0.5, height, depth*0.5
+  ]);
+  const indices = new Uint16Array([
+    0,1,4,
+    1,2,4,
+    2,3,4,
+    3,0,4,
+    3,2,1,
+    3,1,0
+  ]);
+  geometry.setAttribute('position', new THREE.BufferAttribute(vertices, 3));
+  geometry.setIndex(new THREE.BufferAttribute(indices, 1));
+  geometry.computeVertexNormals();
+
+  // Translate so bottom aligned at y=0
+  geometry.translate(0,0,0);
+
+  return geometry;
+}
+
+
+function generateCastle() {
+  // São Jorge castle on hilltop: walls and towers
+
+  const castleGroup = new THREE.Group();
+  cityGroup.add(castleGroup);
+
+  const castleX = ALFAMA_BASE_X + ALFAMA_COLS * 13;
+  const castleZ = ALFAMA_BASE_Z + ALFAMA_ROWS * (10*0.6) + 30;
+  const castleY = ALFAMA_HILL_HEIGHT + 30;
+
+  // Base platform (rocky hilltop)
+  const hillGeo = new THREE.CylinderGeometry(80, 250, 60, 24, 1, false);
+  const hillMat = new THREE.MeshStandardMaterial({ color: 0x655540, roughness: 1, metalness: 0 });
+  const hill = new THREE.Mesh(hillGeo, hillMat);
+  hill.position.set(castleX, castleY-30, castleZ);
+  hill.castShadow = true;
+  hill.receiveShadow = true;
+  castleGroup.add(hill);
+
+  // Castle walls - four sided perimeter with crenellations
+  const wallHeight = 40;
+  const wallThickness = 6;
+  const wallLength = 110;
+
+  const wallMat = new THREE.MeshStandardMaterial({ color: 0x999370, roughness: 0.7, metalness: 0.1 });
+
+  // Walls - four box shapes
+  const wallPositions = [
+    {x:castleX, y:castleY + wallHeight*0.5, z:castleZ - wallLength*0.5, sx: wallLength + wallThickness*2, sy: wallHeight, sz: wallThickness}, // front
+    {x:castleX, y:castleY + wallHeight*0.5, z:castleZ + wallLength*0.5, sx: wallLength + wallThickness*2, sy: wallHeight, sz: wallThickness}, // rear
+    {x:castleX - wallLength*0.5, y:castleY + wallHeight*0.5, z:castleZ, sx: wallThickness, sy: wallHeight, sz: wallLength}, // left
+    {x:castleX + wallLength*0.5, y:castleY + wallHeight*0.5, z:castleZ, sx: wallThickness, sy: wallHeight, sz: wallLength} // right
+  ];
+
+  for (const pos of wallPositions) {
+    const geo = new THREE.BoxGeometry(pos.sx, pos.sy, pos.sz);
+    const mesh = new THREE.Mesh(geo, wallMat);
+    mesh.position.set(pos.x, pos.y, pos.z);
+    mesh.castShadow = true; mesh.receiveShadow = true;
+    castleGroup.add(mesh);
+
+    // Add crenellations on top -  small boxes spaced evenly
+    const crenelSizeX = pos.sx > pos.sz ? 8 : 6;
+    const crenelSizeZ = pos.sz >= pos.sx ? 8 : 6;
+    const count = Math.floor((pos.sx > pos.sz ? pos.sx : pos.sz) / 10);
+
+    for(let i=0; i < count; i++) {
+      let crenelGeo = new THREE.BoxGeometry(crenelSizeX, 8, crenelSizeZ);
+      let crenel = new THREE.Mesh(crenelGeo, wallMat);
+      crenel.castShadow = true; crenel.receiveShadow = true;
+
+      if(pos.sx > pos.sz) {
+        // front or rear walls
+        crenel.position.set(
+          pos.x - pos.sx*0.5 + 5 + i*10,
+          pos.y + wallHeight*0.5 + 4,
+          pos.z
+        );
+      } else {
+        // left or right walls
+        crenel.position.set(
+          pos.x,
+          pos.y + wallHeight*0.5 + 4,
+          pos.z - pos.sz*0.5 + 5 + i*10
+        );
+      }
+      castleGroup.add(crenel);
+    }
+  }
+
+  // Towers at corners
+  const towerGeo = new THREE.CylinderGeometry(14, 18, 55, 16, 1, false);
+  const towerMat = new THREE.MeshStandardMaterial({ color: 0x7c7c57, roughness: 0.8, metalness: 0.1 });
+  const towerPositions = [
+    {x: castleX - wallLength*0.5, y: castleY + 55*0.5, z: castleZ - wallLength*0.5},
+    {x: castleX + wallLength*0.5, y: castleY + 55*0.5, z: castleZ - wallLength*0.5},
+    {x: castleX - wallLength*0.5, y: castleY + 55*0.5, z: castleZ + wallLength*0.5},
+    {x: castleX + wallLength*0.5, y: castleY + 55*0.5, z: castleZ + wallLength*0.5}
+  ];
+  for (const pos of towerPositions) {
+    const tower = new THREE.Mesh(towerGeo, towerMat);
+    tower.castShadow = true; tower.receiveShadow = true;
+    tower.position.set(pos.x, pos.y, pos.z);
+
+    // Roof cone
+    const coneGeo = new THREE.ConeGeometry(18, 18, 16);
+    const coneMat = new THREE.MeshStandardMaterial({ color: 0x7c5f4b, roughness: 0.9, metalness: 0.1 });
+    let cone = new THREE.Mesh(coneGeo, coneMat);
+    cone.position.set(0, 55*0.5 + 9, 0);
+    tower.add(cone);
+
+    castleGroup.add(tower);
+  }
+}
+
+function generatePantheonAndCathedral() {
+  // Generate National Pantheon: a dome building with white dome
+  const pantheonGroup = new THREE.Group();
+  cityGroup.add(pantheonGroup);
+
+  const baseX = TERMINAL_POS_X + 70;
+  const baseZ = TERMINAL_POS_Z - 25;
+  const baseY = 5;
+
+  // Dome
+  const domeGeo = new THREE.SphereGeometry(35, 32, 16, 0, Math.PI*2, 0, Math.PI/2);
+  const domeMat = new THREE.MeshStandardMaterial({ color: 0xf0f0f3, roughness: 0.8, metalness: 0.2 });
+  const dome = new THREE.Mesh(domeGeo, domeMat);
+  dome.position.set(baseX, baseY + 55, baseZ);
+  dome.castShadow = true; dome.receiveShadow = true;
+  pantheonGroup.add(dome);
+
+  // Drum cylinder under dome
+  const drumGeo = new THREE.CylinderGeometry(35, 35, 35, 40);
+  const drumMat = new THREE.MeshStandardMaterial({ color: 0xfafafc, roughness: 0.75, metalness: 0.3 });
+  const drum = new THREE.Mesh(drumGeo, drumMat);
+  drum.position.set(baseX, baseY + 35, baseZ);
+  drum.castShadow = true; drum.receiveShadow = true;
+  pantheonGroup.add(drum);
+
+  // Base colonnade cylinder with pillars
+  const colonnadeHeight = 15;
+  const colonnadeRadius = 38;
+  const baseGeo = new THREE.CylinderGeometry(colonnadeRadius, colonnadeRadius, colonnadeHeight, 40);
+  const baseMat = new THREE.MeshStandardMaterial({ color: 0xfafafc, roughness: 0.85, metalness: 0.1 });
+  const base = new THREE.Mesh(baseGeo, baseMat);
+  base.position.set(baseX, baseY + colonnadeHeight*0.5, baseZ);
+  base.castShadow = true; base.receiveShadow = true;
+  pantheonGroup.add(base);
+
+  // Twin towers of Sé Cathedral: simple tall twin rectangular towers with gothic peak roofs
+  const cathedralGroup = new THREE.Group();
+  cityGroup.add(cathedralGroup);
+
+  const catBaseX = baseX - 60;
+  const catBaseZ = baseZ + 25;
+  const catBaseY = baseY;
+
+  const towerHeight = 55;
+  const towerWidth = 17;
+  const towerDepth = 17;
+
+  const towerMatCathedral = new THREE.MeshStandardMaterial({ color: 0xdddade, roughness: 0.9, metalness: 0.05 });
+
+  for (let i = -1; i <= 1; i += 2) {
+    const towerGeo = new THREE.BoxGeometry(towerWidth, towerHeight, towerDepth);
+    const tower = new THREE.Mesh(towerGeo, towerMatCathedral);
+    tower.position.set(catBaseX + i*(towerWidth + 8), catBaseY + towerHeight*0.5, catBaseZ);
+    tower.castShadow = true; tower.receiveShadow = true;
+
+    // Pointed roof (simple cone)
+    const roofGeo = new THREE.ConeGeometry(towerWidth*0.8, 20, 6);
+    const roofMat = new THREE.MeshStandardMaterial({ color: 0xbbbccb, roughness: 0.8, metalness: 0.1 });
+    const roof = new THREE.Mesh(roofGeo, roofMat);
+    roof.position.set(0, towerHeight*0.5 + 10, 0);
+    tower.add(roof);
+
+    cathedralGroup.add(tower);
+  }
+}
+
+function generatePracaDoComercio() {
+  // Praça do Comércio: yellow waterfront square with arcades and triumphal arch
+  
+  const pdcGroup = new THREE.Group();
+  cityGroup.add(pdcGroup);
+
+  const baseX = ALFAMA_BASE_X - 250;
+  const baseZ = ALFAMA_BASE_Z - 60;
+  const baseY = 0;
+
+  // Ground plane
+  const groundGeometry = new THREE.PlaneGeometry(210, 150);
+  const groundMaterial = new THREE.MeshStandardMaterial({ color: 0xffe88c, roughness: 1, metalness: 0 });
+  const ground = new THREE.Mesh(groundGeometry, groundMaterial);
+  ground.rotation.x = -Math.PI/2;
+  ground.position.set(baseX, baseY + 0.1, baseZ);
+  ground.receiveShadow = true;
+  pdcGroup.add(ground);
+
+  // Arcades on 3 sides - extruded arches with openings
+
+  const arcadeBaseHeight = 18;
+  const arcadeDepth = 26;
+  const arcadeWidth = 160;
+
+  const arcadeMat = new THREE.MeshStandardMaterial({ color: 0xf1d85a, roughness: 0.9, metalness: 0.1 });
+
+  // Simple arcade wall with repeated arch holes
+
+  function createArcadeWall(width, height, depth, archCount) {
+    // Walls with arch holes spaced evenly
+    const archRadius = 4;
+    const archHeight = 12;
+    const spacing = width / archCount;
+
+    // Outer box - extrude shape
+    const shape = new THREE.Shape();
+    shape.moveTo(0,0);
+    shape.lineTo(width, 0);
+    shape.lineTo(width, height);
+    shape.lineTo(0, height);
+    shape.lineTo(0, 0);
+
+    // Subtract arches
+    for (let i=0; i < archCount; i++) {
+      const cx = i*spacing + spacing*0.5;
+      const cy = archHeight;
+      const arch = new THREE.Path();
+      arch.absarc(cx, cy, archRadius, Math.PI, 0, false);
+      arch.lineTo(cx+archRadius, 0);
+      arch.lineTo(cx - archRadius, 0);
+      arch.closePath();
+      shape.holes.push(arch);
+    }
+
+    const extrudeSettings = {
+      depth: depth,
+      bevelEnabled: false
+    };
+
+    let geo = new THREE.ExtrudeGeometry(shape, extrudeSettings);
+
+    geo.rotateX(-Math.PI/2);
+    geo.translate(0,arcadeBaseHeight,0);
+
+    return geo;
+  }
+
+  // Front arcade: along X axis
+  const frontArcadeGeo = createArcadeWall(arcadeWidth, arcadeBaseHeight, arcadeDepth, 12);
+  const frontArcade = new THREE.Mesh(frontArcadeGeo, arcadeMat);
+  frontArcade.position.set(baseX - arcadeWidth*0.5, baseY, baseZ + arcadeDepth*0.5);
+  frontArcade.castShadow = true; frontArcade.receiveShadow = true;
+  pdcGroup.add(frontArcade);
+
+  // Left arcade
+  const leftArcadeGeo = createArcadeWall(arcadeDepth, arcadeBaseHeight, arcadeWidth, 7);
+  const leftArcade = new THREE.Mesh(leftArcadeGeo, arcadeMat);
+  leftArcade.position.set(baseX - arcadeWidth, baseY, baseZ);
+  leftArcade.rotation.y = Math.PI / 2;
+  leftArcade.castShadow = true; leftArcade.receiveShadow = true;
+  pdcGroup.add(leftArcade);
+
+  // Right arcade
+  const rightArcadeGeo = createArcadeWall(arcadeDepth, arcadeBaseHeight, arcadeWidth, 7);
+  const rightArcade = new THREE.Mesh(rightArcadeGeo, arcadeMat);
+  rightArcade.position.set(baseX, baseY, baseZ - arcadeWidth*0.5);
+  rightArcade.rotation.y = Math.PI / 2;
+  rightArcade.castShadow = true; rightArcade.receiveShadow = true;
+  pdcGroup.add(rightArcade);
+
+  // Triumphal arch in center of front arcade
+  const archGroup = new THREE.Group();
+  pdcGroup.add(archGroup);
+  archGroup.position.set(baseX, baseY + 0.1, baseZ + arcadeDepth + 4);
+
+  // Base block
+  const baseBlockGeo = new THREE.BoxGeometry(12, 26, 9);
+  const baseBlockMat = new THREE.MeshStandardMaterial({ color: 0xf1d85a, roughness: 0.8, metalness: 0.05 });
+  const baseBlock = new THREE.Mesh(baseBlockGeo, baseBlockMat);
+  baseBlock.castShadow = true; baseBlock.receiveShadow = true;
+
+  // Left pier
+  baseBlock.position.set(-9, 13, 0);
+  archGroup.add(baseBlock);
+
+  // Right pier
+  const baseBlock2 = baseBlock.clone();
+  baseBlock2.position.set(9, 13, 0);
+  archGroup.add(baseBlock2);
+
+  // Arch opening
+  const archShape = new THREE.Shape();
+  archShape.moveTo(-6, 0);
+  archShape.lineTo(6, 0);
+  archShape.lineTo(6, 22);
+  archShape.absarc(0,22,6,0,Math.PI,true);
+  archShape.lineTo(-6, 0);
+
+  const extrudeSettings = {
+    depth: 8,
+    bevelEnabled: false
+  };
+
+  const archGeo = new THREE.ExtrudeGeometry(archShape, extrudeSettings);
+  const arch = new THREE.Mesh(archGeo, baseBlockMat);
+  arch.position.set(0, 4, 0);
+  arch.castShadow = true; arch.receiveShadow = true;
+  archGroup.add(arch);
+
+  // Upper pediment
+  const pedimentGeo = new THREE.ConeGeometry(15, 18, 3);
+  const pedimentMat = new THREE.MeshStandardMaterial({ color: 0xffeeaa, roughness: 0.9, metalness: 0.05 });
+  const pediment = new THREE.Mesh(pedimentGeo, pedimentMat);
+  pediment.position.set(0, 46, 4);
+  pediment.rotation.y = Math.PI/3;
+  pediment.castShadow = true; pediment.receiveShadow = true;
+  archGroup.add(pediment);
+}
+
+function generate25AprilBridgeAndCristoRei() {
+  // The large red 25 de Abril suspension bridge crossing Tagus river to west + Cristo Rei statue on south shore
+
+  const bridgeGroup = new THREE.Group();
+  cityGroup.add(bridgeGroup);
+
+  // Bridge proportions simplified and compressed for scene scale
+
+  const bridgeLength = 2000;
+  const bridgeHeight = 190; // towers
+  const deckHeight = 70;
+
+  const towerWidth = 25;
+  const towerDepth = 12;
+
+  const bridgeX = ALFAMA_BASE_X - 640;
+  const bridgeZ = ALFAMA_BASE_Z + 250;
+
+  // Towers - tall truss simplified as box with cutout arches and rigging cables (line segments)
+
+  const towerMat = new THREE.MeshStandardMaterial({ color: 0xaa2222, roughness: 0.8, metalness: 0.3 });
+  const towerGeo = new THREE.BoxGeometry(towerWidth, bridgeHeight, towerDepth);
+  const tower1 = new THREE.Mesh(towerGeo, towerMat);
+  tower1.position.set(bridgeX, bridgeHeight*0.5 + 5, bridgeZ);
+  tower1.castShadow = true; tower1.receiveShadow = true;
+  bridgeGroup.add(tower1);
+
+  const tower2 = tower1.clone();
+  tower2.position.set(bridgeX + bridgeLength, bridgeHeight*0.5 + 5, bridgeZ);
+  bridgeGroup.add(tower2);
+
+  // Deck structure: long red box spanning towers with cables as lines
+
+  const deckMat = new THREE.MeshStandardMaterial({ color: 0xcc3333, roughness: 0.7, metalness: 0.5 });
+  const deckGeo = new THREE.BoxGeometry(bridgeLength + 50, 6, 40);
+  const deck = new THREE.Mesh(deckGeo, deckMat);
+  deck.position.set(bridgeX + bridgeLength*0.5, deckHeight + 8, bridgeZ);
+  deck.castShadow = true; deck.receiveShadow = true;
+  bridgeGroup.add(deck);
+
+  // Suspension cables - simple curved line geometry
+  const cableMaterial = new THREE.LineBasicMaterial({ color: 0xcc2222, linewidth: 2 });
+
+  // Main cables curve from top of towers to deck center
+  const cableCurve1 = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(bridgeX, bridgeHeight + 5, bridgeZ - towerDepth*0.5),
+    new THREE.Vector3(bridgeX + bridgeLength*0.33, deckHeight + 20, bridgeZ - towerDepth*0.5),
+    new THREE.Vector3(bridgeX + bridgeLength*0.66, deckHeight + 20, bridgeZ - towerDepth*0.5),
+    new THREE.Vector3(bridgeX + bridgeLength, bridgeHeight + 5, bridgeZ - towerDepth*0.5)
+  ]);
+  const cablePoints1 = cableCurve1.getPoints(50);
+  const cableGeometry1 = new THREE.BufferGeometry().setFromPoints(cablePoints1);
+  const cableLine1 = new THREE.Line(cableGeometry1, cableMaterial);
+  bridgeGroup.add(cableLine1);
+
+  const cableCurve2 = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(bridgeX, bridgeHeight + 5, bridgeZ + towerDepth*0.5),
+    new THREE.Vector3(bridgeX + bridgeLength*0.33, deckHeight + 20, bridgeZ + towerDepth*0.5),
+    new THREE.Vector3(bridgeX + bridgeLength*0.66, deckHeight + 20, bridgeZ + towerDepth*0.5),
+    new THREE.Vector3(bridgeX + bridgeLength, bridgeHeight + 5, bridgeZ + towerDepth*0.5)
+  ]);
+  const cablePoints2 = cableCurve2.getPoints(50);
+  const cableGeometry2 = new THREE.BufferGeometry().setFromPoints(cablePoints2);
+  const cableLine2 = new THREE.Line(cableGeometry2, cableMaterial);
+  bridgeGroup.add(cableLine2);
+
+  // Cristo Rei statue on south bank: pedestal + statue (simplified figure)
+
+  const statueGroup = new THREE.Group();
+  cityGroup.add(statueGroup);
+
+  const pedestalHeight = 100;
+  const statueHeight = 60;
+
+  const pedestalGeo = new THREE.BoxGeometry(25, pedestalHeight, 25);
+  const pedestalMat = new THREE.MeshStandardMaterial({ color: 0xe3e1d3, roughness: 0.85, metalness: 0.05 });
+  const pedestal = new THREE.Mesh(pedestalGeo, pedestalMat);
+  pedestal.position.set(bridgeX + bridgeLength*0.5, pedestalHeight*0.5, bridgeZ + 380);
+  pedestal.castShadow = true; pedestal.receiveShadow = true;
+  statueGroup.add(pedestal);
+
+  // Simplified figure: vertical low-poly humanoid shape
+  const figureGeo = new THREE.CylinderGeometry(8, 12, statueHeight, 8);
+  const figureMat = new THREE.MeshStandardMaterial({ color: 0xdedede, roughness: 0.9, metalness: 0.3 });
+  const figure = new THREE.Mesh(figureGeo, figureMat);
+  figure.position.set(pedestal.position.x, pedestalHeight + statueHeight*0.5, pedestal.position.z);
+  figure.castShadow = true; figure.receiveShadow = true;
+  statueGroup.add(figure);
+}
+
+function generateTramLine() {
+  // Yellow tram mimicing Number 28, climbing street - narrow tram shape with pantograph and windows
+  // Tram on curve path climbing hill between Alfama houses
+
+  const tramGroup = new THREE.Group();
+  cityGroup.add(tramGroup);
+
+  const tramLength = 25;
+  const tramWidth = 10;
+  const tramHeight = 12;
+
+  // Tram shape basic box with curved corners on front/back
+  const tramGeo = new THREE.BoxGeometry(tramLength, tramHeight, tramWidth, 12, 1, 1);
+  // Rounded corners on Z axis front and back by modifying vertices
+  const posAttr = tramGeo.attributes.position;
+  for (let i = 0; i < posAttr.count; i++) {
+      let x = posAttr.getX(i);
+      let y = posAttr.getY(i);
+      let z = posAttr.getZ(i);
+
+      if (x > tramLength/2 - 4) {
+        // front curve
+        const factor = Math.cos((z/(tramWidth/2))*Math.PI/2) * 4;
+        posAttr.setZ(i, THREE.MathUtils.clamp(z, -tramWidth/2, tramWidth/2) * Math.sin((x-(tramLength/2 - 4))/4 * Math.PI/2));
+      }
+      if (x < -tramLength/2 + 4) {
+        // back curve
+        posAttr.setZ(i, THREE.MathUtils.clamp(z, -tramWidth/2, tramWidth/2) * Math.sin((-(x + tramLength/2 - 4))/4 * Math.PI/2));
+      }
+  }
+  tramGeo.computeVertexNormals();
+
+  const tramMat = new THREE.MeshStandardMaterial({ color: 0xffdb3a, emissive: 0x222200, roughness: 0.5, metalness: 0.8 });
+  const tram = new THREE.Mesh(tramGeo, tramMat);
+  tram.castShadow = true; tram.receiveShadow = true;
+
+  // Windows as black rectangles on sides - fake by colored bands
+
+  const windowMat = new THREE.MeshStandardMaterial({ color: 0x1a1a1a, roughness: 0.25, metalness: 0.7 });
+
+  const windowsGeoL = new THREE.BoxGeometry(tramLength*0.85, tramHeight*0.5, 0.1);
+  const windowsL = new THREE.Mesh(windowsGeoL, windowMat);
+  windowsL.position.set(0, tramHeight*0.25, tramWidth*0.5 + 0.1);
+  tram.add(windowsL);
+
+  const windowsGeoR = new THREE.BoxGeometry(tramLength*0.85, tramHeight*0.5, 0.1);
+  const windowsR = new THREE.Mesh(windowsGeoR, windowMat);
+  windowsR.position.set(0, tramHeight*0.25, -tramWidth*0.5 - 0.1);
+  tram.add(windowsR);
+
+  // Pantograph on roof (simple frame)
+  const pantographGeo = new THREE.TorusGeometry(2, 0.15, 8, 16);
+  const pantographMat = new THREE.MeshStandardMaterial({ color: 0x666666, roughness: 0.7, metalness: 0.5 });
+  const pantograph = new THREE.Mesh(pantographGeo, pantographMat);
+  pantograph.rotation.x = Math.PI/2;
+  pantograph.position.set(0, tramHeight - 1, 0);
+  tram.add(pantograph);
+
+  tramGroup.add(tram);
+
+  // Move tram on a spline up a narrow street
+  const curvePoints = [];
+  // Create winding uphill curve roughly following Alfama hillside streets
+  curvePoints.push(new THREE.Vector3(ALFAMA_BASE_X + 40, 1, ALFAMA_BASE_Z + 230));
+  curvePoints.push(new THREE.Vector3(ALFAMA_BASE_X + 80, 10, ALFAMA_BASE_Z + 270));
+  curvePoints.push(new THREE.Vector3(ALFAMA_BASE_X + 130, 22, ALFAMA_BASE_Z + 300));
+  curvePoints.push(new THREE.Vector3(ALFAMA_BASE_X + 190, 35, ALFAMA_BASE_Z + 310));
+  curvePoints.push(new THREE.Vector3(ALFAMA_BASE_X + 220, 42, ALFAMA_BASE_Z + 335));
+
+  // Spline curve
+  const tramSpline = new THREE.CatmullRomCurve3(curvePoints);
+
+  tram.userData.spline = tramSpline;
+  tram.userData.timeOffset = Math.random() * 10000;
+
+  mixers.push({
+    object: tram,
+    update: (obj, dt) => {
+      const t = ((performance.now() + obj.userData.timeOffset) % 14000) / 14000;
+      const pos = obj.userData.spline.getPoint(t);
+      const tangent = obj.userData.spline.getTangent(t).normalize();
+
+      obj.position.copy(pos);
+
+      // Orientation along tangent
+      const angle = Math.atan2(tangent.z, tangent.x);
+      obj.rotation.y = -angle + Math.PI/2;
+    }
+  });
+}
+
+function generateTerminal() {
+  // Cruise terminal building near the ship - simple flat structure with glass facade
+
+  const terminalGroup = new THREE.Group();
+  cityGroup.add(terminalGroup);
+
+  const terminalX = TERMINAL_POS_X + 195;
+  const terminalZ = TERMINAL_POS_Z + 60;
+  const terminalY = 0;
+
+  // Base building block
+  const baseGeo = new THREE.BoxGeometry(130, 16, 50);
+  const baseMat = new THREE.MeshStandardMaterial({ color: 0xefefe8, roughness: 0.3, metalness: 0.5 });
+  const building = new THREE.Mesh(baseGeo, baseMat);
+  building.position.set(terminalX, terminalY + 10, terminalZ);
+  building.castShadow = true; building.receiveShadow = true;
+  terminalGroup.add(building);
+
+  // Glass facade front
+  const glassGeo = new THREE.PlaneGeometry(130, 16);
+  const glassMat = new THREE.MeshPhysicalMaterial({
+    color: 0x77aaff,
+    transmission: 0.85,
+    roughness: 0.1,
+    metalness: 0.1,
+    clearcoat: 1,
+    clearcoatRoughness: 0,
+    opacity: 0.7,
+    transparent: true,
+    side: THREE.DoubleSide
+  });
+  const glassFront = new THREE.Mesh(glassGeo, glassMat);
+  glassFront.position.set(terminalX, terminalY + 10, terminalZ - 25);
+  glassFront.receiveShadow = true;
+  glassFront.castShadow = false;
+  terminalGroup.add(glassFront);
+
+  // Roof lights pillars (simulate lighting poles)
+  let pillarGeometry = new THREE.CylinderGeometry(0.4, 0.5, 12, 8);
+  let pillarMaterial = new THREE.MeshStandardMaterial({ color: 0x888888, roughness: 0.9, metalness: 0.3 });
+
+  for (let i = 0; i < 8; i++) {
+    let pillar = new THREE.Mesh(pillarGeometry, pillarMaterial);
+    pillar.position.set(terminalX - 60 + i * 18, terminalY + 16, terminalZ - 22);
+    pillar.castShadow = true;
+    terminalGroup.add(pillar);
+  }
+}
+
+// --------- CRUISE SHIP ---------
+
+const SHIP_LENGTH = 300;
+const SHIP_WIDTH = 38;
+const SHIP_HEIGHT = 90;
+const SHIP_DECKS = 18;
+
+const waterlineColor = new THREE.Color(0x003366);
+const bootTopColor = new THREE.Color(0xeeeeee);
+
+function buildCruiseShip() {
+  // Group all ship parts under shipGroup for easier movement
+
+  const shipX = TERMINAL_POS_X + 250;
+  const shipZ = TERMINAL_POS_Z + 60;
+  const shipY = 0;
+
+  // Hull below waterline (bulbous bow, raked bow, shaped stern)
+  const hull = buildShipHull();
+  hull.position.set(shipX, shipY, shipZ);
+  shipGroup.add(hull);
+
+  // Superstructure with decks: balcony cabins, bridge, funnels, lifeboats
+
+  const superstructure = buildSuperstructure();
+  superstructure.position.set(shipX, shipY + 8, shipZ);
+  shipGroup.add(superstructure);
+
+  // Pool deck on top
+  const poolDeck = buildPoolDeck();
+  poolDeck.position.set(shipX, shipY + SHIP_HEIGHT - 18, shipZ);
+  shipGroup.add(poolDeck);
+
+  // Mooring lines (rope cylinders) to terminal bollards
+  createMooringLines(shipX, shipZ);
+
+  // Gangways connecting ship to terminal
+  createGangways(shipX, shipZ);
+
+  // Save initial position and rotation for departure animation
+  shipInitialPosition = shipGroup.position.clone();
+  shipInitialRotation = shipGroup.rotation.y;
+
+  // Lighting for ship windows/spotlights to be updated dynamically later with day/night cycle
+}
+
+function buildShipHull() {
+  // Hull is complex: sculpted hull with raked bow, bulbous bow below waterline and shaped stern.
+
+  // Hull profile curve (side view) approximate with bezier curves
+  const profilePoints = [
+    new THREE.Vector2(0, 0),         // stern bottom
+    new THREE.Vector2(0, 12),        // hull rises
+    new THREE.Vector2(15, 22),       // stern angled, deck line
+    new THREE.Vector2(280, 24),      // bow deck
+    new THREE.Vector2(300, 5),       // bow bottom raked
+  ];
+
+  // Hull thickness function (width half) increases toward midship and decreases at bow
+  function hullHalfWidth(x) {
+    if (x < 80) return 18;
+    if (x < 200) return 19 + (x - 80) * 0.07;
+    return 30 - (x - 200) * 0.3; 
+  }
+
+  // Using LatheGeometry, rotate profile around y-axis for hull shape
+  const hullPoints = [];
+  // profilePoints is 2D (x,y) profile along ship length (x axis)
+  // Lathe expects points in YZ plane, so we remap below
+
+  // We'll build hull shape in XY plane with broader half-width at x for lathe on Y axis
+
+  const lathePoints = [];
+  for(let i = 0; i < 100; i++) {
+    const t = i / 99 * 300;
+    // Interpolate height
+    let y = THREE.MathUtils.lerp(0, 24, Math.min(t / 280,1));
+    if (t > 280) y = THREE.MathUtils.lerp(24, 5, (t - 280) / 20);
+
+    // Hull half width - scaled by profile along y:
+    let hw = hullHalfWidth(t);
+
+    lathePoints.push(new THREE.Vector2(hw, y));
+  }
+
+  // For bulbous bow under waterline - small hemisphere added and merged
+  const latheGeo = new THREE.LatheGeometry(lathePoints, 64);
+
+  // Cut below waterline at y=0 and add slight lower bulbous bow below y=0
+
+  // We invert Y and Z because in lathe y is vertical, but we want hull long axis X, so we reorient later
+
+  // Rotate lathe to align hull axis with X axis
+  latheGeo.rotateY(Math.PI / 2);
+
+  // Bulbous bow lower hemisphere
+  const bulbGeo = new THREE.SphereGeometry(6, 16, 8, 0, Math.PI*2, 0, Math.PI / 2);
+  bulbGeo.translate(300 - 6, 0, 0);
+
+  // Merge bulb into hull geometry
+  latheGeo.merge(bulbGeo);
+
+  latheGeo.computeVertexNormals();
+
+  // Hull material with waterline and boot-top colors: boot-top band around the hull near upper part
+
+  const hullMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.75,
+    metalness: 0.25
+  }); 
+
+  const hullMesh = new THREE.Mesh(latheGeo, hullMat);
+  hullMesh.castShadow = true;
+  hullMesh.receiveShadow = true;
+
+  // Paint hull with waterline blue and boot-top light colors separately with custom vertex colors
+
+  // For simplicity apply two materials with hull cut into two parts by Y coordinate - but we keep single mesh for perf
+
+  // Instead, simulate with a vertical gradient map on material using vertex colors
+
+  const colors = [];
+  for(let i=0; i < latheGeo.attributes.position.count; i++) {
+    const pos = new THREE.Vector3().fromBufferAttribute(latheGeo.attributes.position, i);
+    // pos.x is long ship axis, pos.y is vertical in lathe coords
+    // We want vertical grad color by pos.y
+
+    if (pos.y > 3 && pos.y < 11) {
+      // boot-top band color
+      colors.push(bootTopColor.r, bootTopColor.g, bootTopColor.b);
+    } else if (pos.y <= 3) {
+      // waterline color
+      colors.push(waterlineColor.r, waterlineColor.g, waterlineColor.b);
+    } else {
+      // default white
+      colors.push(1,1,1);
+    }
+  }
+  latheGeo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+
+  hullMat.vertexColors = true;
+  hullMat.onBeforeCompile = shader => {
+    shader.vertexShader = shader.vertexShader.replace(
+      '#include <common>',
+      `#include <common>
+       varying vec3 vColor;`
+    ).replace(
+      '#include <color_vertex>',
+      `#include <color_vertex>
+       vColor = color;`
+    );
+
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <common>',
+      `#include <common>
+       varying vec3 vColor;`
+    ).replace(
+      'vec4 diffuseColor = vec4( diffuse, opacity );',
+      'vec4 diffuseColor = vec4(vColor, opacity);'
+    );
+  };
+
+  // Anchors in hawse pockets built on sides near bow
+
+  const anchorGroup = new THREE.Group();
+
+  // Hawse pockets (curved openings)
+  const hawsePocketGeo = new THREE.CylinderGeometry(6, 6, 2, 20, 4, true);
+  hawsePocketGeo.rotateZ(Math.PI / 2);
+
+  const hawseMat = new THREE.MeshStandardMaterial({ color: 0x222222, roughness: 0.9, metalness: 0.6 });
+
+  const hawseLeft = new THREE.Mesh(hawsePocketGeo, hawseMat);
+  hawseLeft.position.set(296, 5, 14);
+  hawseLeft.castShadow = false; hawseLeft.receiveShadow = false;
+
+  const hawseRight = hawseLeft.clone();
+  hawseRight.position.set(296, 5, -14);
+
+  anchorGroup.add(hawseLeft);
+  anchorGroup.add(hawseRight);
+
+  // Anchor shape - simple fluked anchor shape made from extruded geometry
+
+  const anchorShape = new THREE.Shape();
+  anchorShape.moveTo(0, 0);
+  anchorShape.lineTo(1.4, 0);
+  anchorShape.lineTo(1.4, -1.2);
+  anchorShape.lineTo(1.75, -1.5);
+  anchorShape.lineTo(1.4, -1.8);
+  anchorShape.lineTo(1.4, -3);
+  anchorShape.lineTo(0.6, -3);
+  anchorShape.lineTo(0.6, -1.8);
+  anchorShape.lineTo(0.25, -1.5);
+  anchorShape.lineTo(0.6, -1.2);
+  anchorShape.lineTo(0.6, 0);
+  anchorShape.closePath();
+
+  const anchorExtrudeSettings = { steps:1, depth: 0.5, bevelEnabled: true, bevelThickness: 0.05, bevelSize: 0.05, bevelSegments: 1 };
+  const anchorGeometry = new THREE.ExtrudeGeometry(anchorShape, anchorExtrudeSettings);
+
+  const anchorMat = new THREE.MeshStandardMaterial({ color: 0x333333, roughness: 0.85, metalness: 0.9 });
+  const anchorLeft = new THREE.Mesh(anchorGeometry, anchorMat);
+  anchorLeft.rotation.set(0, Math.PI/2, 0);
+  anchorLeft.scale.set(4,4,4);
+  anchorLeft.position.set(295, 2, 17);
+  anchorLeft.castShadow = true; anchorLeft.receiveShadow = true;
+
+  const anchorRight = anchorLeft.clone();
+  anchorRight.position.set(295, 2, -18);
+
+  anchorGroup.add(anchorLeft);
+  anchorGroup.add(anchorRight);
+
+  hullMesh.add(anchorGroup);
+
+  // Text "CRUISE" on bow and stern (raised extruded text)
+
+  // We'll simulate by a small raised plate with letters carved by basic shape around bow tip (x=300) and stern (x=0)
+
+  // Because external fonts are forbidden, we'll simulate letter shapes by simple shapes for letters C R U I S E (monospaced)
+
+  function makeLetterShape(letter) {
+    const size = 4;
+    const height = 6;
+
+    const shape = new THREE.Shape();
+    switch (letter) {
+      case 'C':
+        shape.absarc(size*0.6, size*0.7, size*0.7, 0.5 * Math.PI, 1.5 * Math.PI, true);
+        break;
+      case 'R':
+        shape.moveTo(0, 0);
+        shape.lineTo(0, height);
+        shape.lineTo(size*0.7, height);
+        shape.quadraticCurveTo(size*1.2, height * 0.7, size*0.7, height * 0.4);
+        shape.lineTo(0, height * 0.4);
+        shape.lineTo(size*0.8, 0);
+        break;
+      case 'U':
+        shape.moveTo(0, height);
+        shape.lineTo(0, 2);
+        shape.quadraticCurveTo(size*0.5, 0, size, 2);
+        shape.lineTo(size, height);
+        break;
+      case 'I':
+        shape.moveTo(size * 0.4, 0);
+        shape.lineTo(size * 0.6, 0);
+        shape.lineTo(size * 0.6, height);
+        shape.lineTo(size * 0.4, height);
+        break;
+      case 'S':
+        shape.moveTo(0, height * 0.8);
+        shape.quadraticCurveTo(size*0.7, height, size, height * 0.7);
+        shape.quadraticCurveTo(size*0.3, height*0.5, size, height*0.3);
+        shape.quadraticCurveTo(size*0, 0, size*0.7, 0);
+        shape.lineTo(0, height*0.2);
+        break;
+      case 'E':
+        shape.moveTo(size, height);
+        shape.lineTo(0, height);
+        shape.lineTo(0, 0);
+        shape.lineTo(size, 0);
+        shape.moveTo(0, height * 0.5);
+        shape.lineTo(size*0.7, height * 0.5);
+        break;
+      default:
+        shape.moveTo(0,0);
+        shape.lineTo(4,0);
+        shape.lineTo(4,6);
+        shape.lineTo(0,6);
+    }
+    return shape;
+  }
+
+  function buildWord(word) {
+    const letterSpacing = 8;
+
+    const group = new THREE.Group();
+
+    for(let i=0; i < word.length; i++) {
+      const letterShape = makeLetterShape(word[i]);
+      const extrudeSettings = { depth: 0.6, bevelEnabled: false };
+      const letterGeo = new THREE.ExtrudeGeometry(letterShape, extrudeSettings);
+      letterGeo.computeBoundingBox();
+      // Center each letter at bottom left
+      const xShift = -letterGeo.boundingBox.min.x;
+      const yShift = -letterGeo.boundingBox.min.y;
+
+      letterGeo.translate(xShift, yShift, 0);
+
+      const mat = new THREE.MeshStandardMaterial({ color: 0x222222, roughness: 0.85, metalness: 0.75 });
+      const mesh = new THREE.Mesh(letterGeo, mat);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+
+      mesh.position.set(i * letterSpacing, 0, 0);
+      group.add(mesh);
+    }
+
+    return group;
+  }
+
+  // Bow text "CRUISE"
+  const bowText = buildWord("CRUISE");
+  bowText.scale.set(0.8, 0.8, 0.8);
+  bowText.rotation.x = -Math.PI / 2;
+  bowText.position.set(300 - 12, 10, 6);
+  hullMesh.add(bowText);
+
+  // Stern text "CRUISE"
+  const sternText = buildWord("CRUISE");
+  sternText.scale.set(0.8, 0.8, 0.8);
+  sternText.rotation.x = -Math.PI / 2;
+  sternText.position.set(5, 10, 6);
+  hullMesh.add(sternText);
+
+  return hullMesh;
+}
+
+function buildSuperstructure() {
+  // Build decks with balcony cabins, bridge, bridge wings, radar mast, funnels, lifeboats and tenders
+
+  const group = new THREE.Group();
+
+  // Main box-like superstructure with windows and balcony stripes
+
+  const deckHeight = 4.1;
+  const decksNum = SHIP_DECKS;
+
+  const superstructureLength = SHIP_LENGTH * 0.75;
+  const superstructureWidth = SHIP_WIDTH * 0.85;
+  const superstructureBaseHeight = 8;
+
+  const basementY = 0;
+
+  // Cabin rows with balcony strips on left/right sides
+
+  for (let d = 0; d < decksNum; d++) {
+    const y = basementY + deckHeight * d;
+
+    // Deck outer box approx
+
+    // Create balcony strip geometry (very thin extruded rectangles) on both sides of hull
+
+    // Balcony box (deck floor)
+    const deckFloorGeo = new THREE.BoxGeometry(superstructureLength, 0.5, superstructureWidth * 0.96);
+    const deckFloorMat = new THREE.MeshStandardMaterial({
+      color: 0xf4f4f4,
+      roughness: 0.72,
+      metalness: 0.1
+    });
+
+    let deckFloor = new THREE.Mesh(deckFloorGeo, deckFloorMat);
+    deckFloor.position.y = y + 0.25;
+    deckFloor.castShadow = true;
+    deckFloor.receiveShadow = true;
+    group.add(deckFloor);
+
+    // Balcony cabins as rows
+    const balconyColorFront = new THREE.Color(0xeeeeee);
+    const balconyColorGlass = new THREE.Color(0x7fb0c0);
+
+    const balconyHeight = deckHeight * 0.8;
+    const cabinWidth = 5;
+    const cabinCount = Math.floor(superstructureLength / cabinWidth) - 1;
+
+    // Cabin base geometry: box for cabin behind balconies
+    const cabinGeo = new THREE.BoxGeometry(cabinWidth * 0.98, balconyHeight, superstructureWidth * 0.48);
+
+    // Create cabins with balcony details (glass dividers and railings)
+    const cabinBaseMat = new THREE.MeshStandardMaterial({ color: balconyColorFront, roughness: 0.8, metalness: 0.1 });
+
+    const cabinsLeftGroup = new THREE.Group();
+    cabinsLeftGroup.position.y = y + balconyHeight * 0.5 + 0.5;
+    cabinsLeftGroup.position.z = superstructureWidth * 0.215;
+
+    const cabinsRightGroup = new THREE.Group();
+    cabinsRightGroup.position.y = y + balconyHeight * 0.5 + 0.5;
+    cabinsRightGroup.position.z = -superstructureWidth * 0.215;
+
+    group.add(cabinsLeftGroup);
+    group.add(cabinsRightGroup);
+
+    // Balcony glass dividers and railings as thin boxes alternating
+    const glassMaterial = new THREE.MeshStandardMaterial({ color: 0x77aabb, opacity: 0.4, transparent: true, roughness: 0.4, metalness: 0.6 });
+    const railMaterial = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8, metalness: 0.5 });
+
+    for (let c = 0; c < cabinCount; c++) {
+      // Left side
+      let cabin = new THREE.Mesh(cabinGeo, cabinBaseMat);
+      cabin.position.set(-superstructureLength*0.5 + cabinWidth * 0.5 + c * cabinWidth, 0, 0);
+      cabinsLeftGroup.add(cabin);
+
+      // Balcony dividers
+      let glassDivider = new THREE.Mesh(new THREE.BoxGeometry(0.08, balconyHeight*0.9, 2.2), glassMaterial);
+      glassDivider.position.set(-superstructureLength*0.5 + c * cabinWidth + cabinWidth, 0, 1.15);
+      cabinsLeftGroup.add(glassDivider);
+
+      let railing = new THREE.Mesh(new THREE.BoxGeometry(cabinWidth * 0.95, 0.07, 0.16), railMaterial);
+      railing.position.set(-superstructureLength*0.5 + c * cabinWidth + cabinWidth*0.5, balconyHeight * 0.43, 1.12);
+      cabinsLeftGroup.add(railing);
+
+      // Right side
+      let cabin2 = cabin.clone();
+      cabin2.position.set(-superstructureLength*0.5 + cabinWidth * 0.5 + c * cabinWidth, 0, 0);
+      cabinsRightGroup.add(cabin2);
+
+      // Balcony dividers
+      let glassDivider2 = glassDivider.clone();
+      glassDivider2.position.set(-superstructureLength*0.5 + c * cabinWidth + cabinWidth, 0, -1.15);
+      cabinsRightGroup.add(glassDivider2);
+
+      let railing2 = railing.clone();
+      railing2.position.set(-superstructureLength*0.5 + c * cabinWidth + cabinWidth*0.5, balconyHeight * 0.43, -1.12);
+      cabinsRightGroup.add(railing2);
+    }
+  }
+
+  // Bridge superstructure at front, spans decks 12 to 16 (overlapping deck numbering for logic)
+  const bridgeLength = SHIP_LENGTH * 0.13;
+  const bridgeWidth = SHIP_WIDTH * 0.9;
+  const bridgeHeight = deckHeight * 6;
+
+  const bridgeMat = new THREE.MeshStandardMaterial({ color: 0xeceff1, roughness: 0.56, metalness: 0.4 });
+  const bridgeGeo = new THREE.BoxGeometry(bridgeLength, bridgeHeight, bridgeWidth);
+
+  const bridge = new THREE.Mesh(bridgeGeo, bridgeMat);
+  bridge.castShadow = true;
+  bridge.receiveShadow = true;
+
+  bridge.position.set(-SHIP_LENGTH * 0.36, deckHeight * 12 + bridgeHeight*0.5 + 0.5, 0);
+  group.add(bridge);
+
+  // Bridge wings as wings extended sides
+  const wingWidth = 5;
+  const wingLength = 36;
+  const wingHeight = 28;
+
+  const wingGeo = new THREE.BoxGeometry(wingLength, wingHeight, wingWidth);
+  const wingMat = new THREE.MeshStandardMaterial({ color: 0xdfe3e6, roughness: 0.7, metalness: 0.4 });
+
+  const leftWing = new THREE.Mesh(wingGeo, wingMat);
+  leftWing.position.set(bridge.position.x - 5, bridge.position.y - 3, bridgeWidth*0.5 + wingWidth*0.5);
+  leftWing.castShadow = true; leftWing.receiveShadow = true;
+  group.add(leftWing);
+
+  const rightWing = leftWing.clone();
+  rightWing.position.set(bridge.position.x - 5, bridge.position.y - 3, -bridgeWidth*0.5 - wingWidth*0.5);
+  group.add(rightWing);
+
+  // Radar mast (simple tall mast with domes and radar dishes)
+  const mastGroup = new THREE.Group();
+  const mastHeight = 45;
+  mastGroup.position.set(bridge.position.x - 12, bridge.position.y + bridgeHeight * 0.5, 0);
+
+  // Mast pole
+  const mastGeo = new THREE.CylinderGeometry(0.8, 1, mastHeight, 12);
+  const mastMat = new THREE.MeshStandardMaterial({ color: 0xd0d0d0, roughness: 0.6, metalness: 0.7 });
+  const mastPole = new THREE.Mesh(mastGeo, mastMat);
+  mastPole.castShadow = true; mastPole.receiveShadow = false;
+  mastGroup.add(mastPole);
+
+  // Radar dome: 2 spheres
+  const radarMat = new THREE.MeshStandardMaterial({ color: 0xe0e0e0, roughness: 0.1, metalness: 0.9 });
+
+  const radar1 = new THREE.Mesh(new THREE.SphereGeometry(3.5, 16, 12), radarMat);
+  radar1.position.set(0, mastHeight * 0.5 - 4, 0);
+  radar1.castShadow = true;
+  mastGroup.add(radar1);
+
+  const radar2 = radar1.clone();
+  radar2.position.set(0, mastHeight * 0.5 - 9, 0);
+  mastGroup.add(radar2);
+
+  // Radar dish - thin discs attached to mast
+  const dishGeo = new THREE.CylinderGeometry(0, 5, 1, 12, 1);
+  const dishMat = new THREE.MeshStandardMaterial({ color: 0xcfcfcf, roughness: 0.4, metalness: 0.7 });
+  const dish1 = new THREE.Mesh(dishGeo, dishMat);
+  dish1.rotation.x = -Math.PI / 2;
+  dish1.position.set(0, mastHeight * 0.5 - 12, 4);
+  dish1.castShadow = true;
+  mastGroup.add(dish1);
+
+  const dish2 = dish1.clone();
+  dish2.position.set(0, mastHeight * 0.5 - 18, -4);
+  mastGroup.add(dish2);
+
+  group.add(mastGroup);
+
+  // Funnels (1 or 2), tall vertical stack pipes with exhaust holes
+  // We'll have 2 funnels, side-by-side box shape with small curved pipes on top
+
+  const funnelsGroup = new THREE.Group();
+
+  const funnelHeight = 22;
+  const funnelWidth = 14;
+  const funnelDepth = 11;
+  const funnelGap = 4;
+
+  const funnelBaseMat = new THREE.MeshStandardMaterial({ color: 0x6f1918, roughness: 0.6, metalness: 0.5 });
+  const funnelGeo = new THREE.BoxGeometry(funnelWidth, funnelHeight, funnelDepth);
+
+  const funnel1 = new THREE.Mesh(funnelGeo, funnelBaseMat);
+  funnel1.position.set(-SHIP_LENGTH*0.05, deckHeight * SHIP_DECKS - 10, funnelWidth);
+  funnel1.castShadow = true; funnel1.receiveShadow = true;
+  funnelsGroup.add(funnel1);
+
+  const funnel2 = funnel1.clone();
+  funnel2.position.set(-SHIP_LENGTH*0.05, deckHeight * SHIP_DECKS - 10, -funnelWidth - funnelGap);
+  funnelsGroup.add(funnel2);
+
+  // Exhaust pipe tops with small cylinders angled outwards
+  const exhaustPipeGeo = new THREE.CylinderGeometry(1.6, 2, 8, 10);
+  const exhaustPipeMat = new THREE.MeshStandardMaterial({ color: 0x261415, roughness: 0.5, metalness: 0.8 });
+
+  for (const funnel of [funnel1, funnel2]) {
+    for (let i=0; i < 4; i++) {
+      const pipe = new THREE.Mesh(exhaustPipeGeo, exhaustPipeMat);
+      pipe.position.set(
+        funnel.position.x + (-4 + i * 3),
+        funnel.position.y + funnelHeight * 0.45,
+        funnel.position.z
+      );
+      pipe.rotation.z = THREE.MathUtils.degToRad(10 + i*3);
+      pipe.castShadow = true; pipe.receiveShadow = false;
+      funnelsGroup.add(pipe);
+    }
+  }
+
+  group.add(funnelsGroup);
+
+  // Lifeboats hanging in davits along promenade deck (deck 3, roughly)
+
+  const lifeboatCount = 12;
+  const lifeboatSpacing = SHIP_LENGTH / lifeboatCount;
+  const lifeboatWidth = 7;
+  const lifeboatLength = 16;
+  const lifeboatHeight = 4;
+
+  for (let i=0; i < lifeboatCount; i++) {
+    // Lifeboat hull shape - simple thin hull with curved ends, extruded
+
+    const lifeboatShape = new THREE.Shape();
+    lifeboatShape.moveTo(0, 0);
+    lifeboatShape.bezierCurveTo(lifeboatLength*0.35, lifeboatHeight*0.5, lifeboatLength*0.65, lifeboatHeight*0.5, lifeboatLength, 0);
+    lifeboatShape.lineTo(lifeboatLength, lifeboatHeight*0.8);
+    lifeboatShape.bezierCurveTo(lifeboatLength*0.65, lifeboatHeight*0.3, lifeboatLength*0.35, lifeboatHeight*0.3, 0, lifeboatHeight*0.8);
+    lifeboatShape.closePath();
+
+    const extrudeSettings = { depth: lifeboatWidth*0.5, bevelEnabled: false };
+    const lifeboatGeo = new THREE.ExtrudeGeometry(lifeboatShape, extrudeSettings);
+    lifeboatGeo.rotateX(-Math.PI/2);
+    lifeboatGeo.center();
+
+    const lifeboatMat = new THREE.MeshStandardMaterial({ color: 0xff5722, roughness: 0.6, metalness: 0.2 });
+
+    const lifeboat = new THREE.Mesh(lifeboatGeo, lifeboatMat);
+    lifeboat.castShadow = true; lifeboat.receiveShadow = true;
+
+    const xPos = -SHIP_LENGTH * 0.48 + i * lifeboatSpacing;
+    const yPos = deckHeight * 2 + 2.6;
+    const zPosLeft = superstructureWidth * 0.48 + 1.6;
+    const zPosRight = -superstructureWidth * 0.48 - 1.6;
+
+    lifeboat.position.set(xPos, yPos, zPosLeft);
+    shipGroup.add(lifeboat);
+
+    const lifeboatRight = lifeboat.clone();
+    lifeboatRight.position.set(xPos, yPos, zPosRight);
+    shipGroup.add(lifeboatRight);
+
+    // Davits (crane arms) - thin box cylinders swinging lifeboats out
+    const davitGeo = new THREE.BoxGeometry(0.3, 3.4, 0.3);
+    const davitMat = new THREE.MeshStandardMaterial({ color: 0xdcdcdc, roughness: 0.85, metalness: 0.7 });
+
+    const davitLeft = new THREE.Mesh(davitGeo, davitMat);
+    davitLeft.position.set(xPos, yPos + 3, zPosLeft + 0.5);
+    davitLeft.castShadow = true;
+    shipGroup.add(davitLeft);
+
+    const davitRight = davitLeft.clone();
+    davitRight.position.set(xPos, yPos + 3, zPosRight - 0.5);
+    shipGroup.add(davitRight);
+  }
+
+  // Running track on top deck (deck 17)
+
+  const trackY = deckHeight * (SHIP_DECKS - 1) + 8;
+  const trackRadius = (SHIP_WIDTH * 0.5) - 2;
+  const trackWidth = 3;
+
+  // Oval running track as thick ring shape extruded
+  const trackShape = new THREE.Shape();
+
+  const ovalCurve = new THREE.EllipseCurve(0, 0, SHIP_LENGTH * 0.37, trackRadius);
+
+  const segments = 100;
+  let points = ovalCurve.getPoints(segments);
+
+  trackShape.moveTo(points[0].x, points[0].y);
+  for (let i=1; i < points.length; i++) {
+    trackShape.lineTo(points[i].x, points[i].y);
+  }
+  trackShape.closePath();
+
+  const holeRadius = trackRadius - trackWidth;
+  const holeShape = new THREE.Shape();
+  const innerOval = new THREE.EllipseCurve(0, 0, SHIP_LENGTH * 0.37 - 2, holeRadius);
+  const holePoints = innerOval.getPoints(segments);
+  holeShape.moveTo(holePoints[0].x, holePoints[0].y);
+  for (let i=1; i < holePoints.length; i++) {
+    holeShape.lineTo(holePoints[i].x, holePoints[i].y);
+  }
+  holeShape.closePath();
+
+  trackShape.holes.push(holeShape);
+
+  const extrusionSettings = {
+    depth: 0.15,
+    bevelEnabled: false,
+  };
+
+  const trackExtrudeGeo = new THREE.ExtrudeGeometry(trackShape, extrusionSettings);
+  const trackMat = new THREE.MeshStandardMaterial({ color: 0x2f5a2f, roughness: 0.8, metalness: 0.3 });
+
+  const trackMesh = new THREE.Mesh(trackExtrudeGeo, trackMat);
+  trackMesh.rotation.x = -Math.PI / 2;
+  trackMesh.position.set(0, trackY, 0);
+
+  group.add(trackMesh);
+
+  // Ship windows glowing at night
+
+  // We simulate window light by small emissive rectangles in superstructure sides
+  // Prepare instanced meshes for performance
+
+  const windowWidth = 0.7;
+  const windowHeight = 1.5;
+
+  const windowGeo = new THREE.PlaneGeometry(windowWidth, windowHeight);
+
+  const windowMaterialDay = new THREE.MeshStandardMaterial({ color: 0x333333, roughness: 0.3, metalness: 0.05, emissiveIntensity: 0 });
+  const windowMaterialNight = new THREE.MeshStandardMaterial({ color: 0xffda8e, roughness: 0.3, metalness: 0.05, emissive: new THREE.Color(0xffda8e), emissiveIntensity: 0.85 });
+
+  // Left side windows
+  const windowsLeftGroup = new THREE.Group();
+  windowsLeftGroup.position.set(0, 0, superstructureWidth * 0.5 + 0.09);
+  group.add(windowsLeftGroup);
+
+  // Right side windows
+  const windowsRightGroup = new THREE.Group();
+  windowsRightGroup.position.set(0, 0, -superstructureWidth * 0.5 - 0.09);
+  group.add(windowsRightGroup);
+
+  // Distribute windows in grid: decks x cabins on sides
+  for (let d = 0; d < decksNum; d++) {
+    for (let c = 1; c < Math.floor(superstructureLength / 5); c++) {
+      let y = basementY + deckHeight * d + deckHeight * 0.5;
+      let x = -superstructureLength * 0.5 + c * 5;
+
+      let winLeft = new THREE.Mesh(windowGeo, windowMaterialDay);
+      winLeft.position.set(x, y, 0);
+      winLeft.castShadow = false;
+      winLeft.receiveShadow = true;
+      windowsLeftGroup.add(winLeft);
+
+      let winRight = winLeft.clone();
+      windowsRightGroup.add(winRight);
+    }
+  }
+
+  // Save window materials for day/night switch
+  group.userData = {
+    windowMaterialDay,
+    windowMaterialNight,
+    windowsLeftGroup,
+    windowsRightGroup
+  };
+
+  return group;
+}
+
+function buildPoolDeck() {
+  // Pool on top with water slide, sun loungers
+
+  const group = new THREE.Group();
+
+  const deckLength = SHIP_LENGTH * 0.4;
+  const deckWidth = SHIP_WIDTH * 0.4;
+
+  // Pool basin
+  const poolDepth = 2.5;
+  const poolGeo = new THREE.BoxGeometry(deckLength, poolDepth, deckWidth * 0.7);
+  const poolMat = new THREE.MeshStandardMaterial({
+    color: 0x2a7abd,
+    roughness: 0.1,
+    metalness: 0.3,
+    transparent: true,
+    opacity: 0.85,
+  });
+
+  const pool = new THREE.Mesh(poolGeo, poolMat);
+  pool.position.set(0, poolDepth * -0.5, 0);
+  pool.receiveShadow = true;
+  group.add(pool);
+
+  // Pool deck - surrounding floor
+  const floorGeo = new THREE.BoxGeometry(deckLength + 8, 0.3, deckWidth + 6);
+  const floorMat = new THREE.MeshStandardMaterial({ color: 0xe0dedf, roughness: 0.8, metalness: 0 });
+  const floor = new THREE.Mesh(floorGeo, floorMat);
+  floor.position.set(0, 0, 0);
+  floor.receiveShadow = true;
+  group.add(floor);
+
+  // Water slides (2 slides curve)
+  // Made from lathed profile extruded with curves
+
+  function createWaterSlide(pathCurve, slideWidth = 2.5, slideHeight = 1.2) {
+    // Slide rail path extrude small tube with flat top
+
+    let points = pathCurve.getPoints(40);
+    const geometry = new THREE.TubeGeometry(pathCurve, 40, slideWidth * 0.3, 8, false);
+
+    const material = new THREE.MeshStandardMaterial({ color: 0xd55955, roughness: 0.65, metalness: 0.35, side: THREE.DoubleSide });
+
+    const mesh = new THREE.Mesh(geometry, material);
+
+    // Add flat top as plane with small offset
+    const topGeo = new THREE.PlaneGeometry(slideWidth * 1.3, slideHeight);
+    topGeo.rotateX(-Math.PI / 2);
+    topGeo.translate(0, slideWidth * 0.25, 0);
+
+    // We'll offset along path - faked by child mesh
+    const topMat = new THREE.MeshStandardMaterial({ color: 0xf05252, roughness: 0.65, metalness: 0.35, transparent: true, opacity: 0.83 });
+    const topMesh = new THREE.Mesh(topGeo, topMat);
+    mesh.add(topMesh);
+
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+
+    return mesh;
+  }
+
+  // Define slide curves
+
+  const slideHeightPos = 3;
+  // Slide1: gently curved parabola from high back left to near pool front right
+  const slideCurve1 = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(-deckLength*0.44, slideHeightPos, deckWidth * 0.2),
+    new THREE.Vector3(-deckLength*0.36, slideHeightPos*0.6, deckWidth * 0.1),
+    new THREE.Vector3(-deckLength*0.15, slideHeightPos*0.2, deckWidth * 0.0),
+    new THREE.Vector3(-deckLength*0.04, 0.3, deckWidth * -0.3),
+  ]);
+
+  const slide1 = createWaterSlide(slideCurve1);
+  group.add(slide1);
+
+  // Slide 2: more bendy curve from right back to middle pool side
+  const slideCurve2 = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(deckLength*0.42, slideHeightPos, deckWidth * 0.25),
+    new THREE.Vector3(deckLength*0.36, slideHeightPos*0.7, deckWidth*0.1),
+    new THREE.Vector3(deckLength*0.24, slideHeightPos*0.4, deckWidth*0.0),
+    new THREE.Vector3(deckLength*0.05, 0.5, deckWidth* -0.2)
+  ]);
+  const slide2 = createWaterSlide(slideCurve2, 2.6);
+  group.add(slide2);
+
+  // Sun loungers arranged neatly around pool deck
+
+  const loungerWidth = 3;
+  const loungerLength = 6;
+
+  const loungerGeo = new THREE.BoxGeometry(loungerLength, 0.3, loungerWidth*0.5);
+  const loungerMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.5, metalness: 0.1 });
+
+  for (let i = 0; i < 10; i++) {
+    let lounger = new THREE.Mesh(loungerGeo, loungerMat);
+    lounger.position.set(
+      -deckLength * 0.5 + i * (loungerLength + 4.5),
+      0.15,
+      deckWidth * 0.5 + loungerWidth * 0.5 + 1
+    );
+    lounger.rotation.x = -0.13;
+    lounger.castShadow = true;
+    lounger.receiveShadow = true;
+    group.add(lounger);
+
+    let lounger2 = lounger.clone();
+    lounger2.position.z = -(deckWidth * 0.5 + loungerWidth * 0.5 + 1);
+    group.add(lounger2);
+  }
+
+  return group;
+}
+
+function createMooringLines(shipX, shipZ) {
+  // Mooring lines are rope cylinders from bow and stern to bollards on quay
+
+  // Bollards are close to quay edges near terminal
+
+  const mooringGroup = new THREE.Group();
+  shipGroup.add(mooringGroup);
+
+  const bollardMat = new THREE.MeshStandardMaterial({ color: 0x222222, roughness: 0.7, metalness: 0.3 });
+
+  const bollardPositions = [
+    {x: shipX + 148, z: shipZ + 50},
+    {x: shipX + 148, z: shipZ + 80},
+    {x: shipX + 148, z: shipZ + 110},
+
+    {x: shipX - 143, z: shipZ + 50},
+    {x: shipX - 143, z: shipZ + 80},
+    {x: shipX - 143, z: shipZ + 110}
+  ];
+
+  // Bollards: simple cylinder
+  const bollardGeo = new THREE.CylinderGeometry(1.6, 2.5, 5, 10);
+  bollardPositions.forEach(pos => {
+    const bollard = new THREE.Mesh(bollardGeo, bollardMat);
+    bollard.position.set(pos.x, 2.7, pos.z);
+    bollard.castShadow = true; bollard.receiveShadow = true;
+    mooringGroup.add(bollard);
+  });
+
+  // Draw mooring ropes as thin twisted cylinders connecting bollards to bow and stern
+
+  const ropeMat = new THREE.MeshStandardMaterial({ color: 0x885532, roughness: 0.9, metalness: 0.1 });
+  const ropeRadius = 0.15;
+
+  const bowPos = new THREE.Vector3(shipX + 150, 5, shipZ + 0);
+  const sternPos = new THREE.Vector3(shipX - 150, 5, shipZ + 0);
+
+  mooringLines.length = 0;
+
+  for (let i = 0; i < 3; i++) {
+    // Bow lines
+    let bollardPos = new THREE.Vector3(bollardPositions[i].x, 3, bollardPositions[i].z);
+    let rope = createRopeBetweenPoints(bowPos, bollardPos, ropeRadius);
+    mooringGroup.add(rope);
+    mooringLines.push(rope);
+
+    // Stern lines
+    bollardPos = new THREE.Vector3(bollardPositions[i + 3].x, 3, bollardPositions[i + 3].z);
+    rope = createRopeBetweenPoints(sternPos, bollardPos, ropeRadius);
+    mooringGroup.add(rope);
+    mooringLines.push(rope);
+  }
+}
+
+function createRopeBetweenPoints(startV, endV, radius) {
+  // Creates a twisted cylinder between start and end points simulating rope
+
+  const distance = startV.distanceTo(endV);
+  const ropeGeometry = new THREE.CylinderGeometry(radius, radius, distance, 8, 1, true);
+  ropeGeometry.rotateX(Math.PI / 2);
+
+  const ropeMaterial = new THREE.MeshStandardMaterial({ color: 0x886644, roughness: 0.95, metalness: 0.05 });
+  const rope = new THREE.Mesh(ropeGeometry, ropeMaterial);
+  rope.castShadow = false;
+  rope.receiveShadow = false;
+
+  // Position rope in midpoint and align with vector from start to end
+  const midPoint = new THREE.Vector3().addVectors(startV, endV).multiplyScalar(0.5);
+  rope.position.copy(midPoint);
+
+  // Align rope orientation
+  const direction = new THREE.Vector3().subVectors(endV, startV).normalize();
+  const axis = new THREE.Vector3(0, 1, 0);
+  const quaternion = new THREE.Quaternion().setFromUnitVectors(axis, direction);
+  rope.quaternion.copy(quaternion);
+
+  return rope;
+}
+
+function setupGangways() {
+  // Build two gangways connecting ship promenade deck entrance to terminal building entrances
+
+  gangwayMeshes.length = 0;
+
+  const gangwayGroup = new THREE.Group();
+  shipGroup.add(gangwayGroup);
+
+  // Gangway 1 from ship port side mid section to terminal side on quay
+
+  const gangwayLength = 40;
+  const gangwayWidth = 5;
+  const gangwayHeight = 0.7;
+
+  const gangwayGeometry = new THREE.BoxGeometry(gangwayLength, gangwayHeight, gangwayWidth);
+
+  const gangwayMat = new THREE.MeshStandardMaterial({ color: 0xdedede, roughness: 0.95, metalness: 0.0 });
+
+  // Positions relative to ship
+
+  // Left gangway
+  const gangway1 = new THREE.Mesh(gangwayGeometry, gangwayMat);
+  gangway1.position.set(SHIP_LENGTH * 0.17, 7.7, (SHIP_WIDTH * 0.5) + gangwayWidth * 0.5 + 1);
+  gangway1.castShadow = true;
+  gangway1.receiveShadow = true;
+  gangway1.rotation.z = -Math.PI / 20;
+  shipGroup.add(gangway1);
+  gangwayMeshes.push(gangway1);
+
+  // Right gangway
+  const gangway2 = new THREE.Mesh(gangwayGeometry, gangwayMat);
+  gangway2.position.set(SHIP_LENGTH * 0.1, 7.7, -(SHIP_WIDTH * 0.5) - gangwayWidth * 0.5 - 1);
+  gangway2.castShadow = true;
+  gangway2.receiveShadow = true;
+  gangway2.rotation.z = -Math.PI / 20;
+  shipGroup.add(gangway2);
+  gangwayMeshes.push(gangway2);
+}
+
+// --------- PORT LIFE ---------
+
+// Passenger characters: simple instanced figures: vertical body and spherical head
+
+function generatePassengers() {
+  const passengersCount = 80;
+  const group = new THREE.Group();
+  passengerGroup.add(group);
+
+  const bodyGeo = new THREE.CapsuleGeometry(0.5, 1.2, 4, 6);
+  const headGeo = new THREE.SphereGeometry(0.45, 6, 5);
+
+  const materialBody = new THREE.MeshStandardMaterial({ color: 0xe9cd95, roughness: 0.8, metalness: 0.05 });
+  const materialHead = new THREE.MeshStandardMaterial({ color: 0xffd8b6, roughness: 0.9, metalness: 0.0 });
+
+  for (let i = 0; i < passengersCount; i++) {
+    const passenger = new THREE.Group();
+
+    const body = new THREE.Mesh(bodyGeo, materialBody);
+    body.castShadow = true; body.receiveShadow = true;
+    body.position.y = 0.8;
+    passenger.add(body);
+
+    const head = new THREE.Mesh(headGeo, materialHead);
+    head.position.y = 2.2;
+    passenger.add(head);
+
+    // Initial random position roughly between terminal and gangways along quay
+    passenger.position.set(
+      TERMINAL_POS_X + THREE.MathUtils.randFloat(-12, 25),
+      0,
+      TERMINAL_POS_Z + THREE.MathUtils.randFloat(40, 105)
+    );
+
+    // Initial rotation facing along quay axis
+    passenger.rotation.y = THREE.MathUtils.degToRad(THREE.MathUtils.randInt(70, 110));
+
+    // Store move state for animation
+    passenger.userData = {
+      speed: THREE.MathUtils.randFloat(0.6, 1.4),
+      direction: 1,
+      phase: Math.random(),
+      targetPos: passenger.position.clone()
+    };
+    // Pick first target slightly ahead along quay (simulate walking)
+    assignNewWaypoint(passenger);
+
+    group.add(passenger);
+  }
+
+  mixers.push({
+    object: group,
+    update: (obj, dt) => {
+      obj.children.forEach(p => {
+        // Simple walking animation: move passenger position toward targetPos
+        const ud = p.userData;
+        const pos = p.position;
+        const speed = ud.speed;
+
+        const dirVec = new THREE.Vector3().subVectors(ud.targetPos, pos);
+        let dist = dirVec.length();
+        if (dist < 0.4) {
+          assignNewWaypoint(p);
+        } else {
+          dirVec.normalize();
+          pos.addScaledVector(dirVec, speed * dt);
+          p.rotation.y = Math.atan2(-dirVec.z, dirVec.x);
+        }
+      });
+    }
+  });
+}
+
+function assignNewWaypoint(passenger) {
+  // Assign new random waypoint within terminal area for passenger walking simulation
+  passenger.userData.targetPos.set(
+    TERMINAL_POS_X + THREE.MathUtils.randFloat(-15, 25),
+    0,
+    TERMINAL_POS_Z + THREE.MathUtils.randFloat(40, 120)
+  );
+}
+
+// Vehicles: provisioning trucks, forklift with pallets, taxis and coaches
+
+function generateVehicles() {
+  const group = new THREE.Group();
+  vehicleGroup.add(group);
+
+  // Generate provisioning trucks near terminal loading bay
+  const truckCount = 6;
+
+  for (let i=0; i < truckCount; i++) {
+    let truck = createSimpleTruck();
+    truck.position.set(
+      TERMINAL_POS_X + 100 + i * 9,
+      0,
+      TERMINAL_POS_Z + 50 + (i%2)*7
+    );
+    truck.rotation.y = -Math.PI / 2;
+    group.add(truck);
+
+    // Animate trucks driving in/out
+    mixers.push({
+      object: truck,
+      update: (obj, dt) => {
+        let pos = obj.position;
+        pos.z += Math.sin((performance.now() * 0.0004 + obj.userData.offset) % (Math.PI * 2)) * dt * 8;
+      }
+    });
+  }
+
+  // Forklift with pallets moving
+  const forklift = createForklift();
+  forklift.position.set(TERMINAL_POS_X + 115, 0, TERMINAL_POS_Z + 33);
+  group.add(forklift);
+
+  mixers.push({
+    object: forklift,
+    update: (obj, dt) => {
+      // Simple back/forth motion for forklift
+      const t = (performance.now() * 0.001 + obj.userData.offset) % 6;
+      if (t < 3) {
+        obj.position.x -= dt * 10;
+      } else {
+        obj.position.x += dt * 10;
+      }
+    }
+  });
+
+  // Taxis and coaches arriving and leaving
+  const taxiCount = 8;
+  for (let i=0; i < taxiCount; i++) {
+    const taxi = createTaxi(i % 2 === 0);
+    taxi.position.set(
+      TERMINAL_POS_X + (i % 4) * 16 + (i>4? 150 : 100),
+      0,
+      TERMINAL_POS_Z + 10 + (i % 2) * 9 + ((i > 3) ? 40 : 0)
+    );
+    taxi.rotation.y = (i % 2 === 0) ? Math.PI : 0;
+    taxi.userData.offset = Math.random() * 5000;
+    group.add(taxi);
+
+    // Animate vehicles in loop
+    mixers.push({
+      object: taxi,
+      update: (obj, dt) => {
+        let pos = obj.position;
+        if (obj.rotation.y === 0) {
+          pos.x -= dt * 20;
+          if (pos.x < TERMINAL_POS_X + 70) pos.x = TERMINAL_POS_X + 190;
+        } else {
+          pos.x += dt * 20;
+          if (pos.x > TERMINAL_POS_X + 190) pos.x = TERMINAL_POS_X + 70;
+        }
+      }
+    });
+  }
+}
+
+function createSimpleTruck() {
+  // Simple box shape truck: box cabin front, box trailer cargo
+
+  const group = new THREE.Group();
+
+  const cabinGeo = new THREE.BoxGeometry(8, 6, 6);
+  const cabinMat = new THREE.MeshStandardMaterial({ color: 0xff9900, roughness: 0.7, metalness: 0.2 });
+  const cabin = new THREE.Mesh(cabinGeo, cabinMat);
+  cabin.castShadow = true; cabin.receiveShadow = true;
+  cabin.position.set(5, 3, 0);
+  group.add(cabin);
+
+  const trailerGeo = new THREE.BoxGeometry(20, 7, 8);
+  const trailerMat = new THREE.MeshStandardMaterial({ color: 0xc7c7c7, roughness: 0.7, metalness: 0.5 });
+  const trailer = new THREE.Mesh(trailerGeo, trailerMat);
+  trailer.castShadow = true; trailer.receiveShadow = true;
+  trailer.position.set(-8, 3.5, 0);
+  group.add(trailer);
+
+  group.userData = {
+    offset: Math.random() * 3000
+  };
+
+  return group;
+}
+
+function createForklift() {
+  // Simple forklift model: base + cabin + forks
+
+  const group = new THREE.Group();
+
+  // Base platform
+  const baseGeo = new THREE.BoxGeometry(7, 2, 5);
+  const baseMat = new THREE.MeshStandardMaterial({ color: 0x333322, roughness: 0.9, metalness: 0.9 });
+  const base = new THREE.Mesh(baseGeo, baseMat);
+  base.position.set(0, 1, 0);
+  base.castShadow = true; base.receiveShadow = true;
+  group.add(base);
+
+  // Cabin box
+  const cabinGeo = new THREE.BoxGeometry(4, 5, 5);
+  const cabinMat = new THREE.MeshStandardMaterial({ color: 0xf2cb2e, roughness: 0.5, metalness: 0.6 });
+  const cabin = new THREE.Mesh(cabinGeo, cabinMat);
+  cabin.position.set(-1.5, 4, 0);
+  cabin.castShadow = true; cabin.receiveShadow = true;
+  group.add(cabin);
+
+  // Forks - two parallel blades
+  const forkGeo = new THREE.BoxGeometry(0.5, 0.1, 3);
+  const forkMat = new THREE.MeshStandardMaterial({ color: 0x444444, roughness: 0.9, metalness: 0.9 });
+
+  let fork1 = new THREE.Mesh(forkGeo, forkMat);
+  fork1.position.set(5.3, 1.2, 1);
+  fork1.castShadow = true;
+  group.add(fork1);
+
+  let fork2 = fork1.clone();
+  fork2.position.z = -1;
+  group.add(fork2);
+
+  // Pallet - orange block
+  const palletGeo = new THREE.BoxGeometry(4, 0.7, 5);
+  const palletMat = new THREE.MeshStandardMaterial({ color: 0xdc7e28, roughness: 0.8, metalness: 0.15 });
+  const pallet = new THREE.Mesh(palletGeo, palletMat);
+  pallet.position.set(5.3, 1.65, 0);
+  pallet.castShadow = true; pallet.receiveShadow = true;
+
+  group.add(pallet);
+
+  group.userData = { offset: Math.random() * 5000 };
+
+  return group;
+}
+
+function createTaxi(isTaxi) {
+  // Simple small car box shape or coach shape
+
+  const group = new THREE.Group();
+
+  if (isTaxi) {
+    // Small car with yellow color
+
+    const carGeo = new THREE.BoxGeometry(6, 2.9, 2.9);
+    const carMat = new THREE.MeshStandardMaterial({ color: 0xecd535, roughness: 0.7, metalness: 0.3 });
+
+    const car = new THREE.Mesh(carGeo, carMat);
+    car.position.set(0, 1.5, 0);
+    car.castShadow = true; car.receiveShadow = true;
+    group.add(car);
+
+    // Cabin black windows
+
+    const windowGeo = new THREE.BoxGeometry(4.2, 1.5, 0.6);
+    const windowMat = new THREE.MeshStandardMaterial({ color: 0x222222, roughness: 0.3, metalness: 0.7, opacity: 0.7, transparent: true });
+    const winLeft = new THREE.Mesh(windowGeo, windowMat);
+    winLeft.position.set(-0.3, 2.2, 1.25);
+    winLeft.castShadow = false;
+    group.add(winLeft);
+
+    const winRight = winLeft.clone();
+    winRight.position.z = -1.25;
+    group.add(winRight);
+  } else {
+    // Coach / bus shape: longer box
+
+    const busGeo = new THREE.BoxGeometry(12, 3.2, 3.6);
+    const busMat = new THREE.MeshStandardMaterial({ color: 0x3366cc, roughness: 0.6, metalness: 0.4 });
+
+    const bus = new THREE.Mesh(busGeo, busMat);
+    bus.position.set(0, 1.6, 0);
+    bus.castShadow = true; bus.receiveShadow = true;
+    group.add(bus);
+
+    // Windows
+    const windowGeo = new THREE.PlaneGeometry(10, 1.6);
+    const windowMat = new THREE.MeshStandardMaterial({ color: 0x222222, roughness: 0.3, metalness: 0.7, opacity: 0.7, transparent: true });
+
+    const win = new THREE.Mesh(windowGeo, windowMat);
+    win.position.set(0, 2.3, 1.85);
+    group.add(win);
+
+    const win2 = win.clone();
+    win2.position.z = -1.85;
+    group.add(win2);
+  }
+
+  group.userData = { offset: Math.random() * 5000 };
+
+  return group;
+}
+
+function generatePortBoats() {
+  // Tugboat, pilot boat, ferries, sailboats
+
+  // Tugboat - near ship bow
+
+  tug = createTugboat();
+  tug.position.set(shipGroup.position.x + 110, 2, shipGroup.position.z + 35);
+  scene.add(tug);
+  tug.userData = { targetOffsetAngle: 0, basePosition: tug.position.clone(), pushForce: 0 };
+
+  mixers.push({
+    object: tug,
+    update: (obj, dt) => {
+      if (departing) {
+        // Tug pushes ship at bow
+        tug.userData.pushForce = THREE.MathUtils.lerp(tug.userData.pushForce, 1, 0.01);
+      } else {
+        tug.userData.pushForce = THREE.MathUtils.lerp(tug.userData.pushForce, 0, 0.05);
+      }
+      // Small movement side to side for visual dynamics
+      const swayX = Math.sin(performance.now() * 0.002) * 3;
+      obj.position.set(tug.userData.basePosition.x + swayX, 2, tug.userData.basePosition.z);
+
+      // Simple rotation reflecting pushForce
+      obj.rotation.y = THREE.MathUtils.lerp(obj.rotation.y, tug.userData.pushForce * 0.3, 0.05);
+    }
+  });
+
+  // Pilot boat near stern
+
+  pilotBoat = createPilotBoat();
+  pilotBoat.position.set(shipGroup.position.x - 130, 2, shipGroup.position.z - 25);
+  scene.add(pilotBoat);
+
+  mixers.push({
+    object: pilotBoat,
+    update: (obj, dt) => {
+      // Slow circular patrol near stern
+      const t = (performance.now() * 0.0008) % 1;
+      const radius = 40;
+      obj.position.set(
+        shipGroup.position.x - 130 + radius * Math.cos(t * 2 * Math.PI),
+        2,
+        shipGroup.position.z - 25 + radius * Math.sin(t * 2 * Math.PI)
+      );
+      obj.rotation.y += 0.01;
+    }
+  });
+
+  // Group for ferries crossing to south bank
+  ferryGroup = new THREE.Group();
+  scene.add(ferryGroup);
+
+  for (let i = 0; i < 2; i++) {
+    let ferry = createFerry();
+    ferry.position.set(ALFAMA_BASE_X - 300 + i * 100, 2, ALFAMA_BASE_Z + 50 - i * 250);
+    ferryGroup.add(ferry);
+    ferry.userData = { speed: 6 + (i * 3), direction: i == 0 ? 1 : -1, baseZ: ferry.position.z };
+
+    mixers.push({
+      object: ferry,
+      update: (obj, dt) => {
+        let pos = obj.position;
+        pos.x += obj.userData.speed * dt * obj.userData.direction;
+        if (pos.x > ALFAMA_BASE_X - 100 || pos.x < ALFAMA_BASE_X - 400) {
+          obj.userData.direction *= -1;
+        }
+      }
+    });
+  }
+
+  // Sailboats in Tagus water
+  for (let i = 0; i < 8; i++) {
+    let sailboat = createSailboat();
+    sailboat.position.set(
+      ALFAMA_BASE_X + THREE.MathUtils.randFloat(-150, 50),
+      2,
+      ALFAMA_BASE_Z + THREE.MathUtils.randFloat(-50, 250)
+    );
+    scene.add(sailboat);
+    sailboatanimAnimation(sailboat, Math.random()*3 + 2);
+  }
+}
+
+function createTugboat() {
+  const group = new THREE.Group();
+
+  const hullGeo = new THREE.BoxGeometry(24, 8, 14);
+  const hullMat = new THREE.MeshStandardMaterial({ color: 0x206030, roughness: 0.8, metalness: 0.3 });
+  const hull = new THREE.Mesh(hullGeo, hullMat);
+  hull.castShadow = true; hull.receiveShadow = true;
+  hull.position.set(0, 4, 0);
+  group.add(hull);
+
+  const cabinGeo = new THREE.BoxGeometry(12, 9, 10);
+  const cabinMat = new THREE.MeshStandardMaterial({ color: 0x73ad7f, roughness: 0.7, metalness: 0.5 });
+  const cabin = new THREE.Mesh(cabinGeo, cabinMat);
+  cabin.position.set(0, 10, 0);
+  cabin.castShadow = true; cabin.receiveShadow = true;
+  group.add(cabin);
+
+  return group;
+}
+
+function createPilotBoat() {
+  const group = new THREE.Group();
+
+  const hullGeo = new THREE.BoxGeometry(14, 4, 9);
+  const hullMat = new THREE.MeshStandardMaterial({ color: 0xffcc00, roughness: 0.8, metalness: 0.2 });
+  const hull = new THREE.Mesh(hullGeo, hullMat);
+  hull.castShadow = true; hull.receiveShadow = true;
+  hull.position.set(0, 2, 0);
+  group.add(hull);
+
+  const cabinGeo = new THREE.BoxGeometry(8, 6, 6);
+  const cabinMat = new THREE.MeshStandardMaterial({ color: 0xffbb33, roughness: 0.7, metalness: 0.4 });
+  const cabin = new THREE.Mesh(cabinGeo, cabinMat);
+  cabin.position.set(0, 6, 0);
+  cabin.castShadow = true; cabin.receiveShadow = true;
+  group.add(cabin);
+  return group;
+}
+
+function createFerry() {
+  const group = new THREE.Group();
+
+  const hullGeo = new THREE.BoxGeometry(40, 10, 18);
+  const hullMat = new THREE.MeshStandardMaterial({ color: 0xaebfd6, roughness: 0.7, metalness: 0.5 });
+  const hull = new THREE.Mesh(hullGeo, hullMat);
+  hull.castShadow = true; hull.receiveShadow = true;
+  hull.position.set(0, 5, 0);
+  group.add(hull);
+
+  // Cabin
+  const cabinGeo = new THREE.BoxGeometry(30, 7, 15);
+  const cabinMat = new THREE.MeshStandardMaterial({ color: 0xd9d9d9, roughness: 0.6, metalness: 0.4 });
+  const cabin = new THREE.Mesh(cabinGeo, cabinMat);
+  cabin.position.set(0, 11, 0);
+  cabin.castShadow = true; cabin.receiveShadow = true;
+  group.add(cabin);
+
+  return group;
+}
+
+function createSailboat() {
+  const group = new THREE.Group();
+
+  // Hull shape (lathed)
+  const points = [];
+  points.push(new THREE.Vector2(0, 0));
+  points.push(new THREE.Vector2(3, 0));
+  points.push(new THREE.Vector2(4, 1));
+  points.push(new THREE.Vector2(4, 3));
+  points.push(new THREE.Vector2(3, 4));
+  points.push(new THREE.Vector2(1, 4.8));
+  points.push(new THREE.Vector2(0, 3));
+
+  const hullGeo = new THREE.LatheGeometry(points, 30);
+  hullGeo.rotateX(Math.PI / 2);
+
+  const hullMat = new THREE.MeshStandardMaterial({ color: 0x7b6e58, roughness: 0.85, metalness: 0.2 });
+
+  const hull = new THREE.Mesh(hullGeo, hullMat);
+  hull.castShadow = true; hull.receiveShadow = true;
+  group.add(hull);
+
+  // Mast - simple thin cylinder
+  const mastGeo = new THREE.CylinderGeometry(0.2, 0.4, 18, 8);
+  const mastMat = new THREE.MeshStandardMaterial({ color: 0x333333, roughness: 0.9, metalness: 0.7 });
+  const mast = new THREE.Mesh(mastGeo, mastMat);
+  mast.position.set(0, 9, 0);
+  mast.castShadow = true; mast.receiveShadow = false;
+  group.add(mast);
+
+  // Sail - triangular white
+
+  const sailShape = new THREE.Shape();
+  sailShape.moveTo(0, 0);
+  sailShape.lineTo(0, 15);
+  sailShape.lineTo(8, 0);
+  sailShape.closePath();
+
+  const sailGeo = new THREE.ShapeGeometry(sailShape);
+  sailGeo.rotateY(Math.PI / 5);
+
+  const sailMat = new THREE.MeshStandardMaterial({ color: 0xf1f1ef, side: THREE.DoubleSide, roughness: 0.9, metalness: 0.05, opacity: 0.85, transparent: true });
+
+  const sail = new THREE.Mesh(sailGeo, sailMat);
+  sail.position.set(0, 5, 0);
+  sail.castShadow = true; sail.receiveShadow = false;
+  group.add(sail);
+
+  return group;
+}
+
+function sailboatanimAnimation(sailboat, speed) {
+  mixers.push({
+    object: sailboat,
+    update: (obj, dt) => {
+      obj.position.x += speed * dt;
+      obj.position.z += Math.sin(performance.now() * 0.001) * 0.5 * dt;
+      if (obj.position.x > ALFAMA_BASE_X + 180) obj.position.x = ALFAMA_BASE_X - 220;
+    }
+  });
+}
+
+// --------- SEAGULLS ---------
+
+function generateSeagulls() {
+  // Simple seagulls as floating arches with flapping animation
+
+  const seagullCount = 15;
+  for (let i = 0; i < seagullCount; i++) {
+    const seagull = createSeagull();
+    seagull.position.set(
+      ALFAMA_BASE_X - 120 + Math.random() * 400,
+      80 + Math.random() * 70,
+      ALFAMA_BASE_Z + 100 + Math.random() * 250
+    );
+    scene.add(seagull);
+  }
+}
+
+function createSeagull() {
+  // simple 'M' shape wings (two arcs) for seagull silhouette
+
+  const group = new THREE.Group();
+
+  const wingMaterial = new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide });
+  const wingShape = new THREE.Shape();
+  wingShape.moveTo(0, 0);
+  wingShape.quadraticCurveTo(5, 10, 10, 0);
+
+  // Left wing
+  const leftWingGeo = new THREE.ShapeGeometry(wingShape);
+  const leftWing = new THREE.Mesh(leftWingGeo, wingMaterial);
+  leftWing.rotation.y = Math.PI / 2;
+  leftWing.position.set(0, 0, 0);
+  group.add(leftWing);
+
+  // Right wing
+  const rightWingGeo = new THREE.ShapeGeometry(wingShape);
+  const rightWing = new THREE.Mesh(rightWingGeo, wingMaterial);
+  rightWing.rotation.y = -Math.PI / 2;
+  rightWing.position.set(10, 0, 0);
+  group.add(rightWing);
+
+  group.userData = {
+    flapPhase: Math.random() * 2 * Math.PI,
+  };
+
+  mixers.push({
+    object: group,
+    update: (obj, dt) => {
+      const flapSpeed = 4.0;
+      obj.children.forEach(w => {
+        const flap = Math.sin(performance.now() * 0.004 * flapSpeed + obj.userData.flapPhase) * 0.35;
+        w.rotation.z = (w === obj.children[0]) ? flap : -flap;
+      });
+      // Slow circling motion
+      obj.position.x += Math.cos(performance.now() * 0.001 + obj.userData.flapPhase) * 0.015;
+      obj.position.z += Math.sin(performance.now() * 0.001 + obj.userData.flapPhase) * 0.015;
+      obj.position.y += Math.sin(performance.now() * 0.002 + obj.userData.flapPhase) * 0.01;
+    }
+  });
+
+  return group;
+}
+
+// --------- CAMERAS AND CONTROLS ---------
+
+let currentView = 'miradouro';
+let camPresetPositions = {
+  miradouro: { position: new THREE.Vector3(-530, 270, -630), target: new THREE.Vector3(50, 0, 160) },
+  waterfront: { position: new THREE.Vector3(480, 20, 230), target: new THREE.Vector3(325, 30, 285) },
+  aerial: { position: new THREE.Vector3(0, 520, 0), target: new THREE.Vector3(180, 30, 180) },
+  river: { position: new THREE.Vector3(-380, 10, 620), target: new THREE.Vector3(250, 15, 110) },
+  shipdeck: { position: new THREE.Vector3(shipGroup.position.x, SHIP_HEIGHT + 30, shipGroup.position.z), target: new THREE.Vector3(TERMINAL_POS_X + 10, 40, TERMINAL_POS_Z + 130) },
+};
+
+function setupControls() {
+  orbitControls = new OrbitControls(camera, renderer.domElement);
+  orbitControls.enableDamping = true;
+  orbitControls.minDistance = 20;
+  orbitControls.maxDistance = 3500;
+  orbitControls.maxPolarAngle = Math.PI / 2.1;
+  orbitControls.target.copy(camPresetPositions['miradouro'].target);
+  orbitControls.update();
+
+  pointerLockControls = new PointerLockControls(camera, renderer.domElement);
+
+  // Walk mode toggle on spacebar
+  window.addEventListener('keydown', (event) => {
+    if (event.code === 'Space') {
+      event.preventDefault();
+      toggleWalkMode();
+    }
+    if(event.key.toLowerCase() === 'h') {
+      toggleUIVisibility();
+    }
+  });
+
+  camSelect.addEventListener('change', (e) => {
+    setCameraView(e.target.value);
+  });
+
+  // Walk controls - WASD
+  walkControls = {
+    forward: false,
+    backward: false,
+    left: false,
+    right: false
+  };
+
+  document.addEventListener('keydown', onKeyDown);
+  document.addEventListener('keyup', onKeyUp);
+
+  timeRange.addEventListener('input', () => {
+    time = parseFloat(timeRange.value);
+    updateSunPosition(time);
+  });
+
+  timePlayPause.addEventListener('click', () => {
+    timePlaying = !timePlaying;
+    timePlayPause.textContent = timePlaying ? '⏸' : '▶️';
+    timePlayPause.setAttribute('aria-pressed', timePlaying ? 'true' : 'false');
+  });
+
+  departBtn.addEventListener('click', () => {
+    if (!departing) {
+      startDeparture();
+    }
+  });
+
+  returnBtn.addEventListener('click', () => {
+    if (departing) {
+      startReturn();
+    }
+  });
+
+  hideUIbtn.addEventListener('click', () => {
+    infoEl.style.display = 'none';
+    hideUIbtn.style.display = 'none';
+    showUIbtn.style.display = 'block';
+  });
+
+  showUIbtn.addEventListener('click', () => {
+    infoEl.style.display = 'block';
+    hideUIbtn.style.display = 'block';
+    showUIbtn.style.display = 'none';
+  });
+}
+
+function toggleUIVisibility() {
+  if (infoEl.style.display === 'none') {
+    infoEl.style.display = 'block';
+    hideUIbtn.style.display = 'block';
+    showUIbtn.style.display = 'none';
+  } else {
+    infoEl.style.display = 'none';
+    hideUIbtn.style.display = 'none';
+    showUIbtn.style.display = 'block';
+  }
+}
+
+function setCameraView(view) {
+  currentView = view;
+  camSelect.value = view;
+  pointerLockControls.unlock();
+  isWalking = false;
+  orbitControls.enabled = true;
+
+  const preset = camPresetPositions[view];
+  if(preset){
+    animateCameraTo(preset.position, preset.target, 1500);
+  }
+
+  if(view === 'waterfront'){
+    orbitControls.maxPolarAngle = Math.PI / 1.6;
+    orbitControls.minDistance = 40;
+  } else {
+    orbitControls.maxPolarAngle = Math.PI / 2.1;
+    orbitControls.minDistance = 20;
+  }
+}
+
+function animateCameraTo(pos, target, duration = 1500) {
+  const startPos = camera.position.clone();
+  const startTarget = orbitControls.target.clone();
+
+  let elapsed = 0;
+
+  function animateStep(delta) {
+    elapsed += delta * 1000;
+
+    let t = Math.min(elapsed / duration, 1);
+    camera.position.lerpVectors(startPos, pos, t);
+    orbitControls.target.lerpVectors(startTarget, target, t);
+    camera.lookAt(orbitControls.target);
+
+    if (t < 1) {
+      requestAnimationFrame((time) => {
+        let dt = (time - lastTime) / 1000;
+        lastTime = time;
+        animateStep(dt);
+      });
+    }
+  }
+  lastTime = performance.now();
+  animateStep(0);
+}
+
+function toggleWalkMode() {
+  if (isWalking) {
+    pointerLockControls.unlock();
+    orbitControls.enabled = true;
+    isWalking = false;
+  } else {
+    pointerLockControls.lock();
+    orbitControls.enabled = false;
+    isWalking = true;
+  }
+}
+
+function onKeyDown(event) {
+  if (!isWalking) return;
+  switch (event.code) {
+    case 'KeyW': walkControls.forward = true; break;
+    case 'KeyA': walkControls.left = true; break;
+    case 'KeyS': walkControls.backward = true; break;
+    case 'KeyD': walkControls.right = true; break;
+  }
+}
+
+function onKeyUp(event) {
+  if (!isWalking) return;
+  switch (event.code) {
+    case 'KeyW': walkControls.forward = false; break;
+    case 'KeyA': walkControls.left = false; break;
+    case 'KeyS': walkControls.backward = false; break;
+    case 'KeyD': walkControls.right = false; break;
+  }
+}
+
+// --------- TIME OF DAY & LIGHTING ---------
+
+function updateDayNightCycle(t) {
+  // t: 0..1 time of day
+
+  updateSunPosition(t);
+
+  // Ambient and directional light intensity based on sun y value
+  let sunHeight = sun.y;
+
+  let ambientIntensity = THREE.MathUtils.clamp(sunHeight + 0.3, 0, 1);
+  let dirIntensity = THREE.MathUtils.clamp(sunHeight + 0.2, 0, 1);
+
+  ambientLight.intensity = 0.15 + ambientIntensity * 0.6;
+  directionalLight.intensity = 0.2 + dirIntensity * 1.3;
+
+  directionalLight.position.copy(sun).multiplyScalar(3000);
+  water.material.uniforms['sunDirection'].value.copy(sun);
+
+  // Fog color
+  if (sunHeight < -0.1) {
+    scene.fog.color.copy(fogColorNight);
+    // Night scene lighting adjustments
+    setNightLightsOn(true);
+  } else {
+    scene.fog.color.copy(fogColorDay);
+    setNightLightsOn(false);
+  }
+
+  // Water color change slightly
+  if (sunHeight < 0) {
+    water.material.uniforms['waterColor'].value.set(0x141a33);
+  } else {
+    water.material.uniforms['waterColor'].value.set(0x334466);
+  }
+}
+
+function setNightLightsOn(on) {
+  // Ship windows
+  const winMatDay = shipGroup.userData?.windowMaterialDay;
+  const winMatNight = shipGroup.userData?.windowMaterialNight;
+  if (winMatDay && winMatNight) {
+    shipGroup.userData.windowsLeftGroup.children.forEach(w => {
+      w.material = on ? winMatNight : winMatDay;
+    });
+    shipGroup.userData.windowsRightGroup.children.forEach(w => {
+      w.material = on ? winMatNight : winMatDay;
+    });
+  }
+
+  // City lights (simple point lights on iconic landmarks)
+
+  // We'll dynamically create lights on landmarks at night
+
+  if (!cityGroup.userData.lights) cityGroup.userData.lights = [];
+
+  if (on && cityGroup.userData.lights.length === 0) {
+    // Create lights lights for São Jorge Castle
+    createSpotLight(new THREE.Vector3(ALFAMA_BASE_X + ALFAMA_COLS * 13, ALFAMA_HILL_HEIGHT + 80, ALFAMA_BASE_Z + ALFAMA_ROWS * 6), cityGroup);
+
+    // Pantheon
+    createSpotLight(new THREE.Vector3(TERMINAL_POS_X + 70, 80, TERMINAL_POS_Z - 25), cityGroup);
+
+    // Sé cathedral towers
+    createSpotLight(new THREE.Vector3(TERMINAL_POS_X + 10, 82, TERMINAL_POS_Z + 90), cityGroup);
+
+    // Praça do Comércio arch
+    createSpotLight(new THREE.Vector3(ALFAMA_BASE_X - 250, 30, ALFAMA_BASE_Z - 10), cityGroup);
+
+    // Bridge towers
+    createSpotLight(new THREE.Vector3(ALFAMA_BASE_X - 640, ALFAMA_HILL_HEIGHT + 120, ALFAMA_BASE_Z + 250), cityGroup);
+    createSpotLight(new THREE.Vector3(ALFAMA_BASE_X - 640 + 2000, ALFAMA_HILL_HEIGHT + 120, ALFAMA_BASE_Z + 250), cityGroup);
+
+  } else if (!on && cityGroup.userData.lights.length > 0) {
+    cityGroup.userData.lights.forEach(light => scene.remove(light));
+    cityGroup.userData.lights.length = 0;
+  }
+}
+
+function createSpotLight(position, group) {
+  let light = new THREE.PointLight(0xffccaa, 0.5, 160);
+  light.position.copy(position);
+  group.userData.lights.push(light);
+  scene.add(light);
+}
+
+// --------- DEPARTURE AND RETURN ---------
+
+function startDeparture() {
+  if (departing) return;
+
+  // Play horn sound, retract gangways, release mooring lines, tug pushes ship out, sail west toward bridge
+  departing = true;
+  departureStartTime = performance.now();
+
+  departBtn.disabled = true;
+  returnBtn.disabled = false;
+
+  playHorn();
+}
+
+function startReturn() {
+  if (!departing) return;
+
+  departing = false;
+  departureStartTime = performance.now();
+
+  departBtn.disabled = false;
+  returnBtn.disabled = true;
+
+  playHorn();
+}
+
+function updateDeparture(dt) {
+  // Animate gangways retraction / extension, mooring lines release or taut, tug pushing, ship movement
+
+  const elapsed = performance.now() - departureStartTime;
+  const progress = THREE.MathUtils.clamp(elapsed / departureDuration, 0, 1);
+
+  if (departing) {
+    // Retract gangways
+    gangwayMeshes.forEach((gangway, index) => {
+      gangway.position.y = THREE.MathUtils.lerp(7.7, 2.7, progress);
+      gangway.scale.y = THREE.MathUtils.lerp(1, 0.05, progress);
+      gangway.visible = gangway.scale.y > 0.05;
+    });
+
+    // Mooring lines gradually loosen (shorten / fade)
+    mooringLines.forEach(rope => {
+      rope.material.opacity = THREE.MathUtils.lerp(1, 0, progress);
+      rope.material.transparent = true;
+    });
+
+    // Tug push starting at 30% progress
+    if (progress > 0.3) {
+      const tMove = (progress - 0.3) / 0.7;
+
+      // Rotate ship gradually around Y axis pivot near midship - yaw left
+      shipGroup.rotation.y = shipInitialRotation + tMove * Math.PI * 0.3;
+
+      // Translate ship slowly forward (west) along local axis similar to river flow direction
+      shipGroup.position.x = shipInitialPosition.x + tMove * -700;
+      shipGroup.position.z = shipInitialPosition.z + tMove * 250;
+
+      // Ship gradually moves lower to water (sink by ~0.3m to simulate movement)
+      shipGroup.position.y = THREE.MathUtils.lerp(0, -0.25, tMove);
+    }
+  } else {
+    // Return: reverse animations
+
+    gangwayMeshes.forEach((gangway, index) => {
+      gangway.position.y = THREE.MathUtils.lerp(2.7, 7.7, progress);
+      gangway.scale.y = THREE.MathUtils.lerp(0.05, 1, progress);
+      gangway.visible = gangway.scale.y > 0.05;
+    });
+
+    mooringLines.forEach(rope => {
+      rope.material.opacity = THREE.MathUtils.lerp(0, 1, progress);
+      rope.material.transparent = true;
+    });
+
+    if (progress > 0.3) {
+      const tMove = (progress - 0.3) / 0.7;
+
+      shipGroup.rotation.y = shipInitialRotation + Math.PI * 0.3 * (1 - tMove);
+      shipGroup.position.x = shipInitialPosition.x + -700 * (1 - tMove);
+      shipGroup.position.z = shipInitialPosition.z + 250 * (1 - tMove);
+      shipGroup.position.y = THREE.MathUtils.lerp(-0.25, 0, tMove);
+    }
+    if (progress >= 1) {
+      // Final reset precise to initial
+      shipGroup.position.copy(shipInitialPosition);
+      shipGroup.rotation.y = shipInitialRotation;
+    }
+  }
+}
+
+// --------- AUDIO ---------
+
+function setupAudio() {
+  if (!window.AudioContext && !window.webkitAudioContext) return;
+
+  audioContext = new (window.AudioContext || window.webkitAudioContext)();
+
+  hornOsc1 = audioContext.createOscillator();
+  hornOsc2 = audioContext.createOscillator();
+  hornGain = audioContext.createGain();
+
+  hornOsc1.type = 'sawtooth';
+  hornOsc2.type = 'triangle';
+
+  hornOsc1.frequency.value = 440;
+  hornOsc2.frequency.value = 330;
+
+  hornGain.gain.value = 0;
+
+  hornOsc1.connect(hornGain);
+  hornOsc2.connect(hornGain);
+  hornGain.connect(audioContext.destination);
+
+  hornOsc1.start();
+  hornOsc2.start();
+}
+
+function playHorn() {
+  if (!audioContext) return;
+  if (departureHornPlaying) return;
+  departureHornPlaying = true;
+
+  const now = audioContext.currentTime;
+
+  hornGain.gain.cancelScheduledValues(now);
+  hornGain.gain.setValueAtTime(0, now);
+  hornGain.gain.linearRampToValueAtTime(0.3, now + 0.05);
+
+  hornOsc1.frequency.setValueAtTime(440, now);
+  hornOsc2.frequency.setValueAtTime(330, now);
+
+  hornGain.gain.linearRampToValueAtTime(0, now + 3);
+
+  setTimeout(() => {
+    departureHornPlaying = false;
+  }, 3300);
+}
+
+// --------- WALK MODE ---------
+
+let walkControls = {
+  forward: false,
+  backward: false,
+  left: false,
+  right: false
+};
+
+function walkModeUpdate(dt) {
+  if (!isWalking) return;
+
+  const speed = 35;
+  const velocity = new THREE.Vector3();
+
+  if (walkControls.forward) velocity.z -= speed * dt;
+  if (walkControls.backward) velocity.z += speed * dt;
+  if (walkControls.left) velocity.x -= speed * dt;
+  if (walkControls.right) velocity.x += speed * dt;
+
+  pointerLockControls.moveRight(velocity.x);
+  pointerLockControls.moveForward(velocity.z);
+}
+
+// --------- WINDOW RESIZE ---------
+
+function onWindowResize() {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setPixelRatio(getClampedDPR());
+}
+
+// --------- ANIMATION LOOP ---------
+
+function animate(timeMS) {
+  requestAnimationFrame(animate);
+
+  let dt = clock.getDelta();
+
+  if (timePlaying) {
+    time += dt / 60; // full day in ~60 seconds
+    if (time > 1) time -= 1;
+    timeRange.value = time.toFixed(3);
+    updateSunPosition(time);
+  }
+
+  updateDayNightCycle(time);
+
+  updateDeparture(dt);
+
+  mixers.forEach(m => m.update(m.object, dt));
+
+  if (isWalking) walkModeUpdate(dt);
+
+  orbitControls.update();
+  renderer.render(scene, camera);
+}
+
+// --------- INITIALIZE ---------
+
+init();
+setCameraView('miradouro');
+
+// Walk mode instructions alert near start
+function showWalkModeInstructions() {
+  if (controlsInstructionTimeout) clearTimeout(controlsInstructionTimeout);
+  const info = document.createElement('div');
+  info.style.position = 'absolute';
+  info.style.bottom = '10px';
+  info.style.width = '100%';
+  info.style.textAlign = 'center';
+  info.style.color = '#cc9966';
+  info.style.fontSize = '14px';
+  info.style.fontWeight = '600';
+  info.style.textShadow = '0 0 5px black';
+  info.style.userSelect = 'none';
+  info.style.zIndex = 10;
+  info.textContent = "Press SPACE to toggle Walk Mode (WASD + mouse). H to hide/show UI.";
+  document.body.appendChild(info);
+
+  controlsInstructionTimeout = setTimeout(() => {
+    if (info.parentElement) info.parentElement.removeChild(info);
+  }, 7000);
+}
+
+</script>
+</body>
+</html>
