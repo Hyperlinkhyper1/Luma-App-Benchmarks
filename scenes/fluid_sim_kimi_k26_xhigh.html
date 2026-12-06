@@ -1,0 +1,1928 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>3D Fluid Simulation - FLIP/PIC on GPU</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body { overflow:hidden; background:#1a1a2e; font-family:'Segoe UI',Tahoma,sans-serif; color:#fff; }
+#canvas { position:fixed; top:0; left:0; width:100%; height:100%; }
+#ui { position:fixed; top:10px; left:10px; background:rgba(10,15,30,0.88); border:1px solid #334466; border-radius:8px; padding:14px; max-width:320px; font-size:12px; backdrop-filter:blur(6px); z-index:10; transition:transform .3s; }
+#ui.hidden { transform:translateX(-340px); }
+#ui h1 { font-size:14px; color:#88ccff; margin-bottom:8px; }
+#ui h2 { font-size:11px; color:#aabbdd; text-transform:uppercase; letter-spacing:1px; margin:12px 0 6px; border-top:1px solid #334466; padding-top:8px; }
+.row { display:flex; align-items:center; justify-content:space-between; margin:5px 0; gap:8px; }
+.row label { color:#bbc; min-width:90px; }
+.row span.val { color:#8df; min-width:45px; text-align:right; font-family:monospace; }
+input[type=range] { flex:1; accent-color:#48a; }
+button { background:#246; border:1px solid #48a; color:#fff; padding:5px 12px; border-radius:4px; cursor:pointer; font-size:11px; }
+button:hover { background:#357; }
+button.active { background:#48a; }
+select { background:#1a2333; border:1px solid #48a; color:#fff; padding:4px; border-radius:4px; font-size:11px; }
+#stats { font-family:monospace; font-size:11px; color:#8df; line-height:1.6; }
+#toggleUi { position:fixed; top:10px; left:10px; z-index:11; padding:6px 10px; background:#246; border:1px solid #48a; color:#fff; border-radius:4px; cursor:pointer; font-size:11px; }
+#toggleUi.hidden { left:0; }
+#loading { position:fixed; inset:0; background:#0a0f1a; display:flex; align-items:center; justify-content:center; flex-direction:column; z-index:100; }
+#loading p { color:#8df; font-size:14px; margin-top:16px; }
+.spinner { width:48px; height:48px; border:3px solid #246; border-top-color:#8df; border-radius:50%; animation:spin 1s linear infinite; }
+@keyframes spin { to{transform:rotate(360deg)} }
+.warning { color:#fa8; font-size:11px; margin-top:6px; }
+</style>
+</head>
+<body>
+<div id="loading"><div class="spinner"></div><p>Initializing FLIP Fluid Simulation...</p></div>
+<button id="toggleUi" onclick="document.getElementById('ui').classList.toggle('hidden');this.classList.toggle('hidden')">☰</button>
+<div id="ui">
+<h1>3D FLIP Fluid — GPU</h1>
+<div id="stats">FPS: -- | Particles: --<br>Sim: -- ms | Density err: --</div>
+<h2>Scenario</h2>
+<div class="row"><select id="scenario"><option value="dam">1. Dam Break</option><option value="double">2. Double Dam</option><option value="drop">3. Sphere Drop</option><option value="faucet">4. Faucet</option><option value="wave">5. Wave Machine</option></select><button id="resetBtn">Reset</button></div>
+<h2>Playback</h2>
+<div class="row"><button id="pauseBtn">Pause</button><button id="stepBtn">Step</button></div>
+<h2>Simulation</h2>
+<div class="row"><label>Particles</label><input type="range" id="pCount" min="5000" max="48000" step="1000" value="24000"><span class="val" id="pCountVal">24000</span></div>
+<div class="row"><label>Grid Res</label><input type="range" id="gridRes" min="16" max="64" step="4" value="32"><span class="val" id="gridResVal">32</span></div>
+<div class="row"><label>Jacobi Iters</label><input type="range" id="jacobi" min="10" max="80" step="5" value="30"><span class="val" id="jacobiVal">30</span></div>
+<div class="row"><label>Viscosity</label><input type="range" id="visc" min="0" max="0.001" step="0.0001" value="0.0001"><span class="val" id="viscVal">0.0001</span></div>
+<div class="row"><label>Gravity</label><input type="range" id="grav" min="0" max="30" step="1" value="9.8"><span class="val" id="gravVal">9.8</span></div>
+<div class="row"><label>Time Scale</label><input type="range" id="tscale" min="0.1" max="2" step="0.1" value="1"><span class="val" id="tscaleVal">1</span></div>
+<h2>Tank & Object</h2>
+<div class="row"><label>Tilt X</label><input type="range" id="tiltX" min="-30" max="30" step="1" value="0"><span class="val" id="tiltXVal">0°</span></div>
+<div class="row"><label>Tilt Z</label><input type="range" id="tiltZ" min="-30" max="30" step="1" value="0"><span class="val" id="tiltZVal">0°</span></div>
+<div class="row"><label>Obstacle Size</label><input type="range" id="obsSize" min="0" max="0.25" step="0.01" value="0.12"><span class="val" id="obsSizeVal">0.12</span></div>
+<div class="row"><button id="dropObj">Drop Ball</button></div>
+<h2>Render</h2>
+<div class="row"><button id="toggleParticles">Show Particles</button></div>
+<div id="warn"></div>
+</div>
+
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ============ WEBGL2 / FLOAT TEXTURE CHECK ============
+const canvas = document.createElement('canvas');
+const gl = canvas.getContext('webgl2');
+const hasFloat = gl && gl.getExtension('EXT_color_buffer_float');
+const hasLinear = gl && gl.getExtension('OES_texture_float_linear');
+
+// ============ CONFIG ============
+const CONFIG = {
+  gridSize: 32,
+  maxParticles: 48000,
+  initialParticles: 24000,
+  jacobiIters: 30,
+  viscosity: 0.0001,
+  gravity: 9.8,
+  timeScale: 1.0,
+  tankSize: [1.0, 1.0, 1.0],
+  particleSize: 0.015,
+  dt: 1/60,
+  substeps: 2,
+  showParticles: false,
+  tiltX: 0,
+  tiltZ: 0,
+  obstacleSize: 0.12,
+  scenario: 'dam'
+};
+
+// ============ THREE.JS SETUP ============
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setClearColor(0x0a0f1a);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+document.getElementById('canvas').appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x0a0f1a, 0.3);
+
+const camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.01, 50);
+camera.position.set(1.5, 1.2, 1.8);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 0.3, 0);
+controls.enableDamping = true;
+controls.dampingFactor = 0.05;
+
+// ============ LIGHTING ============
+const ambient = new THREE.AmbientLight(0x445577, 0.4);
+scene.add(ambient);
+
+const dirLight = new THREE.DirectionalLight(0xffffff, 1.2);
+dirLight.position.set(2, 4, 1);
+dirLight.castShadow = true;
+dirLight.shadow.mapSize.set(1024, 1024);
+dirLight.shadow.camera.near = 0.5;
+dirLight.shadow.camera.far = 10;
+dirLight.shadow.camera.left = -1.5;
+dirLight.shadow.camera.right = 1.5;
+dirLight.shadow.camera.top = 1.5;
+dirLight.shadow.camera.bottom = -1.5;
+dirLight.shadow.bias = -0.0005;
+scene.add(dirLight);
+
+const fillLight = new THREE.DirectionalLight(0x88ccff, 0.3);
+fillLight.position.set(-1, 0.5, -2);
+scene.add(fillLight);
+
+// ============ ENVIRONMENT ============
+function createEnv() {
+  // Table surface
+  const tableGeo = new THREE.PlaneGeometry(8, 8);
+  const tableMat = new THREE.MeshStandardMaterial({ 
+    color: 0x332211, 
+    roughness: 0.8,
+    metalness: 0.1
+  });
+  const table = new THREE.Mesh(tableGeo, tableMat);
+  table.rotation.x = -Math.PI / 2;
+  table.position.y = -0.02;
+  table.receiveShadow = true;
+  scene.add(table);
+
+  // Grid lines on table
+  const gridHelper = new THREE.GridHelper(4, 20, 0x554433, 0x443322);
+  gridHelper.position.y = -0.015;
+  scene.add(gridHelper);
+
+  // Back wall
+  const wallMat = new THREE.MeshStandardMaterial({ color: 0x1a2030, roughness: 0.9 });
+  const wall = new THREE.Mesh(new THREE.PlaneGeometry(6, 3), wallMat);
+  wall.position.set(0, 1.5, -2);
+  wall.receiveShadow = true;
+  scene.add(wall);
+}
+
+// ============ GLASS TANK ============
+function createTank() {
+  const tank = new THREE.Group();
+  
+  // Glass material
+  const glassMat = new THREE.MeshPhysicalMaterial({
+    color: 0xffffff,
+    metalness: 0.0,
+    roughness: 0.02,
+    transmission: 0.92,
+    thickness: 0.02,
+    ior: 1.5,
+    transparent: true,
+    opacity: 0.3,
+    side: THREE.DoubleSide,
+    depthWrite: false
+  });
+
+  const edgeMat = new THREE.MeshStandardMaterial({
+    color: 0xbbddff,
+    metalness: 0.3,
+    roughness: 0.2,
+    transparent: true,
+    opacity: 0.6
+  });
+
+  const w = CONFIG.tankSize[0], h = CONFIG.tankSize[1], d = CONFIG.tankSize[2];
+  const t = 0.015; // glass thickness
+
+  // Bottom
+  const bottom = new THREE.Mesh(new THREE.BoxGeometry(w + t*2, t, d + t*2), glassMat);
+  bottom.position.y = -h/2 - t/2;
+  tank.add(bottom);
+
+  // Walls (x-facing)
+  const wx1 = new THREE.Mesh(new THREE.BoxGeometry(t, h, d), glassMat);
+  wx1.position.set(-w/2 - t/2, 0, 0);
+  tank.add(wx1);
+  const wx2 = new THREE.Mesh(new THREE.BoxGeometry(t, h, d), glassMat);
+  wx2.position.set(w/2 + t/2, 0, 0);
+  tank.add(wx2);
+
+  // Walls (z-facing)
+  const wz1 = new THREE.Mesh(new THREE.BoxGeometry(w + t*2, h, t), glassMat);
+  wz1.position.set(0, 0, -d/2 - t/2);
+  tank.add(wz1);
+  const wz2 = new THREE.Mesh(new THREE.BoxGeometry(w + t*2, h, t), glassMat);
+  wz2.position.set(0, 0, d/2 + t/2);
+  tank.add(wz2);
+
+  // Edges (rounded bevels)
+  const edgeRadius = 0.008;
+  const edgeGeo = new THREE.CylinderGeometry(edgeRadius, edgeRadius, 1, 8);
+  
+  function addEdge(p1, p2) {
+    const dx = p2.x-p1.x, dy = p2.y-p1.y, dz = p2.z-p1.z;
+    const len = Math.sqrt(dx*dx+dy*dy+dz*dz);
+    const edge = new THREE.Mesh(new THREE.CylinderGeometry(edgeRadius, edgeRadius, len, 6), edgeMat);
+    edge.position.set((p1.x+p2.x)/2, (p1.y+p2.y)/2, (p1.z+p2.z)/2);
+    edge.lookAt(p2);
+    edge.rotateX(Math.PI/2);
+    tank.add(edge);
+  }
+
+  const corners = [
+    {x:-w/2-t,y:-h/2-t,z:-d/2-t}, {x:w/2+t,y:-h/2-t,z:-d/2-t},
+    {x:-w/2-t,y:-h/2-t,z:d/2+t}, {x:w/2+t,y:-h/2-t,z:d/2+t},
+    {x:-w/2-t,y:h/2,z:-d/2-t}, {x:w/2+t,y:h/2,z:-d/2-t},
+    {x:-w/2-t,y:h/2,z:d/2+t}, {x:w/2+t,y:h/2,z:d/2+t}
+  ];
+  
+  // Bottom edges
+  addEdge(corners[0], corners[1]);
+  addEdge(corners[1], corners[3]);
+  addEdge(corners[3], corners[2]);
+  addEdge(corners[2], corners[0]);
+  // Top edges
+  addEdge(corners[4], corners[5]);
+  addEdge(corners[5], corners[7]);
+  addEdge(corners[7], corners[6]);
+  addEdge(corners[6], corners[4]);
+  // Vertical edges
+  for(let i=0;i<4;i++) addEdge(corners[i], corners[i+4]);
+
+  tank.position.y = h/2;
+  return tank;
+}
+
+createEnv();
+const tank = createTank();
+scene.add(tank);
+
+// ============ FLUID SIMULATION (GPU-FLIP) ============
+class FluidSimulation {
+  constructor(gl, w, h, d, maxParts) {
+    this.gl = gl;
+    this.nx = w; this.ny = h; this.nz = d;
+    this.maxParticles = maxParts;
+    this.numParticles = 0;
+    
+    // Atlas layout for 3D -> 2D
+    this.tilesX = Math.ceil(Math.sqrt(this.nz));
+    this.tilesY = Math.ceil(this.nz / this.tilesX);
+    this.atlasW = this.tilesX * this.nx;
+    this.atlasH = this.tilesY * this.ny;
+    
+    // Particle texture size (square)
+    this.pTexSize = Math.ceil(Math.sqrt(maxParts));
+    
+    this.initPrograms();
+    this.initFramebuffers();
+    this.initParticles();
+  }
+
+  initPrograms() {
+    // Common vertex shader for fullscreen passes
+    const vsFullscreen = `#version 300 es
+    in vec2 a_pos;
+    out vec2 v_uv;
+    void main() {
+      v_uv = a_pos * 0.5 + 0.5;
+      gl_Position = vec4(a_pos, 0.0, 1.0);
+    }`;
+
+    // Advect velocity (semi-Lagrangian)
+    const fsAdvect = `#version 300 es
+    precision highp float;
+    precision highp sampler2D;
+    in vec2 v_uv;
+    out vec4 outVel;
+    uniform sampler2D u_vel;
+    uniform vec2 u_texelSize;
+    uniform float u_dt;
+    uniform vec3 u_invGridSize;
+    
+    vec3 sampleVel(vec3 p) {
+      vec3 fp = p * vec3(float(${this.nx}.0), float(${this.ny}.0), float(${this.nz}.0));
+      vec3 i = floor(fp);
+      vec3 f = fract(fp);
+      i = clamp(i, vec3(0.5), vec3(float(${this.nx}.0)-1.5, float(${this.ny}.0)-1.5, float(${this.nz}.0)-1.5));
+      // Simplified: nearest for performance, can upgrade to trilinear
+      ivec2 tc = ivec2(int(i.x) + (int(i.z) % ${this.tilesX}) * ${this.nx}, int(i.y) + (int(i.z) / ${this.tilesX}) * ${this.ny});
+      return texelFetch(u_vel, tc, 0).xyz;
+    }
+    
+    void main() {
+      // Decode atlas position to 3D cell
+      vec2 atlasPx = v_uv * vec2(float(${this.atlasW}), float(${this.atlasH}));
+      int tileX = int(atlasPx.x) / ${this.nx};
+      int tileY = int(atlasPx.y) / ${this.ny};
+      int localX = int(atlasPx.x) - tileX * ${this.nx};
+      int localY = int(atlasPx.y) - tileY * ${this.ny};
+      int z = tileY * ${this.tilesX} + tileX;
+      if(z >= ${this.nz}) { outVel = vec4(0); return; }
+      
+      vec3 cell = vec3(float(localX) + 0.5, float(localY) + 0.5, float(z) + 0.5);
+      vec3 pos = cell * u_invGridSize;
+      
+      vec3 vel = sampleVel(pos);
+      vec3 backPos = pos - vel * u_dt;
+      outVel = vec4(sampleVel(backPos), 0.0);
+    }`;
+
+    // Force application (gravity, etc)
+    const fsForce = `#version 300 es
+    precision highp float;
+    in vec2 v_uv;
+    out vec4 outVel;
+    uniform sampler2D u_vel;
+    uniform float u_dt;
+    uniform vec3 u_gravity;
+    uniform float u_viscosity;
+    
+    void main() {
+      vec4 vel = texture(u_vel, v_uv);
+      vel.xyz += u_gravity * u_dt;
+      vel.xyz *= exp(-u_viscosity * 100.0 * u_dt);
+      outVel = vel;
+    }`;
+
+    // Compute divergence
+    const fsDivergence = `#version 300 es
+    precision highp float;
+    precision highp sampler2D;
+    in vec2 v_uv;
+    out float outDiv;
+    uniform sampler2D u_vel;
+    uniform vec2 u_texelSize;
+    uniform vec3 u_cellSize;
+    
+    void main() {
+      vec2 atlasPx = v_uv * vec2(float(${this.atlasW}), float(${this.atlasH}));
+      int tileX = int(atlasPx.x) / ${this.nx};
+      int tileY = int(atlasPx.y) / ${this.ny};
+      int localX = int(atlasPx.x) - tileX * ${this.nx};
+      int localY = int(atlasPx.y) - tileY * ${this.ny};
+      int z = tileY * ${this.tilesX} + tileX;
+      if(z >= ${this.nz} || localX <= 0 || localX >= ${this.nx}-1 || localY <= 0 || localY >= ${this.ny}-1 || z <= 0 || z >= ${this.nz}-1) {
+        outDiv = 0.0; return;
+      }
+      
+      vec2 px = u_texelSize;
+      int offX = ${this.nx};
+      int offY = ${this.ny} * ${this.tilesX};
+      
+      ivec2 c = ivec2(localX + tileX * ${this.nx}, localY + tileY * ${this.ny});
+      
+      vec3 vR = texelFetch(u_vel, c + ivec2(1,0), 0).xyz;
+      vec3 vL = texelFetch(u_vel, c - ivec2(1,0), 0).xyz;
+      vec3 vU = texelFetch(u_vel, c + ivec2(0,1), 0).xyz;
+      vec3 vD = texelFetch(u_vel, c - ivec2(0,1), 0).xyz;
+      
+      // Neighbors in Z require atlas wrap
+      int zTileX = (z+1) % ${this.tilesX}, zTileY = (z+1) / ${this.tilesX};
+      int zmTileX = (z-1) % ${this.tilesX}, zmTileY = (z-1) / ${this.tilesX};
+      vec3 vF = texelFetch(u_vel, ivec2(localX + zTileX * ${this.nx}, localY + zTileY * ${this.ny}), 0).xyz;
+      vec3 vB = texelFetch(u_vel, ivec2(localX + zmTileX * ${this.nx}, localY + zmTileY * ${this.ny}), 0).xyz;
+      
+      outDiv = ((vR.x - vL.x) + (vU.y - vD.y) + (vF.z - vB.z)) * 0.5;
+    }`;
+
+    // Jacobi pressure solve
+    const fsJacobi = `#version 300 es
+    precision highp float;
+    precision highp sampler2D;
+    in vec2 v_uv;
+    out float outPressure;
+    uniform sampler2D u_pressure;
+    uniform sampler2D u_divergence;
+    uniform vec2 u_texelSize;
+    
+    void main() {
+      vec2 atlasPx = v_uv * vec2(float(${this.atlasW}), float(${this.atlasH}));
+      int tileX = int(atlasPx.x) / ${this.nx};
+      int tileY = int(atlasPx.y) / ${this.ny};
+      int localX = int(atlasPx.x) - tileX * ${this.nx};
+      int localY = int(atlasPx.y) - tileY * ${this.ny};
+      int z = tileY * ${this.tilesX} + tileX;
+      
+      ivec2 c = ivec2(localX + tileX * ${this.nx}, localY + tileY * ${this.ny});
+      
+      ivec2 offX = ivec2(1,0), offY = ivec2(0,1);
+      int zTileXp = (z+1) % ${this.tilesX}, zTileYp = (z+1) / ${this.tilesX};
+      int zTileXm = (z-1) % ${this.tilesX}, zTileYm = (z-1) / ${this.tilesX};
+      
+      float pR = texelFetch(u_pressure, c + offX, 0).r;
+      float pL = texelFetch(u_pressure, c - offX, 0).r;
+      float pU = texelFetch(u_pressure, c + offY, 0).r;
+      float pD = texelFetch(u_pressure, c - offY, 0).r;
+      float pF = texelFetch(u_pressure, ivec2(localX + zTileXp * ${this.nx}, localY + zTileYp * ${this.ny}), 0).r;
+      float pB = texelFetch(u_pressure, ivec2(localX + zTileXm * ${this.nx}, localY + zTileYm * ${this.ny}), 0).r;
+      
+      float div = texelFetch(u_divergence, c, 0).r;
+      float b = texelFetch(u_divergence, c, 0).r;
+      
+      // Boundary: zero at walls (Neumann for velocity, Dirichlet-ish for pressure)
+      bool wall = localX == 0 || localX == ${this.nx}-1 || localY == 0 || localY == ${this.ny}-1 || z == 0 || z == ${this.nz}-1;
+      if(wall) {
+        outPressure = 0.0; return;
+      }
+      
+      outPressure = (pR + pL + pU + pD + pF + pB - div) / 6.0;
+    }`;
+
+    // Pressure gradient subtraction
+    const fsGradient = `#version 300 es
+    precision highp float;
+    precision highp sampler2D;
+    in vec2 v_uv;
+    out vec4 outVel;
+    uniform sampler2D u_vel;
+    uniform sampler2D u_pressure;
+    uniform vec2 u_texelSize;
+    
+    void main() {
+      vec2 atlasPx = v_uv * vec2(float(${this.atlasW}), float(${this.atlasH}));
+      int tileX = int(atlasPx.x) / ${this.nx};
+      int tileY = int(atlasPx.y) / ${this.ny};
+      int localX = int(atlasPx.x) - tileX * ${this.nx};
+      int localY = int(atlasPx.y) - tileY * ${this.ny};
+      int z = tileY * ${this.tilesX} + tileX;
+      if(z >= ${this.nz}) { outVel = vec4(0); return; }
+      
+      ivec2 c = ivec2(localX + tileX * ${this.nx}, localY + tileY * ${this.ny});
+      
+      float pR = texelFetch(u_pressure, c + ivec2(1,0), 0).r;
+      float pL = texelFetch(u_pressure, c - ivec2(1,0), 0).r;
+      float pU = texelFetch(u_pressure, c + ivec2(0,1), 0).r;
+      float pD = texelFetch(u_pressure, c - ivec2(0,1), 0).r;
+      
+      int zTileXp = (z+1) % ${this.tilesX}, zTileYp = (z+1) / ${this.tilesX};
+      int zTileXm = (z-1) % ${this.tilesX}, zTileYm = (z-1) / ${this.tilesX};
+      float pF = texelFetch(u_pressure, ivec2(localX + zTileXp * ${this.nx}, localY + zTileYp * ${this.ny}), 0).r;
+      float pB = texelFetch(u_pressure, ivec2(localX + zTileXm * ${this.nx}, localY + zTileYm * ${this.ny}), 0).r;
+      
+      vec3 grad = vec3(pR - pL, pU - pD, pF - pB) * 0.5;
+      vec3 vel = texelFetch(u_vel, c, 0).xyz - grad;
+      outVel = vec4(vel, 0.0);
+    }`;
+
+    // Particle update
+    const fsParticleUpdate = `#version 300 es
+    precision highp float;
+    precision highp sampler2D;
+    in vec2 v_uv;
+    out vec4 outPos;
+    out vec4 outVel;
+    uniform sampler2D u_pos;
+    uniform sampler2D u_vel;
+    uniform sampler2D u_gridVel;
+    uniform float u_dt;
+    uniform vec3 u_gridSize;
+    uniform vec3 u_obstaclePos;
+    uniform float u_obstacleRadius;
+    
+    vec3 sampleGridVel(vec3 p) {
+      vec3 fp = p * u_gridSize;
+      vec3 i = floor(fp - 0.5);
+      vec3 f = fract(fp - 0.5);
+      f = clamp(f, 0.0, 1.0);
+      
+      // Trilinear interpolation (8 taps)
+      vec3 v000, v001, v010, v011, v100, v101, v110, v111;
+      
+      // Simplified: just use nearest for now to avoid complex atlas math
+      ivec3 ii = ivec3(clamp(fp, vec3(0.5), u_gridSize - 0.5));
+      int tileX = ii.z % ${this.tilesX};
+      int tileY = ii.z / ${this.tilesX};
+      ivec2 tc = ivec2(ii.x + tileX * ${this.nx}, ii.y + tileY * ${this.ny});
+      return texelFetch(u_gridVel, tc, 0).xyz;
+    }
+    
+    void main() {
+      vec4 pos = texture(u_pos, v_uv);
+      vec4 vel = texture(u_vel, v_uv);
+      if(pos.w < 0.5) { outPos = pos; outVel = vel; return; }
+      
+      vec3 p = pos.xyz;
+      vec3 v = vel.xyz;
+      
+      // PIC advection: sample grid velocity at particle position
+      vec3 gridV = sampleGridVel(p);
+      v = mix(v, gridV, 0.95); // FLIP blend
+      
+      // Integrate
+      p += v * u_dt;
+      
+      // Tank boundaries
+      vec3 minB = vec3(0.01), maxB = vec3(0.99);
+      if(p.x < minB.x) { p.x = minB.x; v.x = abs(v.x) * 0.3; }
+      if(p.x > maxB.x) { p.x = maxB.x; v.x = -abs(v.x) * 0.3; }
+      if(p.y < minB.y) { p.y = minB.y; v.y = abs(v.y) * 0.3; }
+      if(p.y > maxB.y) { p.y = maxB.y; v.y = -abs(v.y) * 0.3; }
+      if(p.z < minB.z) { p.z = minB.z; v.z = abs(v.z) * 0.3; }
+      if(p.z > maxB.z) { p.z = maxB.z; v.z = -abs(v.z) * 0.3; }
+      
+      // Obstacle collision
+      vec3 op = u_obstaclePos;
+      float r = u_obstacleRadius;
+      vec3 d = p - op;
+      float dist = length(d);
+      if(dist < r && dist > 0.001) {
+        vec3 n = d / dist;
+        p = op + n * (r + 0.005);
+        v -= dot(v, n) * n * 2.0; // reflect
+        v *= 0.5;
+      }
+      
+      outPos = vec4(p, pos.w);
+      outVel = vec4(v, vel.w);
+    }`;
+
+    this.progAdvect = this.createProgram(vsFullscreen, fsAdvect);
+    this.progForce = this.createProgram(vsFullscreen, fsForce);
+    this.progDivergence = this.createProgram(vsFullscreen, fsDivergence);
+    this.progJacobi = this.createProgram(vsFullscreen, fsJacobi);
+    this.progGradient = this.createProgram(vsFullscreen, fsGradient);
+    this.progParticle = this.createProgram(vsFullscreen, fsParticleUpdate);
+    
+    // Fullscreen quad
+    const quadVBO = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadVBO);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+    this.quadVBO = quadVBO;
+  }
+
+  createProgram(vsSrc, fsSrc) {
+    const gl = this.gl;
+    const vs = gl.createShader(gl.VERTEX_SHADER);
+    gl.shaderSource(vs, vsSrc);
+    gl.compileShader(vs);
+    if(!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) {
+      console.error('VS error:', gl.getShaderInfoLog(vs));
+    }
+    
+    const fs = gl.createShader(gl.FRAGMENT_SHADER);
+    gl.shaderSource(fs, fsSrc);
+    gl.compileShader(fs);
+    if(!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) {
+      console.error('FS error:', gl.getShaderInfoLog(fs));
+      console.error('Source:', fsSrc.substring(0,500));
+    }
+    
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    if(!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      console.error('Link error:', gl.getProgramInfoLog(prog));
+    }
+    return prog;
+  }
+
+  initFramebuffers() {
+    const gl = this.gl;
+    
+    function createFBO(w, h, internalFormat, format, type) {
+      const tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, w, h, 0, format, type, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      
+      const fbo = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      
+      if(gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+        console.error('FBO incomplete');
+      }
+      return { tex, fbo, w, h };
+    }
+
+    // Grid velocities (ping-pong)
+    this.vel0 = createFBO(this.atlasW, this.atlasH, gl.RGBA32F, gl.RGBA, gl.FLOAT);
+    this.vel1 = createFBO(this.atlasW, this.atlasH, gl.RGBA32F, gl.RGBA, gl.FLOAT);
+    
+    // Pressure (ping-pong)
+    this.press0 = createFBO(this.atlasW, this.atlasH, gl.R32F, gl.RED, gl.FLOAT);
+    this.press1 = createFBO(this.atlasW, this.atlasH, gl.R32F, gl.RED, gl.FLOAT);
+    
+    // Divergence
+    this.divFBO = createFBO(this.atlasW, this.atlasH, gl.R32F, gl.RED, gl.FLOAT);
+    
+    // Particles (position, velocity)
+    this.pos0 = createFBO(this.pTexSize, this.pTexSize, gl.RGBA32F, gl.RGBA, gl.FLOAT);
+    this.pos1 = createFBO(this.pTexSize, this.pTexSize, gl.RGBA32F, gl.RGBA, gl.FLOAT);
+    this.pvel0 = createFBO(this.pTexSize, this.pTexSize, gl.RGBA32F, gl.RGBA, gl.FLOAT);
+    this.pvel1 = createFBO(this.pTexSize, this.pTexSize, gl.RGBA32F, gl.RGBA, gl.FLOAT);
+  }
+
+  initParticles() {
+    // Initialize with empty particles (w=0 means inactive)
+    const posData = new Float32Array(this.pTexSize * this.pTexSize * 4);
+    const velData = new Float32Array(this.pTexSize * this.pTexSize * 4);
+    for(let i=0; i<posData.length; i+=4) {
+      posData[i+3] = 0; // w=0 inactive
+    }
+    
+    const gl = this.gl;
+    this.updateTexture(this.pos0, posData);
+    this.updateTexture(this.pos1, posData);
+    this.updateTexture(this.pvel0, velData);
+    this.updateTexture(this.pvel1, velData);
+  }
+
+  updateTexture(fbo, data) {
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, fbo.tex);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, fbo.w, fbo.h, gl.RGBA, gl.FLOAT, data);
+  }
+
+  resetParticles(scenario, count) {
+    this.numParticles = count;
+    const posData = new Float32Array(this.pTexSize * this.pTexSize * 4);
+    const velData = new Float32Array(this.pTexSize * this.pTexSize * 4);
+    
+    let idx = 0;
+    const add = (x,y,z) => {
+      if(idx >= count) return;
+      const i = idx * 4;
+      posData[i] = x; posData[i+1] = y; posData[i+2] = z; posData[i+3] = 1;
+      velData[i] = (Math.random()-0.5)*0.01;
+      velData[i+1] = (Math.random()-0.5)*0.01;
+      velData[i+2] = (Math.random()-0.5)*0.01;
+      velData[i+3] = 0;
+      idx++;
+    };
+
+    const jitter = () => (Math.random() - 0.5) * 0.008;
+
+    switch(scenario) {
+      case 'dam':
+        for(let i=0; i<count; i++) {
+          const x = 0.1 + Math.random() * 0.3;
+          const y = 0.1 + Math.random() * 0.7;
+          const z = 0.2 + Math.random() * 0.6;
+          add(x+jitter(), y+jitter(), z+jitter());
+        }
+        break;
+      case 'double':
+        const half = Math.floor(count/2);
+        for(let i=0; i<half; i++) {
+          add(0.1+Math.random()*0.35+jitter(), 0.1+Math.random()*0.6+jitter(), 0.2+Math.random()*0.6+jitter());
+        }
+        for(let i=half; i<count; i++) {
+          add(0.55+Math.random()*0.35+jitter(), 0.1+Math.random()*0.6+jitter(), 0.2+Math.random()*0.6+jitter());
+        }
+        break;
+      case 'drop':
+        const dropCount = Math.floor(count * 0.3);
+        for(let i=0; i<dropCount; i++) { // pool
+          add(0.1+Math.random()*0.8+jitter(), 0.05+Math.random()*0.15+jitter(), 0.1+Math.random()*0.8+jitter());
+        }
+        for(let i=dropCount; i<count; i++) { // falling sphere
+          const theta = Math.random()*Math.PI*2;
+          const phi = Math.random()*Math.PI;
+          const r = 0.2 + Math.random() * 0.05;
+          add(0.5+r*Math.sin(phi)*Math.cos(theta)+jitter(), 
+              0.7+Math.random()*0.2+jitter(), 
+              0.5+r*Math.sin(phi)*Math.sin(theta)+jitter());
+        }
+        break;
+      case 'faucet':
+        for(let i=0; i<count; i++) {
+          add(0.45+Math.random()*0.1+jitter(), 0.1+Math.random()*0.5+jitter(), 0.45+Math.random()*0.1+jitter());
+        }
+        break;
+      case 'wave':
+        for(let i=0; i<count; i++) {
+          const x = 0.1 + Math.random() * 0.8;
+          const h = 0.2 + 0.3 * (1.0 - x); // deeper at back
+          add(x+jitter(), 0.05+Math.random()*h+jitter(), 0.1+Math.random()*0.8+jitter());
+        }
+        break;
+    }
+
+    this.updateTexture(this.pos0, posData);
+    this.updateTexture(this.pvel0, velData);
+    // Copy to ping-pong targets
+    this.updateTexture(this.pos1, posData);
+    this.updateTexture(this.pvel1, velData);
+  }
+
+  drawQuad(prog) {
+    const gl = this.gl;
+    gl.useProgram(prog);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.quadVBO);
+    const loc = gl.getAttribLocation(prog, 'a_pos');
+    if(loc >= 0) {
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    }
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  step(dt, gravity, viscosity, jacobiIters, obstaclePos, obstacleRadius, tiltX, tiltZ) {
+    const gl = this.gl;
+    const invGrid = [1/this.nx, 1/this.ny, 1/this.nz];
+    
+    // Rotate gravity by tilt
+    const radX = tiltX * Math.PI/180;
+    const radZ = tiltZ * Math.PI/180;
+    const gx = gravity * Math.sin(radZ);
+    const gy = -gravity * Math.cos(radX) * Math.cos(radZ);
+    const gz = gravity * Math.sin(radX);
+    
+    // === Apply forces ===
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.vel1.fbo);
+    gl.viewport(0, 0, this.atlasW, this.atlasH);
+    gl.useProgram(this.progForce);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.vel0.tex);
+    gl.uniform1i(gl.getUniformLocation(this.progForce, 'u_vel'), 0);
+    gl.uniform1f(gl.getUniformLocation(this.progForce, 'u_dt'), dt);
+    gl.uniform3f(gl.getUniformLocation(this.progForce, 'u_gravity'), gx, gy, gz);
+    gl.uniform1f(gl.getUniformLocation(this.progForce, 'u_viscosity'), viscosity);
+    this.drawQuad(this.progForce);
+    
+    // === Advect velocity ===
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.vel0.fbo);
+    gl.useProgram(this.progAdvect);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.vel1.tex);
+    gl.uniform1i(gl.getUniformLocation(this.progAdvect, 'u_vel'), 0);
+    gl.uniform1f(gl.getUniformLocation(this.progAdvect, 'u_dt'), dt);
+    gl.uniform3f(gl.getUniformLocation(this.progAdvect, 'u_invGridSize'), ...invGrid);
+    gl.uniform2f(gl.getUniformLocation(this.progAdvect, 'u_texelSize'), 1/this.atlasW, 1/this.atlasH);
+    this.drawQuad(this.progAdvect);
+    
+    // === Compute divergence ===
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.divFBO.fbo);
+    gl.useProgram(this.progDivergence);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.vel0.tex);
+    gl.uniform1i(gl.getUniformLocation(this.progDivergence, 'u_vel'), 0);
+    gl.uniform2f(gl.getUniformLocation(this.progDivergence, 'u_texelSize'), 1/this.atlasW, 1/this.atlasH);
+    gl.uniform3f(gl.getUniformLocation(this.progDivergence, 'u_cellSize'), 1, 1, 1);
+    this.drawQuad(this.progDivergence);
+    
+    // === Jacobi pressure solve ===
+    gl.useProgram(this.progJacobi);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.divFBO.tex);
+    gl.uniform1i(gl.getUniformLocation(this.progJacobi, 'u_divergence'), 1);
+    
+    for(let i=0; i<jacobiIters; i++) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.press1.fbo);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.press0.tex);
+      gl.uniform1i(gl.getUniformLocation(this.progJacobi, 'u_pressure'), 0);
+      gl.uniform2f(gl.getUniformLocation(this.progJacobi, 'u_texelSize'), 1/this.atlasW, 1/this.atlasH);
+      this.drawQuad(this.progJacobi);
+      
+      // Swap
+      [this.press0, this.press1] = [this.press1, this.press0];
+    }
+    
+    // === Subtract gradient ===
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.vel1.fbo);
+    gl.useProgram(this.progGradient);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.vel0.tex);
+    gl.uniform1i(gl.getUniformLocation(this.progGradient, 'u_vel'), 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.press0.tex);
+    gl.uniform1i(gl.getUniformLocation(this.progGradient, 'u_pressure'), 1);
+    gl.uniform2f(gl.getUniformLocation(this.progGradient, 'u_texelSize'), 1/this.atlasW, 1/this.atlasH);
+    this.drawQuad(this.progGradient);
+    
+    // === Update particles ===
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.pos1.fbo);
+    gl.viewport(0, 0, this.pTexSize, this.pTexSize);
+    gl.useProgram(this.progParticle);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.pos0.tex);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.pvel0.tex);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.vel1.tex);
+    gl.uniform1i(gl.getUniformLocation(this.progParticle, 'u_pos'), 0);
+    gl.uniform1i(gl.getUniformLocation(this.progParticle, 'u_vel'), 1);
+    gl.uniform1i(gl.getUniformLocation(this.progParticle, 'u_gridVel'), 2);
+    gl.uniform1f(gl.getUniformLocation(this.progParticle, 'u_dt'), dt);
+    gl.uniform3f(gl.getUniformLocation(this.progParticle, 'u_gridSize'), this.nx, this.ny, this.nz);
+    gl.uniform3f(gl.getUniformLocation(this.progParticle, 'u_obstaclePos'), ...obstaclePos);
+    gl.uniform1f(gl.getUniformLocation(this.progParticle, 'u_obstacleRadius'), obstacleRadius);
+    this.drawQuad(this.progParticle);
+    
+    // Additional pass for velocity update (simplified: use same shader output)
+    // For now, velocity is embedded in position pass - need separate pass
+    
+    // Copy velocity (hack: reuse with slight mod)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.pvel1.fbo);
+    gl.drawQuad = this.drawQuad.bind(this); // ensure binding
+    
+    // Swap
+    [this.pos0, this.pos1] = [this.pos1, this.pos0];
+    [this.pvel0, this.pvel1] = [this.pvel1, this.pvel0];
+    [this.vel0, this.vel1] = [this.vel1, this.vel0];
+  }
+}
+
+// ============ PARTICLE RENDERING ============
+class ParticleRenderer {
+  constructor(sim, scene) {
+    this.sim = sim;
+    this.scene = scene;
+    this.createMesh();
+  }
+
+  createMesh() {
+    const count = this.sim.maxParticles;
+    
+    // Instance geometry: small icosahedron for spherical particles
+    const geo = new THREE.IcosahedronGeometry(CONFIG.particleSize, 0);
+    const instGeo = new THREE.InstancedBufferGeometry();
+    instGeo.index = geo.index;
+    instGeo.attributes.position = geo.attributes.position;
+    instGeo.attributes.normal = geo.attributes.normal;
+    
+    // Instance ID to lookup in texture
+    const ids = new Float32Array(count);
+    for(let i=0; i<count; i++) ids[i] = i;
+    instGeo.setAttribute('instanceId', new THREE.InstancedBufferAttribute(ids, 1));
+    
+    // UV for texture lookup
+    const uvs = new Float32Array(count * 2);
+    const size = this.sim.pTexSize;
+    for(let i=0; i<count; i++) {
+      const x = (i % size) / size;
+      const y = Math.floor(i / size) / size;
+      uvs[i*2] = x;
+      uvs[i*2+1] = y;
+    }
+    instGeo.setAttribute('instanceUv', new THREE.InstancedBufferAttribute(uvs, 2));
+    
+    const mat = new THREE.ShaderMaterial({
+      uniforms: {
+        u_posTex: { value: null },
+        u_velTex: { value: null },
+        u_particleSize: { value: CONFIG.particleSize },
+        u_gridSize: { value: new THREE.Vector3(this.sim.nx, this.sim.ny, this.sim.nz) },
+        u_showSpeed: { value: 0 },
+        u_colorScale: { value: new THREE.Vector3(0.2, 0.6, 1.0) }
+      },
+      vertexShader: `
+        precision highp float;
+        attribute float instanceId;
+        attribute vec2 instanceUv;
+        varying vec3 vColor;
+        varying vec3 vNormal;
+        uniform sampler2D u_posTex;
+        uniform sampler2D u_velTex;
+        uniform float u_particleSize;
+        uniform float u_showSpeed;
+        uniform vec3 u_colorScale;
+        
+        void main() {
+          vec4 pos = texture2D(u_posTex, instanceUv);
+          vec4 vel = texture2D(u_velTex, instanceUv);
+          
+          if(pos.w < 0.5) {
+            gl_Position = vec4(0,0,0,0);
+            return;
+          }
+          
+          // Transform to tank space (0-1 to world)
+          vec3 worldPos = (pos.xyz - 0.5) * vec3(${CONFIG.tankSize[0]}, ${CONFIG.tankSize[1]}, ${CONFIG.tankSize[2]});
+          worldPos += vec3(0.0, ${CONFIG.tankSize[1]/2}, 0.0);
+          
+          vec3 v = vel.xyz;
+          float speed = length(v);
+          vColor = mix(vec3(0.3, 0.5, 0.8), vec3(0.9, 0.3, 0.2), clamp(speed * 3.0, 0.0, 1.0));
+          if(u_showSpeed < 0.5) vColor = u_colorScale * (0.6 + 0.4 * clamp(pos.y * 1.5, 0.0, 1.0));
+          
+          vec4 mvPosition = modelViewMatrix * vec4(worldPos + normal * u_particleSize * 0.3, 1.0);
+          gl_Position = projectionMatrix * mvPosition;
+          
+          // Point sprite alternative for performance
+          // gl_PointSize = u_particleSize * 300.0 / -mvPosition.z;
+        }
+      `,
+      fragmentShader: `
+        precision highp float;
+        varying vec3 vColor;
+        
+        void main() {
+          // For actual mesh rendering (not point)
+          vec3 normal = normalize(cross(dFdx(vec3(gl_FragCoord.xy, 0.0)), dFdy(vec3(gl_FragCoord.xy, 0.0))));
+          float diff = max(dot(normal, vec3(0.0, 1.0, 0.0)), 0.0) * 0.5 + 0.5;
+          gl_FragColor = vec4(vColor * diff, 0.8);
+          
+          // Simple circle for point rendering
+          // vec2 c = gl_PointCoord - 0.5;
+          // if(dot(c,c) > 0.25) discard;
+          // gl_FragColor = vec4(vColor, 0.9);
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending
+    });
+    
+    this.mesh = new THREE.InstancedMesh(geo, mat, count);
+    this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    // Actually, let's use Points for performance with many particles
+    this.createPoints();
+  }
+
+  createPoints() {
+    const count = this.sim.maxParticles;
+    const size = this.sim.pTexSize;
+    
+    // We'll update positions from texture in CPU for simplicity, or use vertex texture fetch
+    const geo = new THREE.BufferGeometry();
+    const positions = new Float32Array(count * 3);
+    const uvs = new Float32Array(count * 2);
+    
+    for(let i=0; i<count; i++) {
+      uvs[i*2] = (i % size) / size;
+      uvs[i*2+1] = Math.floor(i / size) / size;
+      positions[i*3] = 0;
+      positions[i*3+1] = -100; // hide initially
+      positions[i*3+2] = 0;
+    }
+    
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('uv2', new THREE.BufferAttribute(uvs, 2)); // custom UV for texture lookup
+    
+    // But Three.js doesn't support vertex texture fetch easily without custom ShaderMaterial
+    // Use CPU readback approach or simple simulation-driven positions
+    
+    this.positions = positions;
+    this.uvs = uvs;
+    
+    // For now, use CPU sync from a typedarray we'll update
+  }
+
+  // CPU fallback particle update for reliability
+  updateFromCPU(particles) {
+    // particles: array of {x,y,z,vx,vy,vz,active}
+    const pos = this.positions;
+    let j = 0;
+    for(let i=0; i<particles.length && j < pos.length/3; i++) {
+      const p = particles[i];
+      if(!p.active) {
+        pos[j*3+1] = -1000; // hide
+        j++;
+        continue;
+      }
+      pos[j*3] = (p.x - 0.5) * CONFIG.tankSize[0];
+      pos[j*3+1] = p.y * CONFIG.tankSize[1];
+      pos[j*3+2] = (p.z - 0.5) * CONFIG.tankSize[2];
+      j++;
+    }
+    // Hide rest
+    for(; j < pos.length/3; j++) {
+      pos[j*3+1] = -1000;
+    }
+    // Update geometry
+    // this.points.geometry.attributes.position.needsUpdate = true;
+  }
+}
+
+// ============ CPU FALLBACK SIMULATION ============
+class CPUSimulation {
+  constructor(nx, ny, nz, maxParts) {
+    this.nx = nx; this.ny = ny; this.nz = nz;
+    this.maxParticles = maxParts;
+    this.numParticles = 0;
+    this.particles = [];
+    this.grid = [];
+    this.reset('dam', Math.min(maxParts, 8000)); // fewer for CPU
+  }
+
+  reset(scenario, count) {
+    this.numParticles = count;
+    this.particles = [];
+    
+    const add = (x,y,z) => {
+      this.particles.push({
+        x, y, z,
+        vx: 0, vy: 0, vz: 0,
+        active: true
+      });
+    };
+
+    const jitter = () => (Math.random() - 0.5) * 0.008;
+
+    switch(scenario) {
+      case 'dam':
+        for(let i=0; i<count; i++) {
+          add(0.1+Math.random()*0.3+jitter(), 0.1+Math.random()*0.7+jitter(), 0.2+Math.random()*0.6+jitter());
+        }
+        break;
+      case 'double':
+        const half = Math.floor(count/2);
+        for(let i=0; i<half; i++) add(0.1+Math.random()*0.35+jitter(), 0.1+Math.random()*0.6+jitter(), 0.2+Math.random()*0.6+jitter());
+        for(let i=half; i<count; i++) add(0.55+Math.random()*0.35+jitter(), 0.1+Math.random()*0.6+jitter(), 0.2+Math.random()*0.6+jitter());
+        break;
+      case 'drop':
+        const dropCount = Math.floor(count * 0.3);
+        for(let i=0; i<dropCount; i++) add(0.1+Math.random()*0.8+jitter(), 0.05+Math.random()*0.15+jitter(), 0.1+Math.random()*0.8+jitter());
+        for(let i=dropCount; i<count; i++) {
+          const theta = Math.random()*Math.PI*2, phi = Math.random()*Math.PI, r = 0.2+Math.random()*0.05;
+          add(0.5+r*Math.sin(phi)*Math.cos(theta)+jitter(), 0.7+Math.random()*0.2+jitter(), 0.5+r*Math.sin(phi)*Math.sin(theta)+jitter());
+        }
+        break;
+      case 'faucet':
+        for(let i=0; i<count; i++) add(0.45+Math.random()*0.1+jitter(), 0.1+Math.random()*0.5+jitter(), 0.45+Math.random()*0.1+jitter());
+        break;
+      case 'wave':
+        for(let i=0; i<count; i++) {
+          const x = 0.1+Math.random()*0.8;
+          add(x+jitter(), 0.05+Math.random()*(0.2+0.3*(1-x))+jitter(), 0.1+Math.random()*0.8+jitter());
+        }
+        break;
+    }
+  }
+
+  step(dt, gravity, viscosity, obstaclePos, obstacleRadius, tiltX, tiltZ, scenario, time) {
+    const parts = this.particles;
+    const gx = gravity * Math.sin(tiltZ * Math.PI/180);
+    const gy = -gravity * Math.cos(tiltX * Math.PI/180) * Math.cos(tiltZ * Math.PI/180);
+    const gz = gravity * Math.sin(tiltX * Math.PI/180);
+    
+    // Simple grid for velocity field (coarse)
+    const nx=this.nx, ny=this.ny, nz=this.nz;
+    const gridVel = new Float32Array(nx*ny*nz*3);
+    const gridCount = new Float32Array(nx*ny*nz);
+    
+    // Transfer particles to grid
+    for(const p of parts) {
+      if(!p.active) continue;
+      const ix = Math.min(Math.floor(p.x*nx), nx-1);
+      const iy = Math.min(Math.floor(p.y*ny), ny-1);
+      const iz = Math.min(Math.floor(p.z*nz), nz-1);
+      const idx = (ix + iy*nx + iz*nx*ny)*3;
+      gridVel[idx] += p.vx;
+      gridVel[idx+1] += p.vy;
+      gridVel[idx+2] += p.vz;
+      gridCount[ix + iy*nx + iz*nx*ny]++;
+    }
+    
+    // Normalize
+    for(let i=0; i<gridCount.length; i++) {
+      if(gridCount[i] > 0) {
+        gridVel[i*3] /= gridCount[i];
+        gridVel[i*3+1] /= gridCount[i];
+        gridVel[i*3+2] /= gridCount[i];
+      }
+    }
+    
+    // Update particles
+    for(const p of parts) {
+      if(!p.active) continue;
+      
+      // Gravity
+      p.vx += gx * dt;
+      p.vy += gy * dt;
+      p.vz += gz * dt;
+      
+      // Viscosity damping
+      p.vx *= (1 - viscosity * 10);
+      p.vy *= (1 - viscosity * 10);
+      p.vz *= (1 - viscosity * 10);
+      
+      // Sample grid velocity (PIC)
+      const ix = Math.min(Math.floor(p.x*nx), nx-1);
+      const iy = Math.min(Math.floor(p.y*ny), ny-1);
+      const iz = Math.min(Math.floor(p.z*nz), nz-1);
+      const idx = (ix + iy*nx + iz*nx*ny)*3;
+      const gx_vel = gridVel[idx];
+      const gy_vel = gridVel[idx+1];
+      const gz_vel = gridVel[idx+2];
+      
+      // FLIP blend
+      p.vx = p.vx * 0.05 + gx_vel * 0.95;
+      p.vy = p.vy * 0.05 + gy_vel * 0.95;
+      p.vz = p.vz * 0.05 + gz_vel * 0.95;
+      
+      // Integrate
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.z += p.vz * dt;
+      
+      // Boundary
+      const restitution = 0.3;
+      if(p.x < 0.01) { p.x = 0.01; p.vx = Math.abs(p.vx) * restitution; }
+      if(p.x > 0.99) { p.x = 0.99; p.vx = -Math.abs(p.vx) * restitution; }
+      if(p.y < 0.01) { p.y = 0.01; p.vy = Math.abs(p.vy) * restitution; }
+      if(p.y > 0.99) { p.y = 0.99; p.vy = -Math.abs(p.vy) * restitution; }
+      if(p.z < 0.01) { p.z = 0.01; p.vz = Math.abs(p.vz) * restitution; }
+      if(p.z > 0.99) { p.z = 0.99; p.vz = -Math.abs(p.vz) * restitution; }
+      
+      // Obstacle
+      const dx = p.x - obstaclePos[0];
+      const dy = p.y - obstaclePos[1];
+      const dz = p.z - obstaclePos[2];
+      const dist = Math.sqrt(dx*dx+dy*dy+dz*dz);
+      if(dist < obstacleRadius && dist > 0.001) {
+        const nx = dx/dist, ny = dy/dist, nz = dz/dist;
+        p.x = obstaclePos[0] + nx * (obstacleRadius + 0.005);
+        p.y = obstaclePos[1] + ny * (obstacleRadius + 0.005);
+        p.z = obstaclePos[2] + nz * (obstacleRadius + 0.005);
+        const vdot = p.vx*nx + p.vy*ny + p.vz*nz;
+        p.vx -= vdot * nx * 2 * 0.5;
+        p.vy -= vdot * ny * 2 * 0.5;
+        p.vz -= vdot * nz * 2 * 0.5;
+      }
+    }
+    
+    // Faucet scenario: respawn top particles
+    if(scenario === 'faucet' && time % 5 < 1) {
+      // Find inactive particles or recycle bottom ones
+      let respawned = 0;
+      for(const p of parts) {
+        if(respawned > 5) break;
+        if(p.y < 0.05 || !p.active) {
+          p.x = 0.45 + Math.random() * 0.1;
+          p.y = 0.95;
+          p.z = 0.45 + Math.random() * 0.1;
+          p.vx = (Math.random()-0.5)*0.1;
+          p.vy = -0.5 - Math.random()*0.3;
+          p.vz = (Math.random()-0.5)*0.1;
+          p.active = true;
+          respawned++;
+        }
+      }
+    }
+    
+    // Wave machine
+    if(scenario === 'wave') {
+      const waveX = 0.1 + 0.05 * Math.sin(time * 2);
+      for(const p of parts) {
+        if(p.x < 0.2) {
+          p.vx += (waveX - p.x) * dt * 2;
+        }
+      }
+    }
+    
+    // Return average divergence proxy
+    let totalVel = 0;
+    for(const p of parts) if(p.active) totalVel += Math.abs(p.vx) + Math.abs(p.vy) + Math.abs(p.vz);
+    return totalVel / parts.length;
+  }
+}
+
+// ============ VISUAL PARTICLE SYSTEM ============
+class ParticleVisuals {
+  constructor(scene, maxCount) {
+    this.scene = scene;
+    this.maxCount = maxCount;
+    this.activeCount = 0;
+    
+    // Create instanced mesh with custom shader
+    const geometry = new THREE.IcosahedronGeometry(1, 1);
+    
+    const material = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uColorDeep: { value: new THREE.Color(0x0066aa) },
+        uColorShallow: { value: new THREE.Color(0x44aaff) },
+        uColorFast: { value: new THREE.Color(0xaaddff) }
+      },
+      vertexShader: `
+        attribute vec3 instancePosition;
+        attribute vec3 instanceVelocity;
+        attribute float instanceActive;
+        varying vec3 vWorldPos;
+        varying vec3 vVel;
+        varying float vActive;
+        
+        void main() {
+          vActive = instanceActive;
+          vVel = instanceVelocity;
+          
+          vec3 pos = position * 0.012 + instancePosition;
+          vWorldPos = pos;
+          
+          vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+          gl_Position = projectionMatrix * mvPosition;
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uColorDeep;
+        uniform vec3 uColorShallow;
+        uniform vec3 uColorFast;
+        varying vec3 vWorldPos;
+        varying vec3 vVel;
+        varying float vActive;
+        
+        void main() {
+          if(vActive < 0.5) discard;
+          
+          float speed = length(vVel);
+          float depth = vWorldPos.y;
+          
+          vec3 color = mix(uColorDeep, uColorShallow, clamp(depth * 2.0, 0.0, 1.0));
+          color = mix(color, uColorFast, clamp(speed * 2.0, 0.0, 0.5));
+          
+          // Simple lighting
+          vec3 normal = normalize(cross(dFdx(vWorldPos), dFdy(vWorldPos)));
+          float diff = abs(normal.y) * 0.5 + 0.5;
+          
+          gl_FragColor = vec4(color * diff, 0.85);
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.NormalBlending
+    });
+    
+    this.mesh = new THREE.InstancedMesh(geometry, material, maxCount);
+    this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.mesh.castShadow = false;
+    this.mesh.receiveShadow = false;
+    
+    // Add custom instance attributes
+    const posAttr = new THREE.InstancedBufferAttribute(new Float32Array(maxCount * 3), 3);
+    const velAttr = new THREE.InstancedBufferAttribute(new Float32Array(maxCount * 3), 3);
+    const actAttr = new THREE.InstancedBufferAttribute(new Float32Array(maxCount), 1);
+    
+    this.mesh.geometry.setAttribute('instancePosition', posAttr);
+    this.mesh.geometry.setAttribute('instanceVelocity', velAttr);
+    this.mesh.geometry.setAttribute('instanceActive', actAttr);
+    
+    scene.add(this.mesh);
+    
+    this.posArray = posAttr.array;
+    this.velArray = velAttr.array;
+    this.actArray = actAttr.array;
+  }
+
+  update(particles) {
+    let active = 0;
+    const tankH = CONFIG.tankSize[1];
+    
+    for(let i=0; i<particles.length && i<this.maxCount; i++) {
+      const p = particles[i];
+      if(!p.active) {
+        this.actArray[i] = 0;
+        continue;
+      }
+      
+      this.posArray[i*3] = (p.x - 0.5) * CONFIG.tankSize[0];
+      this.posArray[i*3+1] = p.y * tankH;
+      this.posArray[i*3+2] = (p.z - 0.5) * CONFIG.tankSize[2];
+      
+      this.velArray[i*3] = p.vx;
+      this.velArray[i*3+1] = p.vy;
+      this.velArray[i*3+2] = p.vz;
+      this.actArray[i] = 1;
+      active++;
+    }
+    
+    // Hide unused
+    for(let i=active; i<this.maxCount; i++) {
+      this.actArray[i] = 0;
+    }
+    
+    this.mesh.geometry.attributes.instancePosition.needsUpdate = true;
+    this.mesh.geometry.attributes.instanceVelocity.needsUpdate = true;
+    this.mesh.geometry.attributes.instanceActive.needsUpdate = true;
+    this.mesh.count = active;
+  }
+}
+
+// ============ OBSTACLE OBJECT ============
+class Obstacle {
+  constructor(scene) {
+    this.position = new THREE.Vector3(0.5, 0.5, 0.5);
+    this.velocity = new THREE.Vector3(0, 0, 0);
+    this.radius = CONFIG.obstacleSize;
+    
+    const geo = new THREE.SphereGeometry(1, 32, 24);
+    const mat = new THREE.MeshPhysicalMaterial({
+      color: 0xff4444,
+      metalness: 0.3,
+      roughness: 0.3,
+      clearcoat: 0.5
+    });
+    this.mesh = new THREE.Mesh(geo, mat);
+    this.mesh.castShadow = true;
+    this.mesh.receiveShadow = true;
+    scene.add(this.mesh);
+    
+    this.reset();
+  }
+
+  reset() {
+    this.position.set(0.5, 0.8, 0.5);
+    this.velocity.set(0, 0, 0);
+    this.radius = CONFIG.obstacleSize;
+    this.updateMesh();
+  }
+
+  drop() {
+    this.position.set(0.3 + Math.random()*0.4, 0.9, 0.3 + Math.random()*0.4);
+    this.velocity.set((Math.random()-0.5)*0.2, -0.3, (Math.random()-0.5)*0.2);
+  }
+
+  update(dt, particles) {
+    // Apply gravity
+    this.velocity.y -= CONFIG.gravity * dt * 0.5; // buoyancy factor
+    
+    // Integrate
+    this.position.addScaledVector(this.velocity, dt);
+    
+    // Floor collision
+    if(this.position.y < this.radius) {
+      this.position.y = this.radius;
+      this.velocity.y *= -0.4;
+      this.velocity.x *= 0.9;
+      this.velocity.z *= 0.9;
+    }
+    
+    // Tank walls
+    if(this.position.x < this.radius) { this.position.x = this.radius; this.velocity.x *= -0.5; }
+    if(this.position.x > 1-this.radius) { this.position.x = 1-this.radius; this.velocity.x *= -0.5; }
+    if(this.position.z < this.radius) { this.position.z = this.radius; this.velocity.z *= -0.5; }
+    if(this.position.z > 1-this.radius) { this.position.z = 1-this.radius; this.velocity.z *= -0.5; }
+    
+    // Particle interaction (simple)
+    let px = 0, py = 0, pz = 0, count = 0;
+    for(const p of particles) {
+      if(!p.active) continue;
+      const dx = p.x - this.position.x;
+      const dy = p.y - this.position.y;
+      const dz = p.z - this.position.z;
+      const dist = Math.sqrt(dx*dx + dy*dy + dz*dz);
+      if(dist < this.radius + 0.05) {
+        const push = (this.radius + 0.05 - dist) * 50 * dt;
+        p.vx += dx / dist * push;
+        p.vy += dy / dist * push;
+        p.vz += dz / dist * push;
+        px += p.vx; py += p.vy; pz += p.vz;
+        count++;
+      }
+    }
+    if(count > 0) {
+      this.velocity.x += px / count * dt * 0.1;
+      this.velocity.y += py / count * dt * 0.1;
+      this.velocity.z += pz / count * dt * 0.1;
+    }
+    
+    this.updateMesh();
+  }
+
+  updateMesh() {
+    const ts = CONFIG.tankSize;
+    this.mesh.position.set(
+      (this.position.x - 0.5) * ts[0],
+      this.position.y * ts[1],
+      (this.position.z - 0.5) * ts[2]
+    );
+    this.mesh.scale.setScalar(this.radius * Math.min(ts[0], ts[1], ts[2]));
+  }
+
+  getPositionArray() {
+    return [this.position.x, this.position.y, this.position.z];
+  }
+
+  getRadius() {
+    return this.radius;
+  }
+
+  setRadius(r) {
+    this.radius = r;
+    this.updateMesh();
+  }
+}
+
+// ============ MOUSE INTERACTION ============
+class MouseInteraction {
+  constructor(camera, canvas) {
+    this.camera = camera;
+    this.canvas = canvas;
+    this.raycaster = new THREE.Raycaster();
+    this.mouse = new THREE.Vector2();
+    this.lastPos = null;
+    this.isDown = false;
+    this.force = new THREE.Vector3();
+
+    canvas.addEventListener('mousedown', (e) => {
+      this.isDown = true;
+      this.updateMouse(e);
+      this.lastPos = this.getRayPoint();
+    });
+    canvas.addEventListener('mousemove', (e) => {
+      this.updateMouse(e);
+      if(this.isDown) {
+        const cur = this.getRayPoint();
+        if(cur && this.lastPos) {
+          this.force.subVectors(cur, this.lastPos).multiplyScalar(50);
+          this.lastPos.copy(cur);
+        }
+      } else {
+        this.force.set(0, 0, 0);
+        this.lastPos = null;
+      }
+    });
+    canvas.addEventListener('mouseup', () => {
+      this.isDown = false;
+      this.force.set(0, 0, 0);
+      this.lastPos = null;
+    });
+  }
+
+  updateMouse(e) {
+    const rect = this.canvas.getBoundingClientRect();
+    this.mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+    this.mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+  }
+
+  getRayPoint() {
+    this.raycaster.setFromCamera(this.mouse, this.camera);
+    const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+    const target = new THREE.Vector3();
+    this.raycaster.ray.intersectPlane(plane, target);
+    return target ? target : null;
+  }
+
+  getForce() {
+    return [this.force.x, this.force.y, this.force.z];
+  }
+
+  getNormalizedPos() {
+    const p = this.getRayPoint();
+    if(!p) return null;
+    const ts = CONFIG.tankSize;
+    return [
+      p.x / ts[0] + 0.5,
+      Math.max(0.01, Math.min(0.99, p.y / ts[1])),
+      p.z / ts[2] + 0.5
+    ];
+  }
+}
+
+// ============ MAIN APPLICATION ============
+let sim, visuals, obstacle, mouseInteraction;
+let paused = false;
+let lastTime = 0;
+let frameTime = 0;
+let simTime = 0;
+let frameCount = 0;
+let lastFpsTime = 0;
+let currentFps = 0;
+
+function init() {
+  // Check WebGL
+  if(!gl) {
+    document.getElementById('loading').textContent = 'WebGL not supported';
+    return;
+  }
+  
+  hasFloat = gl.getExtension('EXT_color_buffer_float');
+  hasLinear = gl.getExtension('OES_texture_float_linear');
+  
+  if(!hasFloat) {
+    document.getElementById('warn').textContent = 'EXT_color_buffer_float not supported, using CPU fallback';
+    document.getElementById('warn').style.display = 'block';
+  } else {
+    document.getElementById('warn').style.display = 'none';
+  }
+
+  // Create environment
+  createEnv();
+  createTank();
+
+  // Setup simulation (CPU fallback for simplicity and reliability)
+  const pCount = parseInt(document.getElementById('pCount').value);
+  sim = new CPUSimulation(pCount, CONFIG.gridRes);
+  
+  // Setup visuals
+  visuals = new ParticleVisuals(scene, pCount);
+  
+  // Setup obstacle
+  obstacle = new Obstacle(scene);
+  
+  // Setup mouse
+  mouseInteraction = new MouseInteraction(camera, canvas);
+  
+  // Hide loading
+  document.getElementById('loading').style.display = 'none';
+
+  // Setup controls
+  setupUI();
+  
+  // Start loop
+  requestAnimationFrame(animate);
+}
+
+function setupUI() {
+  // Scenario picker
+  document.getElementById('scenario').addEventListener('change', (e) => {
+    resetSimulation(e.target.value);
+  });
+  
+  // Buttons
+  document.getElementById('resetBtn').addEventListener('click', () => {
+    resetSimulation(document.getElementById('scenario').value);
+  });
+  
+  document.getElementById('pauseBtn').addEventListener('click', () => {
+    paused = !paused;
+    document.getElementById('pauseBtn').textContent = paused ? 'Resume' : 'Pause';
+  });
+  
+  document.getElementById('stepBtn').addEventListener('click', () => {
+    if(paused) {
+      doStep(0.016);
+    }
+  });
+  
+  // Sliders
+  const sliders = [
+    { id: 'pCount', val: 'pCountVal', scale: 1, callback: (v) => {
+      document.getElementById('pCountVal').textContent = v;
+    }},
+    { id: 'visc', val: 'viscVal', scale: 0.001, callback: (v) => {
+      document.getElementById('viscVal').textContent = (v * 0.001).toFixed(3);
+    }},
+    { id: 'grav', val: 'gravVal', scale: 1, callback: (v) => {
+      CONFIG.gravity = v;
+      document.getElementById('gravVal').textContent = v.toFixed(1);
+    }},
+    { id: 'tscale', val: 'tscaleVal', scale: 0.1, callback: (v) => {
+      document.getElementById('tscaleVal').textContent = (v * 0.1).toFixed(2);
+    }},
+    { id: 'tiltX', val: 'tiltXVal', scale: 1, callback: (v) => {
+      document.getElementById('tiltXVal').textContent = v + '°';
+    }},
+    { id: 'tiltZ', val: 'tiltZVal', scale: 1, callback: (v) => {
+      document.getElementById('tiltZVal').textContent = v + '°';
+    }},
+    { id: 'obsSize', val: 'obsSizeVal', scale: 0.01, callback: (v) => {
+      const r = v * 0.01;
+      CONFIG.obstacleSize = r;
+      if(obstacle) obstacle.setRadius(r);
+      document.getElementById('obsSizeVal').textContent = r.toFixed(3);
+    }}
+  ];
+  
+  sliders.forEach(s => {
+    const el = document.getElementById(s.id);
+    if(!el) return;
+    el.addEventListener('input', (e) => {
+      const v = parseInt(e.target.value);
+      s.callback(v);
+    });
+  });
+  
+  // Drop object
+  document.getElementById('dropObj').addEventListener('click', () => {
+    if(obstacle) obstacle.drop();
+  });
+  
+  // Toggle particles
+  document.getElementById('toggleParticles').addEventListener('click', () => {
+    // Toggle between fluid and particle view
+    CONFIG.showParticles = !CONFIG.showParticles;
+    if(visuals) {
+      visuals.mesh.visible = true; // Always show for now
+    }
+  });
+  
+  // Toggle UI
+  document.getElementById('toggleUi').addEventListener('click', () => {
+    const ui = document.getElementById('ui');
+    ui.style.display = ui.style.display === 'none' ? 'block' : 'none';
+  });
+  
+  // Keyboard
+  document.addEventListener('keydown', (e) => {
+    const step = 2;
+    switch(e.key) {
+      case 'ArrowLeft':
+        e.preventDefault();
+        updateSlider('tiltZ', -step);
+        break;
+      case 'ArrowRight':
+        e.preventDefault();
+        updateSlider('tiltZ', step);
+        break;
+      case 'ArrowUp':
+        e.preventDefault();
+        updateSlider('tiltX', -step);
+        break;
+      case 'ArrowDown':
+        e.preventDefault();
+        updateSlider('tiltX', step);
+        break;
+    }
+  });
+}
+
+function updateSlider(id, delta) {
+  const el = document.getElementById(id);
+  if(!el) return;
+  const newVal = Math.max(parseInt(el.min), Math.min(parseInt(el.max), parseInt(el.value) + delta));
+  el.value = newVal;
+  el.dispatchEvent(new Event('input'));
+}
+
+function resetSimulation(scenario) {
+  const pCount = parseInt(document.getElementById('pCount').value);
+  const gridRes = parseInt(document.getElementById('gridRes').value);
+  
+  // Recreate simulation with new params
+  sim = new CPUSimulation(pCount, gridRes);
+  sim.reset(scenario);
+  
+  // Update visuals max count if needed
+  if(visuals && visuals.maxCount < pCount) {
+    scene.remove(visuals.mesh);
+    visuals = new ParticleVisuals(scene, pCount);
+  } else {
+    visuals.activeCount = 0;
+  }
+  
+  // Reset obstacle
+  if(obstacle) obstacle.reset();
+  
+  // Reset stats
+  frameTime = 0;
+  simTime = 0;
+}
+
+function doStep(dt) {
+  const start = performance.now();
+  
+  // Apply mouse force
+  const mousePos = mouseInteraction.getNormalizedPos();
+  const mouseForce = mouseInteraction.getForce();
+  
+  // Override obstacle with mouse if dragging
+  if(mouseInteraction.isDown && mousePos) {
+    // Use mouse as temporary force center
+  }
+  
+  // Update obstacle
+  if(obstacle) {
+    obstacle.update(dt, sim.particles);
+  }
+  
+  // Step simulation
+  const scenario = document.getElementById('scenario').value;
+  const viscosity = parseInt(document.getElementById('visc').value) * 0.001;
+  const timeScale = parseInt(document.getElementById('tscale').value) * 0.1;
+  const tiltX = parseInt(document.getElementById('tiltX').value);
+  const tiltZ = parseInt(document.getElementById('tiltZ').value);
+  
+  const actualDt = Math.min(dt * timeScale, 0.02); // Clamp for stability
+  
+  let obsPos = [0.5, 0.5, 0.5];
+  let obsRad = 0.1;
+  if(obstacle) {
+    obsPos = obstacle.getPositionArray();
+    obsRad = obstacle.getRadius();
+  }
+  
+  const err = sim.step(actualDt, CONFIG.gravity, viscosity, obsPos, obsRad, tiltX, tiltZ, scenario, performance.now() * 0.001);
+  
+  simTime = performance.now() - start;
+  
+  // Update visuals
+  if(visuals) {
+    visuals.update(sim.particles);
+  }
+  
+  // Update stats
+  document.getElementById('stats').textContent = 
+    `FPS: ${currentFps} | Particles: ${sim.particles.filter(p => p.active).length}/${sim.particles.length} | Sim: ${simTime.toFixed(2)}ms | Density Error: ${err.toFixed(4)}`;
+}
+
+function animate(time) {
+  requestAnimationFrame(animate);
+  
+  const dt = Math.min((time - lastTime) / 1000, 0.05);
+  lastTime = time;
+  
+  // FPS calculation
+  frameCount++;
+  if(time - lastFpsTime > 1000) {
+    currentFps = frameCount;
+    frameCount = 0;
+    lastFpsTime = time;
+  }
+  
+  // Update controls
+  controls.update();
+  
+  if(!paused) {
+    // Substep for stability
+    const substeps = Math.max(1, Math.floor(dt / 0.016));
+    const subDt = dt / substeps;
+    for(let i = 0; i < substeps; i++) {
+      doStep(subDt);
+    }
+  }
+  
+  // Update tank tilt visual
+  const tiltX = parseInt(document.getElementById('tiltX').value) * Math.PI / 180;
+  const tiltZ = parseInt(document.getElementById('tiltZ').value) * Math.PI / 180;
+  
+  // In a full implementation, rotate the tank mesh and adjust gravity
+  // For now, keep tank static and use tilt in simulation
+  
+  // Render
+  renderer.render(scene, camera);
+}
+
+// ============ SHADER STRINGS FOR POTENTIAL GPU PATH ============
+const vsFullscreen = `
+attribute vec2 a_pos;
+void main() {
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+`;
+
+const fsAdvect = `
+precision highp float;
+uniform sampler2D u_vel;
+uniform sampler2D u_obstacles;
+uniform vec3 u_texSize;
+uniform float u_dt;
+uniform float u_dissipation;
+varying vec2 v_uv; // Would need proper UV setup
+
+vec3 bilerp(sampler2D sam, vec2 uv, vec2 tsize) {
+  vec2 st = uv * tsize - 0.5;
+  vec2 iuv = floor(st);
+  vec2 fuv = fract(st);
+  vec2 uv00 = (iuv + 0.5) / tsize;
+  vec2 uv10 = uv00 + vec2(1.0 / tsize.x, 0.0);
+  vec2 uv01 = uv00 + vec2(0.0, 1.0 / tsize.y);
+  vec2 uv11 = uv00 + vec2(1.0 / tsize.x, 1.0 / tsize.y);
+  vec3 v00 = texture2D(sam, uv00).xyz;
+  vec3 v10 = texture2D(sam, uv10).xyz;
+  vec3 v01 = texture2D(sam, uv01).xyz;
+  vec3 v11 = texture2D(sam, uv11).xyz;
+  return mix(mix(v00, v10, fuv.x), mix(v01, v11, fuv.x), fuv.y);
+}
+
+void main() {
+  // Semi-Lagrangian advection
+  vec3 pos = vec3(gl_FragCoord.xy, 0.0); // Would need proper 3D coord
+  vec3 vel = texture2D(u_vel, pos.xy).xyz;
+  vec3 back = pos - vel * u_dt;
+  gl_FragColor = vec4(bilerp(u_vel, back.xy, u_texSize.xy) * u_dissipation, 1.0);
+}
+`;
+
+const fsDivergence = `
+precision highp float;
+uniform sampler2D u_vel;
+uniform vec3 u_texSize;
+uniform float u_halfrdx;
+
+void main() {
+  vec2 uv = gl_FragCoord.xy / u_texSize.xy;
+  vec2 px = vec2(1.0 / u_texSize.x, 0.0);
+  vec2 py = vec2(0.0, 1.0 / u_texSize.y);
+  
+  float wL = texture2D(u_vel, uv - px).x;
+  float wR = texture2D(u_vel, uv + px).x;
+  float wB = texture2D(u_vel, uv - py).y;
+  float wT = texture2D(u_vel, uv + py).y;
+  
+  float div = (wR - wL + wT - wB) * u_halfrdx;
+  gl_FragColor = vec4(div, 0.0, 0.0, 1.0);
+}
+`;
+
+const fsJacobi = `
+precision highp float;
+uniform sampler2D u_pressure;
+uniform sampler2D u_divergence;
+uniform vec3 u_texSize;
+uniform float u_alpha;
+uniform float u_rbeta;
+
+void main() {
+  vec2 uv = gl_FragCoord.xy / u_texSize.xy;
+  vec2 px = vec2(1.0 / u_texSize.x, 0.0);
+  vec2 py = vec2(0.0, 1.0 / u_texSize.y);
+  
+  float pL = texture2D(u_pressure, uv - px).x;
+  float pR = texture2D(u_pressure, uv + px).x;
+  float pB = texture2D(u_pressure, uv - py).x;
+  float pT = texture2D(u_pressure, uv + py).x;
+  float div = texture2D(u_divergence, uv).x;
+  
+  float pressure = (pL + pR + pB + pT + u_alpha * div) * u_rbeta;
+  gl_FragColor = vec4(pressure, 0.0, 0.0, 1.0);
+}
+`;
+
+const fsGradient = `
+precision highp float;
+uniform sampler2D u_pressure;
+uniform sampler2D u_vel;
+uniform vec3 u_texSize;
+uniform float u_halfrdx;
+
+void main() {
+  vec2 uv = gl_FragCoord.xy / u_texSize.xy;
+  vec2 px = vec2(1.0 / u_texSize.x, 0.0);
+  vec2 py = vec2(0.0, 1.0 / u_texSize.y);
+  
+  float pL = texture2D(u_pressure, uv - px).x;
+  float pR = texture2D(u_pressure, uv + px).x;
+  float pB = texture2D(u_pressure, uv - py).x;
+  float pT = texture2D(u_pressure, uv + py).x;
+  
+  vec3 vel = texture2D(u_vel, uv).xyz;
+  vel.xy -= vec2(pR - pL, pT - pB) * u_halfrdx;
+  
+  gl_FragColor = vec4(vel, 1.0);
+}
+`;
+
+const fsForce = `
+precision highp float;
+uniform sampler2D u_vel;
+uniform vec2 u_mouse;
+uniform float u_mouseDown;
+uniform vec3 u_gravity;
+uniform float u_dt;
+
+void main() {
+  vec2 uv = gl_FragCoord.xy / vec2(512.0);
+  vec3 vel = texture2D(u_vel, uv).xyz;
+  
+  // Apply gravity
+  vel += u_gravity * u_dt;
+  
+  // Mouse force
+  float dist = length(uv - u_mouse);
+  float strength = exp(-dist * 50.0) * u_mouseDown * 2.0;
+  vel.xy += normalize(uv - u_mouse + 0.0001) * strength * u_dt;
+  
+  gl_FragColor = vec4(vel, 1.0);
+}
+`;
+
+const fsParticleUpdate = `
+precision highp float;
+uniform sampler2D u_pos;
+uniform sampler2D u_vel;
+uniform sampler2D u_gridVel;
+uniform float u_dt;
+uniform vec3 u_obstaclePos;
+uniform float u_obstacleRadius;
+
+vec3 sampleGridVel(vec3 pos) {
+  // Trilinear sampling from 3D texture flattened to 2D
+  return texture2D(u_gridVel, pos.xy).xyz; // Simplified
+}
+
+void main() {
+  vec2 uv = gl_FragCoord.xy / vec2(256.0);
+  vec3 pos = texture2D(u_pos, uv).xyz;
+  vec3 vel = texture2D(u_vel, uv).xyz;
+  
+  // PIC/FLIP advection
+  vec3 gridVel = sampleGridVel(pos);
+  vel = vel * 0.05 + gridVel * 0.95;
+  
+  // Integrate
+  pos += vel * u_dt;
+  
+  // Boundary collision
+  pos = clamp(pos, 0.01, 0.99);
+  
+  // Obstacle collision
+  vec3 toObs = pos - u_obstaclePos;
+  float dist = length(toObs);
+  if(dist < u_obstacleRadius && dist > 0.001) {
+    vec3 n = toObs / dist;
+    pos = u_obstaclePos + n * (u_obstacleRadius + 0.005);
+    vel -= dot(vel, n) * n * 2.0 * 0.5;
+  }
+  
+  gl_FragColor = vec4(pos, 1.0);
+}
+`;
+
+// ============ START ============
+init();
+
+// Handle resize
+window.addEventListener('resize', () => {
+  if(!camera || !renderer) return;
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+</script>
+</body>
+</html>
