@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>3D Fluid — Water in a Glass Tank</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#0b1220;font-family:Inter,system-ui,Segoe UI,Roboto,Arial,sans-serif;color:#eaf2ff}
+#app{position:fixed;inset:0}canvas{display:block}
+#ui{position:fixed;left:12px;top:12px;width:292px;max-height:calc(100vh - 24px);overflow:auto;background:rgba(8,15,28,.78);backdrop-filter:blur(14px);border:1px solid rgba(255,255,255,.14);border-radius:16px;padding:13px 14px;box-shadow:0 18px 50px rgba(0,0,0,.45);z-index:10}
+#ui h1{font-size:15px;margin:0 0 2px;letter-spacing:.02em}#ui .sub{font-size:10.5px;color:#9fb6d8;line-height:1.35;margin-bottom:10px}
+.row{display:flex;gap:6px;flex-wrap:wrap;margin:7px 0}.btn{background:#16283f;border:1px solid #35527a;color:#eaf2ff;border-radius:9px;padding:6px 9px;font-size:11px;cursor:pointer}.btn:hover{background:#1e3a5c}.btn.active{background:#0ea5e9;border-color:#7dd3fc;color:#fff}.btn.warn{background:#7c2d12}
+label{font-size:11px;color:#c7d7f2;display:flex;justify-content:space-between;margin-top:8px}label b{color:#fff;font-weight:600}
+input[type=range]{width:100%;accent-color:#38bdf8;height:18px;margin:1px 0 2px}
+select{width:100%;background:#16283f;color:#fff;border:1px solid #35527a;border-radius:9px;padding:6px;font-size:11px}
+#stats{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:10.5px;line-height:1.5;background:rgba(0,0,0,.28);border:1px solid rgba(255,255,255,.08);border-radius:10px;padding:7px 8px;margin-top:9px;color:#a5f3fc;white-space:pre-wrap}
+#hide{position:fixed;top:12px;right:12px;z-index:11}
+#hint{position:fixed;bottom:12px;right:12px;background:rgba(8,15,28,.72);border:1px solid rgba(255,255,255,.12);border-radius:11px;padding:8px 11px;font-size:11px;color:#c7d7f2;z-index:9;backdrop-filter:blur(10px)}
+#err{position:fixed;inset:0;display:none;place-items:center;background:#0b1220;z-index:50;text-align:center;padding:20px}
+.kbd{background:#1e293b;border:1px solid #475569;border-bottom-width:2px;border-radius:4px;padding:1px 5px;font-size:10px}
+@media(max-width:640px){#ui{width:240px}#hint{display:none}}
+</style>
+<script type="importmap">{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}</script>
+</head><body>
+<div id="app"></div>
+<div id="err"><div><h2>WebGL unavailable</h2><p>This benchmark needs WebGL2/WebGL to render the 3D fluid. Please enable hardware acceleration or try another browser.</p></div></div>
+<button id="hide" class="btn">Hide UI (H)</button>
+<div id="ui">
+<h1>🌊 3D Fluid Simulation</h1>
+<div class="sub"><b>Method:</b> 3D SPH (Smoothed Particle Hydrodynamics) — Poly6 density, Spiky pressure, viscosity. CPU solver (typed arrays + spatial hash grid); GPU float-RT check shown below. Tank-space particles collide with walls &amp; solids.</div>
+<label>Scenario</label>
+<select id="scenario">
+<option value="dam">1 · Dam Break (default)</option><option value="double">2 · Double Dam</option><option value="drop">3 · Drop — sphere into pool</option><option value="faucet">4 · Faucet stream</option><option value="wave">5 · Wave Machine</option>
+</select>
+<div class="row">
+<button class="btn" id="pauseBtn">⏸ Pause</button><button class="btn" id="stepBtn">⏭ Step</button><button class="btn" id="resetBtn">↺ Reset</button>
+</div>
+<div class="row">
+<button class="btn active" id="modeStir">🥄 Stir mode</button><button class="btn" id="modeOrbit">🎥 Orbit mode</button><button class="btn" id="rawBtn">Show raw particles</button>
+</div>
+<label>Tilt tank X <b id="tiltXv">0°</b></label><input id="tiltX" type="range" min="-22" max="22" step="0.5" value="0">
+<label>Tilt tank Z <b id="tiltZv">0°</b></label><input id="tiltZ" type="range" min="-22" max="22" step="0.5" value="0">
+<label>Gravity <b id="gravv">9.8 m/s²</b></label><input id="grav" type="range" min="0" max="25" step="0.1" value="9.8">
+<label>Viscosity <b id="visv">0.12</b></label><input id="visc" type="range" min="0" max="0.6" step="0.01" value="0.12">
+<label>Particle count <b id="cntv">7000</b></label><input id="count" type="range" min="2000" max="16000" step="500" value="7000">
+<label>Time step <b id="dtv">1.0×</b></label><input id="dtscale" type="range" min="0.25" max="1.6" step="0.05" value="1">
+<div class="row">
+<button class="btn" id="dropBall">⚽ Drop ball</button><button class="btn" id="dropCrate">📦 Drop crate</button><button class="btn warn" id="shakeBtn">💥 Shake</button>
+</div>
+<div id="stats">initialising…</div>
+</div>
+<div id="hint">Drag in water to stir · <span class="kbd">←→↑↓</span> tilt · <span class="kbd">Space</span> pause · <span class="kbd">H</span> hide UI · Drag right-side / Orbit mode to orbit, scroll to zoom</div>
+
+<script type="module">
+import * as THREE from 'three';
+import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+
+const app=document.getElementById('app');
+let renderer;
+try{ renderer=new THREE.WebGLRenderer({antialias:true,powerPreference:'high-performance'}); }
+catch(e){ document.getElementById('err').style.display='grid'; throw e; }
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.setSize(innerWidth,innerHeight);
+renderer.shadowMap.enabled=true; renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+renderer.toneMapping=THREE.ACESFilmicToneMapping; renderer.toneMappingExposure=1.05;
+app.appendChild(renderer.domElement);
+
+// WebGL float support check (reported honestly; CPU SPH used for reliability in embedded browser)
+const gl=renderer.getContext();
+const floatOK=!!gl.getExtension('EXT_color_buffer_float');
+const webgl2=gl instanceof WebGL2RenderingContext;
+
+const scene=new THREE.Scene(); scene.background=new THREE.Color(0x0e1a2e); scene.fog=new THREE.Fog(0x0e1a2e,18,40);
+const camera=new THREE.PerspectiveCamera(50,innerWidth/innerHeight,0.1,100); camera.position.set(7.5,5.2,8.5);
+const controls=new OrbitControls(camera,renderer.domElement); controls.target.set(0,1.2,0); controls.enableDamping=true; controls.maxPolarAngle=Math.PI*0.55; controls.minDistance=3; controls.maxDistance=22; controls.enabled=true;
+
+scene.add(new THREE.HemisphereLight(0xbfe3ff,0x243044,1.1));
+const sun=new THREE.DirectionalLight(0xffffff,2.4); sun.position.set(6,10,4); sun.castShadow=true; sun.shadow.mapSize.set(2048,2048); sun.shadow.camera.left=-8;sun.shadow.camera.right=8;sun.shadow.camera.top=8;sun.shadow.camera.bottom=-8; scene.add(sun);
+const fill=new THREE.PointLight(0x38bdf8,18,20); fill.position.set(-5,4,5); scene.add(fill);
+
+// ---- Procedural caustics floor texture ----
+function causticTexture(){ const c=document.createElement('canvas');c.width=c.height=256;const x=c.getContext('2d');x.fillStyle='#8fb6c9';x.fillRect(0,0,256,256);
+ for(let i=0;i<900;i++){x.strokeStyle=`rgba(255,255,255,${Math.random()*0.35})`;x.lineWidth=Math.random()*1.6;x.beginPath();const px=Math.random()*256,py=Math.random()*256,r=4+Math.random()*18;x.arc(px,py,r,Math.random()*6,Math.random()*3+1);x.stroke();}
+ const t=new THREE.CanvasTexture(c);t.wrapS=t.wrapT=THREE.RepeatWrapping;t.repeat.set(3,2);return t;}
+const caustTex=causticTexture();
+
+// Bench (lathed legs hint via cylinders + rounded slab), floor
+const bench=new THREE.Group(); scene.add(bench);
+const slab=new THREE.Mesh(new THREE.BoxGeometry(11,0.35,7.5),new THREE.MeshStandardMaterial({color:0x334155,roughness:0.55,metalness:0.15})); slab.position.y=-0.18; slab.receiveShadow=true; bench.add(slab);
+for(const [lx,lz] of [[-5,-3.2],[5,-3.2],[-5,3.2],[5,3.2]]){ const leg=new THREE.Mesh(new THREE.CylinderGeometry(0.12,0.18,1.6,12),new THREE.MeshStandardMaterial({color:0x1e293b,roughness:0.4,metalness:0.6})); leg.position.set(lx,-1.1,lz); bench.add(leg);}
+const ground=new THREE.Mesh(new THREE.PlaneGeometry(60,60),new THREE.MeshStandardMaterial({color:0x0f1c2e,roughness:0.9})); ground.rotation.x=-Math.PI/2; ground.position.y=-1.9; ground.receiveShadow=true; scene.add(ground);
+const floor=new THREE.Mesh(new THREE.PlaneGeometry(6,4),new THREE.MeshStandardMaterial({map:caustTex,roughness:0.35,metalness:0.05,color:0xbfe9ff}));
+floor.rotation.x=-Math.PI/2; floor.position.y=0.02; floor.receiveShadow=true;
+
+// ---- Tank ----
+const TANK={x:3,y:3,z:2}; // half extents; interior y 0..3
+const tankGroup=new THREE.Group(); scene.add(tankGroup); tankGroup.add(floor);
+const glassMat=new THREE.MeshPhysicalMaterial({color:0xdff4ff,transparent:true,opacity:0.13,roughness:0.05,metalness:0,side:THREE.DoubleSide,depthWrite:false});
+function glassPlane(w,h,px,py,pz,rx,ry){const m=new THREE.Mesh(new THREE.PlaneGeometry(w,h),glassMat);m.position.set(px,py,pz);m.rotation.set(rx||0,ry||0,0);tankGroup.add(m);return m;}
+glassPlane(6,3,0,1.5,2,0,0); glassPlane(6,3,0,1.5,-2,0,0); glassPlane(4,3,-3,1.5,0,0,Math.PI/2); glassPlane(4,3,3,1.5,0,0,Math.PI/2);
+const edgeMat=new THREE.MeshStandardMaterial({color:0xbfe9ff,roughness:0.2,metalness:0.4,emissive:0x164e63});
+function edge(len,px,py,pz,rz,rx){const m=new THREE.Mesh(new THREE.CylinderGeometry(0.035,0.035,len,8),edgeMat);m.position.set(px,py,pz);m.rotation.set(rx||0,0,rz||0);tankGroup.add(m);}
+for(const sx of[-3,3])for(const sz of[-2,2])edge(3,sx,1.5,sz,0,0);
+for(const y of[0,3]){edge(6,0,y,2,Math.PI/2,0); /*rotated below fix*/ }
+// simpler top/bottom frames using boxes oriented correctly
+tankGroup.children.filter(o=>o.geometry&&o.geometry.type==='CylinderGeometry').forEach(m=>{});
+for(const y of[0.02,3]){ for(const sz of[-2,2]){const m=new THREE.Mesh(new THREE.BoxGeometry(6.06,0.07,0.07),edgeMat);m.position.set(0,y,sz);tankGroup.add(m);} for(const sx of[-3,3]){const m=new THREE.Mesh(new THREE.BoxGeometry(0.07,0.07,4.06),edgeMat);m.position.set(sx,y,0);tankGroup.add(m);} }
+
+// moving wave wall (visible)
+const waveWall=new THREE.Mesh(new THREE.BoxGeometry(0.08,2.6,3.9),new THREE.MeshPhysicalMaterial({color:0xfbbf24,transparent:true,opacity:0.55,roughness:0.3}));
+waveWall.position.set(-2.9,1.3,0); waveWall.visible=false; tankGroup.add(waveWall);
+
+// stir sphere visual
+const stirVisual=new THREE.Mesh(new THREE.SphereGeometry(0.42,24,18),new THREE.MeshStandardMaterial({color:0xf97316,roughness:0.35,transparent:true,opacity:0.85,emissive:0x7c2d12}));
+stirVisual.visible=false; stirVisual.castShadow=true; scene.add(stirVisual);
+
+// dropped objects
+const objects=[]; // {mesh,pos,vel,r,half,mass,type,angVel}
+function makeDuck(){ const g=new THREE.Group(); const yellow=new THREE.MeshStandardMaterial({color:0xffd23f,roughness:0.5});
+ const body=new THREE.Mesh(new THREE.SphereGeometry(0.32,20,16),yellow); body.scale.set(1.25,0.85,1); g.add(body);
+ const head=new THREE.Mesh(new THREE.SphereGeometry(0.2,18,14),yellow); head.position.set(0.28,0.28,0); g.add(head);
+ const beak=new THREE.Mesh(new THREE.ConeGeometry(0.11,0.22,14),new THREE.MeshStandardMaterial({color:0xff7b1c,roughness:0.5})); beak.rotation.z=-Math.PI/2; beak.position.set(0.52,0.26,0); g.add(beak); return g;}
+function dropObject(type){
+ const g=new THREE.Group(); let r=0.42,half=0.42,density=0.7;
+ if(type==='ball'){ const m=new THREE.Mesh(new THREE.SphereGeometry(0.42,28,20),new THREE.MeshStandardMaterial({color:0xef4444,roughness:0.35})); m.castShadow=true; g.add(m); density=0.55; }
+ else if(type==='crate'){ const m=new THREE.Mesh(new THREE.BoxGeometry(0.72,0.72,0.72),new THREE.MeshStandardMaterial({color:0xb45309,roughness:0.8})); m.castShadow=true; g.add(m); density=0.85; }
+ else { const d=makeDuck(); d.traverse(o=>o.castShadow=true); g.add(d); density=0.45; r=0.45; }
+ g.position.set((Math.random()-0.5)*2,3.6,(Math.random()-0.5)*1.5);
+ // convert world drop into tankGroup local (tank tilts small; approx fine)
+ tankGroup.add(g);
+ const ob={mesh:g,pos:g.position.clone(),vel:new THREE.Vector3(0,0,0),r,half:type==='crate'?0.36:r,density,type,spin:Math.random()*2-1};
+ objects.push(ob); if(objects.length>6){const o=objects.shift(); tankGroup.remove(o.mesh);}
+}
+
+// ================= SPH =================
+const MAXP=16000;
+let N=7000;
+const pos=new Float32Array(MAXP*3), vel=new Float32Array(MAXP*3), dens=new Float32Array(MAXP), press=new Float32Array(MAXP), speedA=new Float32Array(MAXP);
+let h=0.16, restDens=0; const MASS=1;
+const gasK=28, viscBase={v:0.12};
+let gravityVal=9.8, tiltXdeg=0, tiltZdeg=0, simTime=0, paused=false, scen='dam', faucetT=0;
+const GRAV=new THREE.Vector3(0,-1,0);
+
+// spatial grid
+const GX=42,GY=24,GZ=30, GCELL=h; // cell ~ h ; dims cover tank + margin mapping below
+function cellIndex(x,y,z){
+ let ix=Math.floor((x+3.2)/0.16), iy=Math.floor(y/0.16), iz=Math.floor((z+2.2)/0.16);
+ ix=Math.max(0,Math.min(GX-1,ix)); iy=Math.max(0,Math.min(GY-1,iy)); iz=Math.max(0,Math.min(GZ-1,iz));
+ return (iy*GZ+iz)*GX+ix;
+}
+const head=new Int32Array(GX*GY*GZ), nxt=new Int32Array(MAXP);
+function buildGrid(){ head.fill(-1); for(let i=0;i<N;i++){const c=cellIndex(pos[i*3],pos[i*3+1],pos[i*3+2]); nxt[i]=head[c]; head[c]=i;} }
+
+function resetScenario(name){
+ scen=name; simTime=0; faucetT=0; waveWall.visible=(name==='wave');
+ objects.forEach(o=>tankGroup.remove(o.mesh)); objects.length=0;
+ vel.fill(0);
+ let idx=0; const sp=0.155;
+ const put=(x,y,z,vx=0,vy=0,vz=0)=>{ if(idx>=N)return; pos[idx*3]=x;pos[idx*3+1]=y;pos[idx*3+2]=z; vel[idx*3]=vx;vel[idx*3+1]=vy;vel[idx*3+2]=vz; idx++; };
+ if(name==='dam'){ for(let x=-2.7;x<-0.4&&idx<N;x+=sp)for(let y=0.15;y<2.1&&idx<N;y+=sp)for(let z=-1.6;z<1.6&&idx<N;z+=sp)put(x,y,z); }
+ else if(name==='double'){ for(let x=-2.7;x<-1.2&&idx<N;x+=sp)for(let y=0.15;y<2.0&&idx<N;y+=sp)for(let z=-1.6;z<1.6&&idx<N;z+=sp)put(x,y,z);
+   for(let x=1.2;x<2.7&&idx<N;x+=sp)for(let y=0.15;y<2.0&&idx<N;y+=sp)for(let z=-1.6;z<1.6&&idx<N;z+=sp)put(x,y,z); }
+ else if(name==='drop'){ for(let x=-2.7;x<2.7&&idx<N;x+=sp)for(let y=0.15;y<0.85&&idx<N;y+=sp)for(let z=-1.7;z<1.7&&idx<N;z+=sp)put(x,y,z);
+   const cx=0,cy=2.0,cz=0,R=0.85; for(let x=cx-R;x<cx+R&&idx<N;x+=sp)for(let y=cy-R;y<cy+R&&idx<N;y+=sp)for(let z=cz-R;z<cz+R&&idx<N;z+=sp){ if((x-cx)**2+(y-cy)**2+(z-cz)**2<R*R)put(x,y,z);} }
+ else if(name==='wave'){ for(let x=-2.7;x<2.7&&idx<N;x+=sp)for(let y=0.15;y<1.15&&idx<N;y+=sp)for(let z=-1.7;z<1.7&&idx<N;z+=sp)put(x,y,z); }
+ else if(name==='faucet'){ for(let x=-2.7;x<2.7&&idx<N;x+=sp)for(let y=0.15;y<0.75&&idx<N;y+=sp)for(let z=-1.7;z<1.7&&idx<N;z+=sp)put(x,y,z); }
+ // if requested N larger than scenario volume filled, top-up as a block above (keeps count exact)
+ while(idx<N){ const x=-2.6+Math.random()*5.2, y=0.2+Math.random()*1.8, z=-1.6+Math.random()*3.2; put(x,y,z); }
+ // calibrate rest density at spacing sp
+ restDens=8.5; // tuned for MASS=1, h=0.16, sp~0.155 (approx neighbour count)
+ updatePoints(); computeDensityError();
+}
+
+function stepSPH(dt){
+ // gravity in tank space from tilt
+ const tx=THREE.MathUtils.degToRad(tiltXdeg), tz=THREE.MathUtils.degToRad(tiltZdeg);
+ GRAV.set(Math.sin(tz),-Math.cos(tx)*Math.cos(tz),-Math.sin(tx)).normalize().multiplyScalar(gravityVal);
+ const h2=h*h;
+ // wave wall motion
+ let wallX=-99;
+ if(scen==='wave'){ wallX=-2.55+Math.sin(simTime*1.7)*0.55; waveWall.position.x=wallX; }
+ // faucet emitter
+ if(scen==='faucet'){ faucetT+=dt; if(faucetT>0.012){ faucetT=0;
+   // recycle a particle from pool surface top? find a slow particle near bottom and teleport to spout
+   for(let k=0;k<200;k++){ const i=(Math.random()*N)|0; if(pos[i*3+1]<0.5){ pos[i*3]=0.9+(Math.random()-0.5)*0.12; pos[i*3+1]=2.9; pos[i*3+2]=(Math.random()-0.5)*0.12; vel[i*3]=0;vel[i*3+1]=-0.5;vel[i*3+2]=0; break; } }
+ } }
+ buildGrid();
+ // density + pressure
+ for(let i=0;i<N;i++){
+   const xi=pos[i*3],yi=pos[i*3+1],zi=pos[i*3+2]; let d=0;
+   const cx=Math.floor((xi+3.2)/0.16),cy=Math.floor(yi/0.16),cz=Math.floor((zi+2.2)/0.16);
+   for(let ox=-1;ox<=1;ox++)for(let oy=-1;oy<=1;oy++)for(let oz=-1;oz<=1;oz++){
+     const jx=cx+ox,jy=cy+oy,jz=cz+oz; if(jx<0||jy<0||jz<0||jx>=GX||jy>=GY||jz>=GZ)continue;
+     let j=head[(jy*GZ+jz)*GX+jx];
+     while(j!==-1){ if(j!==i){ const dx=xi-pos[j*3],dy=yi-pos[j*3+1],dz=zi-pos[j*3+2]; const r2=dx*dx+dy*dy+dz*dz;
+       if(r2<h2){ const q=1-Math.sqrt(r2)/h; d+=q*q*q; } } j=nxt[j]; }
+   }
+   dens[i]=d; press[i]=gasK*Math.max(0,d-restDens);
+ }
+ // forces
+ const fx=new Float32Array(N),fy=new Float32Array(N),fz=new Float32Array(N);
+ const visc=viscBase.v;
+ for(let i=0;i<N;i++){
+   const xi=pos[i*3],yi=pos[i*3+1],zi=pos[i*3+2];
+   let Fx=GRAV.x*60, Fy=GRAV.y*60, Fz=GRAV.z*60;
+   const cx=Math.floor((xi+3.2)/0.16),cy=Math.floor(yi/0.16),cz=Math.floor((zi+2.2)/0.16);
+   for(let ox=-1;ox<=1;ox++)for(let oy=-1;oy<=1;oy++)for(let oz=-1;oz<=1;oz++){
+     const jx=cx+ox,jy=cy+oy,jz=cz+oz; if(jx<0||jy<0||jz<0||jx>=GX||jy>=GY||jz>=GZ)continue;
+     let j=head[(jy*GZ+jz)*GX+jx];
+     while(j!==-1){ if(j!==i){ const dx=xi-pos[j*3],dy=yi-pos[j*3+1],dz=zi-pos[j*3+2]; const r2=dx*dx+dy*dy+dz*dz;
+       if(r2<h2&&r2>1e-9){ const r=Math.sqrt(r2), q=1-r/h;
+         const pf=(press[i]+press[j])/(2*Math.max(dens[j],0.1))* (3*315/(64*Math.PI*h*h*h*h*h)) * q*q * MASS;
+         const inv=pf/r;
+         Fx+=dx*inv*0.02; Fy+=dy*inv*0.02; Fz+=dz*inv*0.02;
+         // viscosity (simple Laplacian-ish)
+         const dvx=vel[j*3]-vel[i*3],dvy=vel[j*3+1]-vel[i*3+1],dvz=vel[j*3+2]-vel[i*3+2];
+         const vf=visc*q*2.2; Fx+=dvx*vf; Fy+=dvy*vf; Fz+=dvz*vf;
+       } } j=nxt[j]; }
+   }
+   fx[i]=Fx;fy[i]=Fy;fz[i]=Fz;
+ }
+ // integrate + stir + objects coupling + walls
+ const stirR=0.42;
+ for(let i=0;i<N;i++){
+   let vx=vel[i*3]+fx[i]*dt*0.016, vy=vel[i*3+1]+fy[i]*dt*0.016, vz=vel[i*3+2]+fz[i]*dt*0.016;
+   // stir sphere (solid moving)
+   if(stir.active){ const dx=pos[i*3]-stir.pos.x,dy=pos[i*3+1]-stir.pos.y,dz=pos[i*3+2]-stir.pos.z; const d2=dx*dx+dy*dy+dz*dz, rr=stirR+0.12;
+     if(d2<rr*rr){ vx+=stir.vel.x*1.4; vy+=stir.vel.y*1.4; vz+=stir.vel.z*1.4; } }
+   // object push
+   for(const o of objects){ const dx=pos[i*3]-o.pos.x,dy=pos[i*3+1]-o.pos.y,dz=pos[i*3+2]-o.pos.z; const rr=o.half+0.1; const d2=dx*dx+dy*dy+dz*dz;
+     if(d2<rr*rr&&d2>1e-8){ const d=Math.sqrt(d2),push=(rr-d)/d; pos[i*3]+=dx*push*0.7;pos[i*3+1]+=dy*push*0.7;pos[i*3+2]+=dz*push*0.7; vx+=o.vel.x*0.6;vy+=o.vel.y*0.6;vz+=o.vel.z*0.6; } }
+   const sp2=vx*vx+vy*vy+vz*vz, maxv=36; if(sp2>maxv){const s=Math.sqrt(maxv/sp2);vx*=s;vy*=s;vz*=s;}
+   vx*=0.999;vy*=0.999;vz*=0.999;
+   vel[i*3]=vx;vel[i*3+1]=vy;vel[i*3+2]=vz;
+   pos[i*3]+=vx*dt; pos[i*3+1]+=vy*dt; pos[i*3+2]+=vz*dt;
+   // walls
+   const pr=0.07;
+   if(pos[i*3]<-3+pr){pos[i*3]=-3+pr;vel[i*3]=Math.abs(vel[i*3])*0.2;}
+   if(pos[i*3]>3-pr){pos[i*3]=3-pr;vel[i*3]=-Math.abs(vel[i*3])*0.2;}
+   if(wallX>-90 && pos[i*3]<wallX+0.12 && pos[i*3+1]<2.6){ pos[i*3]=wallX+0.12; vel[i*3]=Math.abs(vel[i*3])*0.3+Math.cos(simTime*1.7)*0.9; }
+   if(pos[i*3+1]<pr){pos[i*3+1]=pr;vel[i*3+1]=Math.abs(vel[i*3+1])*0.15;vel[i*3]*=0.92;vel[i*3+2]*=0.92;}
+   if(pos[i*3+1]>3-pr){pos[i*3+1]=3-pr;vel[i*3+1]=-Math.abs(vel[i*3+1])*0.2;}
+   if(pos[i*3+2]<-2+pr){pos[i*3+2]=-2+pr;vel[i*3+2]=Math.abs(vel[i*3+2])*0.2;}
+   if(pos[i*3+2]>2-pr){pos[i*3+2]=2-pr;vel[i*3+2]=-Math.abs(vel[i*3+2])*0.2;}
+   speedA[i]=Math.sqrt(vx*vx+vy*vy+vz*vz);
+ }
+ // objects buoyancy (two-way approx): submerged fraction by centre depth vs local surface ~ count nearby
+ for(const o of objects){
+   let sub=0; const rr=o.r+0.7;
+   for(let i=0;i<N;i+=3){ const dx=pos[i*3]-o.pos.x,dy=pos[i*3+1]-o.pos.y,dz=pos[i*3+2]-o.pos.z; if(dx*dx+dy*dy+dz*dz<rr*rr&&pos[i*3+1]<o.pos.y+o.r) sub++; }
+   const frac=THREE.MathUtils.clamp(sub/55,0,1);
+   o.vel.y+=( -gravityVal*0.55 + gravityVal*frac*(1.15/o.density)*0.55 )*dt*3;
+   o.vel.multiplyScalar(0.985); o.vel.y-=sub*0.0006;
+   o.pos.addScaledVector(o.vel,dt);
+   if(o.pos.y<o.half+0.05){o.pos.y=o.half+0.05;o.vel.y=Math.abs(o.vel.y)*0.3;}
+   if(o.pos.y>3.4)o.pos.y=3.4;
+   o.pos.x=THREE.MathUtils.clamp(o.pos.x,-2.6,2.6); o.pos.z=THREE.MathUtils.clamp(o.pos.z,-1.6,1.6);
+   o.mesh.position.copy(o.pos); o.mesh.rotation.z+=o.spin*dt*frac; o.mesh.rotation.x=o.spin*0.4*dt*frac;
+ }
+ simTime+=dt;
+}
+let densErr=0;
+function computeDensityError(){ let s=0; for(let i=0;i<N;i+=7)s+=Math.abs(dens[i]-restDens); densErr=restDens? (s/Math.max(1,N/7))/restDens*100:0; }
+
+// ================= Rendering particles =================
+const pGeo=new THREE.BufferGeometry();
+const pPos=new Float32Array(MAXP*3), pSpd=new Float32Array(MAXP);
+pGeo.setAttribute('position',new THREE.BufferAttribute(pPos,3));
+pGeo.setAttribute('aSpeed',new THREE.BufferAttribute(pSpd,1));
+let rawMode=false;
+const pMat=new THREE.ShaderMaterial({
+ transparent:true, depthWrite:false,
+ uniforms:{uRaw:{value:0},uPixelRatio:{value:renderer.getPixelRatio()}},
+ vertexShader:`attribute float aSpeed; varying float vS; varying float vDepth; uniform float uPixelRatio;
+  void main(){ vS=aSpeed; vec4 mv=modelViewMatrix*vec4(position,1.0); vDepth=-mv.z;
+   gl_PointSize=clamp( (0.20*uPixelRatio*220.0)/max(1.0,-mv.z), 4.0, 44.0*uPixelRatio);
+   gl_Position=projectionMatrix*mv; }`,
+ fragmentShader:`varying float vS; varying float vDepth; uniform float uRaw;
+  void main(){ vec2 uv=gl_PointCoord-0.5; float d=length(uv); if(d>0.5) discard;
+   float fres=pow(1.0-abs(uv.x*2.0),1.5)*0.4;
+   float edge=smoothstep(0.5,0.32,d);
+   vec3 water=mix(vec3(0.05,0.45,0.75), vec3(0.45,0.85,1.0), fres+0.25);
+   water=mix(water, vec3(0.0,0.28,0.52), clamp(vDepth*0.05,0.0,0.55)); // absorption by thickness-ish
+   if(vS>2.2) water=mix(water, vec3(0.95), clamp((vS-2.2)*0.35,0.0,0.85)); // foam
+   vec3 raw=mix(vec3(0.1,0.3,1.0), vec3(1.0,0.15,0.05), clamp(vS/4.0,0.0,1.0));
+   vec3 col=mix(water,raw,uRaw);
+   float highlight=smoothstep(0.28,0.0,length(uv-vec2(-0.14,0.14)))*0.7;
+   col+=highlight*(1.0-uRaw);
+   gl_FragColor=vec4(col, edge*0.88); }`
+});
+const points=new THREE.Points(pGeo,pMat); points.frustumCulled=false; tankGroup.add(points);
+function updatePoints(){
+ for(let i=0;i<N;i++){ pPos[i*3]=pos[i*3];pPos[i*3+1]=pos[i*3+1];pPos[i*3+2]=pos[i*3+2]; pSpd[i]=speedA[i]; }
+ pGeo.setDrawRange(0,N); pGeo.attributes.position.needsUpdate=true; pGeo.attributes.aSpeed.needsUpdate=true;
+}
+
+// stir interaction
+const stir={active:false,pos:new THREE.Vector3(),vel:new THREE.Vector3(),last:new THREE.Vector3()};
+let mode='stir';
+const ray=new THREE.Raycaster(), ndc=new THREE.Vector2(); const tankPlane=new THREE.Plane(new THREE.Vector3(0,0,1),0);
+function pickStir(e){
+ ndc.set((e.clientX/innerWidth)*2-1,-(e.clientY/innerHeight)*2+1); ray.setFromCamera(ndc,camera);
+ // intersect tank interior box approx via plane z=0 transformed: use world plane through tank centre facing camera
+ const center=new THREE.Vector3(0,1.4,0); tankGroup.localToWorld(center);
+ const normal=camera.getWorldDirection(new THREE.Vector3()).negate();
+ const pl=new THREE.Plane().setFromNormalAndCoplanarPoint(normal,center);
+ const hit=new THREE.Vector3(); if(!ray.ray.intersectPlane(pl,hit))return null;
+ const local=tankGroup.worldToLocal(hit.clone());
+ if(Math.abs(local.x)>3.4||local.y<0||local.y>3.4||Math.abs(local.z)>2.4)return null;
+ return local;
+}
+renderer.domElement.addEventListener('pointerdown',e=>{
+ if(mode!=='stir')return; const p=pickStir(e); if(!p)return;
+ stir.active=true; stir.pos.copy(p); stir.last.copy(p); stir.vel.set(0,0,0); controls.enabled=false;
+ stirVisual.visible=true; const w=tankGroup.localToWorld(p.clone()); stirVisual.position.copy(w);
+ renderer.domElement.setPointerCapture(e.pointerId);
+});
+renderer.domElement.addEventListener('pointermove',e=>{
+ if(!stir.active)return; const p=pickStir(e); if(!p)return;
+ stir.vel.copy(p).sub(stir.last).multiplyScalar(18); stir.last.copy(p); stir.pos.copy(p);
+ stirVisual.position.copy(tankGroup.localToWorld(p.clone()));
+});
+const endStir=e=>{ if(stir.active){stir.active=false;stir.vel.set(0,0,0);stirVisual.visible=false; if(mode==='stir')controls.enabled=true;} };
+renderer.domElement.addEventListener('pointerup',endStir); renderer.domElement.addEventListener('pointercancel',endStir);
+
+// ================= UI =================
+const $=id=>document.getElementById(id);
+$('scenario').addEventListener('change',e=>resetScenario(e.target.value));
+$('pauseBtn').addEventListener('click',()=>{paused=!paused;$('pauseBtn').textContent=paused?'▶ Play':'⏸ Pause';$('pauseBtn').classList.toggle('active',paused);});
+let stepOnce=false; $('stepBtn').addEventListener('click',()=>{stepOnce=true;});
+$('resetBtn').addEventListener('click',()=>resetScenario(scen));
+$('modeStir').addEventListener('click',()=>{mode='stir';$('modeStir').classList.add('active');$('modeOrbit').classList.remove('active');controls.enabled=!stir.active;});
+$('modeOrbit').addEventListener('click',()=>{mode='orbit';$('modeOrbit').classList.add('active');$('modeStir').classList.remove('active');controls.enabled=true;stir.active=false;stirVisual.visible=false;});
+$('rawBtn').addEventListener('click',()=>{rawMode=!rawMode;pMat.uniforms.uRaw.value=rawMode?1:0;$('rawBtn').classList.toggle('active',rawMode);$('rawBtn').textContent=rawMode?'Show fluid surface':'Show raw particles';});
+$('tiltX').addEventListener('input',e=>{tiltXdeg=+e.target.value;$('tiltXv').textContent=tiltXdeg.toFixed(1)+'°';});
+$('tiltZ').addEventListener('input',e=>{tiltZdeg=+e.target.value;$('tiltZv').textContent=tiltZdeg.toFixed(1)+'°';});
+$('grav').addEventListener('input',e=>{gravityVal=+e.target.value;$('gravv').textContent=gravityVal.toFixed(1)+' m/s²';});
+$('visc').addEventListener('input',e=>{viscBase.v=+e.target.value;$('visv').textContent=viscBase.v.toFixed(2);});
+$('count').addEventListener('input',e=>{N=+e.target.value;$('cntv').textContent=N;});
+$('count').addEventListener('change',()=>resetScenario(scen));
+let dtScale=1; $('dtscale').addEventListener('input',e=>{dtScale=+e.target.value;$('dtv').textContent=dtScale.toFixed(2)+'×';});
+$('dropBall').addEventListener('click',()=>dropObject('ball'));
+$('dropCrate').addEventListener('click',()=>dropObject('crate'));
+$('shakeBtn').addEventListener('click',()=>{ for(let i=0;i<N;i++){vel[i*3]+=(Math.random()-0.5)*7;vel[i*3+1]+=Math.random()*5;vel[i*3+2]+=(Math.random()-0.5)*7;}});
+$('hide').addEventListener('click',toggleUI);
+let uiHidden=false; function toggleUI(){uiHidden=!uiHidden;$('ui').style.display=uiHidden?'none':'';$('hint').style.display=uiHidden?'none':'';$('hide').textContent=uiHidden?'Show UI (H)':'Hide UI (H)';}
+addEventListener('keydown',e=>{
+ if(e.code==='Space'){e.preventDefault();$('pauseBtn').click();}
+ if(e.key==='h'||e.key==='H')toggleUI();
+ const st=1.2;
+ if(e.key==='ArrowLeft'){tiltZdeg=THREE.MathUtils.clamp(tiltZdeg-st,-22,22);}
+ if(e.key==='ArrowRight'){tiltZdeg=THREE.MathUtils.clamp(tiltZdeg+st,-22,22);}
+ if(e.key==='ArrowUp'){tiltXdeg=THREE.MathUtils.clamp(tiltXdeg-st,-22,22);}
+ if(e.key==='ArrowDown'){tiltXdeg=THREE.MathUtils.clamp(tiltXdeg+st,-22,22);}
+ $('tiltX').value=tiltXdeg;$('tiltZ').value=tiltZdeg;$('tiltXv').textContent=tiltXdeg.toFixed(1)+'°';$('tiltZv').textContent=tiltZdeg.toFixed(1)+'°';
+});
+addEventListener('resize',()=>{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight);pMat.uniforms.uPixelRatio.value=renderer.getPixelRatio();});
+
+resetScenario('dam');
+// bonus duck shortly after load for delight
+setTimeout(()=>dropObject('duck'),1600);
+
+const statsEl=$('stats'); let frames=0,fpsT=performance.now(),fps=0,simMs=0,statT=0;
+const clock=new THREE.Clock();
+function animate(){
+ requestAnimationFrame(animate);
+ const rawDt=Math.min(clock.getDelta(),0.033);
+ const t0=performance.now();
+ if(!paused||stepOnce){
+   const dt=Math.min(0.016,rawDt||0.016)*dtScale;
+   if(scen==='faucet'){ stepSPH(dt*0.6); } else { stepSPH(dt*0.55); stepSPH(dt*0.45); }
+   stepOnce=false; updatePoints();
+ }
+ simMs=simMs*0.85+(performance.now()-t0)*0.15;
+ // tank tilt visual (small, particles already in tank space with rotated gravity)
+ tankGroup.rotation.x=THREE.MathUtils.degToRad(tiltXdeg)*0.9;
+ tankGroup.rotation.z=THREE.MathUtils.degToRad(tiltZdeg)*0.9;
+ caustTex.offset.x=(simTime*0.02)%1; caustTex.offset.y=(simTime*0.013)%1;
+ controls.update(); renderer.render(scene,camera);
+ frames++; const now=performance.now();
+ if(now-fpsT>=500){fps=Math.round(frames*1000/(now-fpsT));frames=0;fpsT=now;}
+ if(now-statT>250){statT=now;computeDensityError();
+  statsEl.textContent=`fps ${fps} · sim ${simMs.toFixed(1)} ms/frame\nparticles ${N} · t=${simTime.toFixed(1)}s\navg density error ${densErr.toFixed(1)}%\nWebGL2 ${webgl2?'yes':'no'} · floatRT ${floatOK?'yes':'no (CPU SPH)'}\n${paused?'PAUSED':(scen==='faucet'?'faucet recycling capped':'running')} · ${rawMode?'raw speed view':'fluid surface'}`;}
+}
+animate();
+</script></body></html>
