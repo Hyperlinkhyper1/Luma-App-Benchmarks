@@ -1,0 +1,680 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>MSC Virtuosa Simulator</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; }
+        #ui-layer {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            padding: 2rem;
+            box-sizing: border-box;
+            z-index: 10;
+        }
+        .crosshair {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            width: 10px;
+            height: 10px;
+            border: 2px solid rgba(255, 255, 255, 0.5);
+            border-radius: 50%;
+            transform: translate(-50%, -50%);
+            pointer-events: none;
+        }
+        .instruction {
+            background: rgba(0, 0, 0, 0.6);
+            backdrop-filter: blur(4px);
+            padding: 1rem;
+            border-radius: 0.5rem;
+            border-left: 4px solid #00a0e9;
+            color: white;
+            font-family: 'Courier New', Courier, monospace;
+            opacity: 0;
+            transition: opacity 1s;
+        }
+        .visible { opacity: 1; }
+        
+        /* Vignette for Megalophobia feel */
+        .vignette {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: radial-gradient(circle, transparent 60%, rgba(0,0,0,0.8) 100%);
+            pointer-events: none;
+            z-index: 5;
+        }
+    </style>
+    <!-- Import Map for Three.js -->
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+</head>
+<body>
+
+    <!-- UI Layer -->
+    <div id="ui-layer">
+        <div class="flex justify-between items-start">
+            <div class="instruction visible" id="controls-help">
+                <h1 class="text-xl font-bold mb-2 text-cyan-400">MSC VIRTUOSA</h1>
+                <p class="text-sm text-gray-300">W/A/S/D to Walk | MOUSE to Look | SPACE to Jump</p>
+                <p class="text-xs text-gray-400 mt-2">Current Deck: <span id="deck-indicator" class="text-white font-bold">Deck 7</span></p>
+            </div>
+            <div class="instruction visible text-right">
+                <p class="text-sm text-cyan-300" id="time-display">Daytime</p>
+                <p class="text-xs text-gray-500" id="weather-display">Clear Skies</p>
+            </div>
+        </div>
+        
+        <div class="instruction w-64">
+            <div class="h-1 w-full bg-gray-700 rounded overflow-hidden">
+                <div class="h-full bg-red-500 w-1/3 transition-all duration-300" id="health-bar"></div>
+            </div>
+            <p class="text-xs mt-1 text-gray-400">Crew Vitality</p>
+        </div>
+    </div>
+    
+    <div class="vignette"></div>
+    <div class="crosshair"></div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+        // --- Configuration & State ---
+        const config = {
+            shipLength: 600,
+            shipWidth: 80,
+            deckHeight: 4,
+            moveSpeed: 0.8,
+            dayDuration: 60, // seconds for full cycle
+        };
+
+        const state = {
+            time: 0,
+            isDay: true,
+            rain: false,
+            clouds: [],
+            rainParticles: null,
+            shipBobOffset: 0
+        };
+
+        // --- Setup ---
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x87CEEB); // Sky blue
+        scene.fog = new THREE.FogExp2(0x87CEEB, 0.0015);
+
+        const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 2000);
+        // Start camera position (Deck 7 side path is roughly y = 28)
+        camera.position.set(0, 32, 150);
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.shadowMap.enabled = true;
+        renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        document.body.appendChild(renderer.domElement);
+
+        // --- Lights ---
+        const ambientLight = new THREE.AmbientLight(0x404040, 0.6); // Soft white light
+        scene.add(ambientLight);
+
+        const sunLight = new THREE.DirectionalLight(0xffffff, 1.5);
+        sunLight.position.set(100, 200, 100);
+        sunLight.castShadow = true;
+        sunLight.shadow.camera.top = 200;
+        sunLight.shadow.camera.bottom = -200;
+        sunLight.shadow.camera.left = -300;
+        sunLight.shadow.camera.right = 300;
+        sunLight.shadow.mapSize.width = 2048;
+        sunLight.shadow.mapSize.height = 2048;
+        scene.add(sunLight);
+
+        const moonLight = new THREE.DirectionalLight(0x6666ff, 0.3);
+        moonLight.visible = false;
+        scene.add(moonLight);
+
+        // --- Materials ---
+        const matHullWhite = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.3 });
+        const matHullBlack = new THREE.MeshStandardMaterial({ color: 0x222222, roughness: 0.8 });
+        const matWindow = new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.1, metalness: 0.8 });
+        const matWindowLit = new THREE.MeshStandardMaterial({ color: 0xffaa55, emissive: 0xffaa55, emissiveIntensity: 2 });
+        const matLifeboat = new THREE.MeshStandardMaterial({ color: 0xff4500, roughness: 0.4 }); // Safety Orange
+        const matChrome = new THREE.MeshStandardMaterial({ color: 0xaaaaaa, metalness: 0.9, roughness: 0.1 });
+        const matSea = new THREE.MeshStandardMaterial({ 
+            color: 0x006994, 
+            roughness: 0.0, 
+            metalness: 0.1,
+            transparent: true,
+            opacity: 0.9
+        });
+
+        // --- Procedural Generation Helpers ---
+
+        // 1. The Ocean
+        const seaGeometry = new THREE.PlaneGeometry(4000, 4000, 128, 128);
+        seaGeometry.rotateX(-Math.PI / 2);
+        
+        // Modify vertices for waves initially
+        const positionAttribute = seaGeometry.attributes.position;
+        for ( let i = 0; i < positionAttribute.count; i ++ ) {
+            const x = positionAttribute.getX( i );
+            const z = positionAttribute.getZ( i );
+            // Base flatness
+            const y = Math.sin(x/100) * 1 + Math.cos(z/80) * 1; 
+            positionAttribute.setY( i, y );
+        }
+        seaGeometry.computeVertexNormals();
+
+        const sea = new THREE.Mesh(seaGeometry, matSea);
+        sea.receiveShadow = true;
+        sea.position.y = -5; // Waterline relative to ship
+        scene.add(sea);
+
+        // 2. The Ship
+        const shipGroup = new THREE.Group();
+        scene.add(shipGroup);
+
+        // Helper: Create a window texture on the fly using canvas
+        function createHullTexture() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 512;
+            canvas.height = 1024;
+            const ctx = canvas.getContext('2d');
+            
+            // White background
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, 512, 1024);
+            
+            // Black Bottom (Hull draft)
+            ctx.fillStyle = '#111111';
+            ctx.fillRect(0, 700, 512, 324);
+
+            // Windows (procedural stripes)
+            ctx.fillStyle = '#111111';
+            for(let r=0; r<10; r++) { // Rows
+                for(let c=0; c<12; c++) { // Cols
+                    ctx.fillRect(10 + c*42, 50 + r*60, 30, 40);
+                }
+            }
+
+            // The Yellow Ribbon
+            ctx.fillStyle = '#FFD700'; // MSC Gold
+            ctx.fillRect(0, 680, 512, 20);
+
+            const tex = new THREE.CanvasTexture(canvas);
+            tex.wrapS = THREE.RepeatWrapping;
+            tex.wrapT = THREE.ClampToEdgeWrapping;
+            tex.repeat.set(8, 1); // Repeat around the ship
+            return tex;
+        }
+
+        const hullTexture = createHullTexture();
+        const matHullMain = new THREE.MeshStandardMaterial({ 
+            map: hullTexture,
+            roughness: 0.3
+        });
+
+        // Build the Main Hull
+        // Using a series of Cylinders/Boxes hulls bounding to resemble Virtuosa's organic shape
+        function buildHull() {
+            const hullGroup = new THREE.Group();
+            
+            // Main Block (Midship)
+            const mainBlockGeo = new THREE.BoxGeometry(60, 40, 400, 1, 1, 20);
+            const pos = mainBlockGeo.attributes.position;
+            // Taper bow and stern
+            for(let i=0; i<pos.count; i++){
+                let z = pos.getZ(i);
+                let y = pos.getY(i);
+                
+                // Basic curvature
+                if(z < -100) { // Bow front
+                    let factor = 1.0 - (Math.abs(z + 100) / 120); 
+                    pos.setX(i, pos.getX(i) * (0.5 + 0.5 * factor));
+                    pos.setY(i, y * factor);
+                } else if (z > 150) { // Stern
+                    let factor = 1.0 - ((z - 150) / 50);
+                    pos.setX(i, pos.getX(i) * (0.8 + 0.2 * factor));
+                }
+            }
+            mainBlockGeo.computeVertexNormals();
+            const mainHull = new THREE.Mesh(mainBlockGeo, matHullMain);
+            mainHull.position.y = 20;
+            mainHull.castShadow = true;
+            mainHull.receiveShadow = true;
+            hullGroup.add(mainHull);
+
+            // Superstructure (Upper decks)
+            const superGeo = new THREE.BoxGeometry(50, 30, 300);
+            const sPos = superGeo.attributes.position;
+            for(let i=0; i<sPos.count; i++){
+                let z = sPos.getZ(i);
+                if(z < -120) sPos.setY(i, sPos.getY(i) * 0.1); // Taper front
+                if(z > 100) sPos.setY(i, sPos.getY(i) * 0.9); // Taper back slightly
+            }
+            superGeo.computeVertexNormals();
+            const superStruct = new THREE.Mesh(superGeo, matHullWhite);
+            superStruct.position.set(0, 55, -20);
+            superStruct.castShadow = true;
+            hullGroup.add(superStruct);
+
+            // The Bridge (Forward looking glass style)
+            const bridgeGeo = new THREE.BoxGeometry(48, 10, 40);
+            const bridge = new THREE.Mesh(bridgeGeo, matHullWhite);
+            bridge.position.set(0, 65, -160);
+            hullGroup.add(bridge);
+
+            // Bridge Windows
+            const bridgeWinGeo = new THREE.CylinderGeometry(24, 26, 10, 32, 1, true, 0, Math.PI);
+            const bridgeWin = new THREE.Mesh(bridgeWinGeo, matWindow);
+            bridgeWin.rotation.y = Math.PI;
+            bridgeWin.rotation.z = Math.PI;
+            bridgeWin.position.set(0, 65, -160);
+            hullGroup.add(bridgeWin);
+
+            // Deck 7 Promenade (The walking area requested)
+            // Wrap around approximately y=30
+            const promenadeGeo = new THREE.BoxGeometry(64, 1, 380);
+            const promenade = new THREE.Mesh(promenadeGeo, new THREE.MeshStandardMaterial({color: 0xcccccc, roughness: 0.8}));
+            promenade.position.set(0, 30, 0);
+            promenade.receiveShadow = true;
+            hullGroup.add(promenade);
+
+            // Railings for Deck 7
+            const railingGeo = new THREE.BoxGeometry(65, 2, 382);
+            const railingMat = new THREE.MeshStandardMaterial({color: 0xffffff, transparent:true, opacity: 0.3}); // Glass replicating
+            // Actually let's make them tubular
+            const postGeo = new THREE.CylinderGeometry(0.5, 0.5, 2);
+            const postMat = new THREE.MeshStandardMaterial({color: 0xffffff});
+            
+            // Add invisible walls for collision later, but visually we want railings
+            for(let i=0; i<40; i++) {
+                let angle = (i/40) * Math.PI * 2;
+                // In a real cad app we'd map to hull, here we just place posts along side
+                let z = -180 + i * 10;
+                // Sides
+                const r1 = new THREE.Mesh(postGeo, postMat); r1.position.set(30, 31, z);
+                const r2 = new THREE.Mesh(postGeo, postMat); r2.position.set(-30, 31, z);
+                hullGroup.add(r1); hullGroup.add(r2);
+            }
+
+            // FUNNELS (Megalophobia trigger - Massive vertical slabs)
+            const funnelGroup = new THREE.Group();
+            
+            // Funnel 1
+            const tubeGeo = new THREE.CylinderGeometry(3.5, 5, 25, 16);
+            const funnelMat = new THREE.MeshStandardMaterial({color: 0xffd700, metalness: 0.5, roughness: 0.4});
+            const f1 = new THREE.Mesh(tubeGeo, funnelMat);
+            f1.position.set(0, 10, 0);
+            // Cut it diagonally (Virtuosa style)
+            // We'll just tip it
+            f1.rotation.x = -0.2;
+            
+            // Funnel Cap (Black)
+            const capGeo = new THREE.CylinderGeometry(4, 4, 2, 16);
+            const cap = new THREE.Mesh(capGeo, matHullBlack);
+            cap.position.set(0, 12.5, -1.2); // relative to funnel center
+            f1.add(cap);
+
+            // MSC Logo (Simplified with a silver bar)
+            const logoGeo = new THREE.BoxGeometry(0.5, 10, 4);
+            const logoMat = new THREE.MeshStandardMaterial({color: 0xffffff});
+            const logo = new THREE.Mesh(logoGeo, logoMat);
+            logo.position.set(3.6, 0, 0); // Side of funnel
+            f1.add(logo);
+
+            const fLeft = f1.clone();
+            fLeft.position.set(-15, 70, 20);
+            
+            const fRight = f1.clone();
+            fRight.position.set(15, 70, 20);
+
+            hullGroup.add(fLeft);
+            hullGroup.add(fRight);
+
+            // LIFEBOATS (Crucial for Deck 7 vibe)
+            const boatGeo = new THREE.BoxGeometry(10, 4, 18);
+            // Orange
+            for(let i=0; i<10; i++) {
+                // Left side
+                const lb1 = new THREE.Mesh(boatGeo, matLifeboat);
+                // Position on deck 7 structure
+                // Center x is +- 36
+                let zPos = -100 + i * 25;
+                lb1.position.set(-38, 36, zPos);
+                lb1.castShadow = true;
+                hullGroup.add(lb1);
+
+                // Davits (Cranes holding them)
+                const davitGeo = new THREE.CylinderGeometry(0.2, 0.2, 12);
+                const davit = new THREE.Mesh(davitGeo, matChrome);
+                davit.rotation.z = Math.PI / 4;
+                davit.position.set(-38, 42, zPos);
+                hullGroup.add(davit);
+
+                // Right side
+                const lb2 = new THREE.Mesh(boatGeo, matLifeboat);
+                lb2.position.set(38, 36, zPos);
+                lb2.castShadow = true;
+                hullGroup.add(lb2);
+
+                const davit2 = new THREE.Mesh(davitGeo, matChrome);
+                davit2.rotation.z = -Math.PI / 4;
+                davit2.position.set(38, 42, zPos);
+                hullGroup.add(davit2);
+            }
+
+            // DETAILS: Antennas, masts, radars
+            const mastGeo = new THREE.CylinderGeometry(0.5, 1, 40);
+            const mast = new THREE.Mesh(mastGeo, matChrome);
+            mast.position.set(0, 85, -160);
+            hullGroup.add(mast);
+
+            // Radar domes
+            const domeGeo = new THREE.SphereGeometry(3, 16, 16, 0, Math.PI * 2, 0, Math.PI/2);
+            const dome = new THREE.Mesh(domeGeo, matHullWhite);
+            dome.position.set(0, 105, -160);
+            hullGroup.add(dome);
+
+            return hullGroup;
+        }
+
+        const mscVirtuosa = buildHull();
+        shipGroup.add(mscVirtuosa);
+
+        // --- Weather System: Clouds ---
+        function createCloud() {
+            const cloudGroup = new THREE.Group();
+            const geo = new THREE.DodecahedronGeometry(10, 0);
+            const mat = new THREE.MeshLambertMaterial({ color: 0xffffff, transparent: true, opacity: 0.8 });
+            
+            const puffs = 3 + Math.random() * 3;
+            for(let i=0; i<puffs; i++) {
+                const mesh = new THREE.Mesh(geo, mat);
+                mesh.position.set(
+                    (Math.random() - 0.5) * 15,
+                    (Math.random() - 0.5) * 5,
+                    (Math.random() - 0.5) * 10
+                );
+                const scale = 0.8 + Math.random() * 0.5;
+                mesh.scale.set(scale, scale, scale);
+                cloudGroup.add(mesh);
+            }
+            return cloudGroup;
+        }
+
+        for(let i=0; i<20; i++) {
+            const cloud = createCloud();
+            cloud.position.set(
+                (Math.random() - 0.5) * 1000,
+                150 + Math.random() * 100,
+                (Math.random() - 0.5) * 1000
+            );
+            state.clouds.push(cloud);
+            scene.add(cloud);
+        }
+
+        // --- Weather System: Rain ---
+        const rainCount = 15000;
+        const rainGeo = new THREE.BufferGeometry();
+        const rainPos = new Float32Array(rainCount * 3);
+        for(let i=0; i<rainCount*3; i+=3) {
+            rainPos[i] = (Math.random() - 0.5) * 400; // x
+            rainPos[i+1] = Math.random() * 200;       // y
+            rainPos[i+2] = (Math.random() - 0.5) * 400; // z
+        }
+        rainGeo.setAttribute('position', new THREE.BufferAttribute(rainPos, 3));
+        const rainMat = new THREE.PointsMaterial({
+            color: 0xaaaaaa,
+            size: 0.5,
+            transparent: true,
+            opacity: 0.6
+        });
+        const rainSystem = new THREE.Points(rainGeo, rainMat);
+        rainSystem.visible = false;
+        scene.add(rainSystem);
+        state.rainParticles = rainSystem;
+
+
+        // --- Player / Camera Controller ---
+        const inputs = { w: false, a: false, s: false, d: false, space: false };
+        const playerVelocity = new THREE.Vector3();
+        const playerDirection = new THREE.Vector3();
+        let isJumping = false;
+
+        document.addEventListener('keydown', (e) => {
+            switch(e.key.toLowerCase()) {
+                case 'w': inputs.w = true; break;
+                case 'a': inputs.a = true; break;
+                case 's': inputs.s = true; break;
+                case 'd': inputs.d = true; break;
+                case ' ': inputs.space = true; break;
+            }
+        });
+
+        document.addEventListener('keyup', (e) => {
+            switch(e.key.toLowerCase()) {
+                case 'w': inputs.w = false; break;
+                case 'a': inputs.a = false; break;
+                case 's': inputs.s = false; break;
+                case 'd': inputs.d = false; break;
+                case ' ': inputs.space = false; break;
+            }
+        });
+
+        // Mouse Look
+        let euler = new THREE.Euler(0, 0, 0, 'YXZ');
+        document.addEventListener('mousemove', (e) => {
+            if (document.pointerLockElement === document.body) {
+                euler.setFromQuaternion(camera.quaternion);
+                euler.y -= e.movementX * 0.002;
+                euler.x -= e.movementY * 0.002;
+                euler.x = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, euler.x));
+                camera.quaternion.setFromEuler(euler);
+            }
+        });
+
+        document.addEventListener('click', () => {
+            document.body.requestPointerLock();
+        });
+
+        // --- Animation & Physics Logic ---
+
+        const clock = new THREE.Clock();
+        const shipCollisionBounds = new THREE.Box3(
+            new THREE.Vector3(-35, 28, -200), // Min
+            new THREE.Vector3(35, 50, 190)    // Max
+        );
+
+        function updatePhysics(delta) {
+            // 1. Ship Bobbing (Sway)
+            const time = clock.getElapsedTime();
+            state.shipBobOffset = Math.sin(time * 0.5) * 0.5; 
+            shipGroup.rotation.z = Math.sin(time * 0.2) * 0.01; // Gentle roll
+            shipGroup.rotation.x = Math.sin(time * 0.3) * 0.005; // Gentle pitch
+            shipGroup.position.y = state.shipBobOffset;
+
+            // 2. Sea Animation
+            const positions = sea.geometry.attributes.position;
+            for ( let i = 0; i < positions.count; i ++ ) {
+                const x = positions.getX( i );
+                const z = positions.getZ( i );
+                // Waves move
+                const y = Math.sin(x/50 + time) * 1.5 + Math.cos(z/40 + time) * 1.5;
+                positions.setY( i, y );
+            }
+            positions.needsUpdate = true;
+            sea.position.y = -8; // keep relative to ship bob
+
+            // 3. Player Movement
+            // Flatten camera direction to walk on plane
+            const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+            forward.y = 0;
+            forward.normalize();
+
+            const right = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
+            right.y = 0;
+            right.normalize();
+
+            playerDirection.set(0,0,0);
+            if(inputs.w) playerDirection.add(forward);
+            if(inputs.s) playerDirection.sub(forward);
+            if(inputs.d) playerDirection.add(right);
+            if(inputs.a) playerDirection.sub(right);
+
+            if(playerDirection.lengthSq() > 0) playerDirection.normalize();
+
+            // Apply velocity
+            playerVelocity.x = playerDirection.x * config.moveSpeed;
+            playerVelocity.z = playerDirection.z * config.moveSpeed;
+
+            // Jump / Gravity
+            if(inputs.space && !isJumping) {
+                playerVelocity.y = 0.3;
+                isJumping = true;
+            }
+            
+            playerVelocity.y -= 0.015; // Gravity
+
+            // Calculate next position
+            const nextPos = camera.position.clone().add(playerVelocity);
+
+            // Collision Detection (Simple bounds)
+            // Deck 7 is roughly x: -32 to 32, z: -150 to 150.
+            // Player height stays at camera Y.
+            
+            // We project the next position onto the ship's local bounds.
+            // Ship is static in world space (mostly), we check world bounds.
+            
+            // Floor collision (Stay on deck)
+            // Deck height is roughly 30 + ship bob.
+            const deckLevel = 31 + state.shipBobOffset; 
+
+            if (nextPos.y < deckLevel) {
+                nextPos.y = deckLevel;
+                playerVelocity.y = 0;
+                isJumping = false;
+            }
+
+            // Wall/Railing collision (Simple box clamp)
+            // If off the side (x too wide) or front/back (z out), push back? Or fall?
+            // For this sim, we'll constrain to "safe deck".
+            const safeWidth = 28;
+            const safeLengthFront = -160;
+            const safeLengthBack = 180;
+
+            if(nextPos.x > safeWidth) nextPos.x = safeWidth;
+            if(nextPos.x < -safeWidth) nextPos.x = -safeWidth;
+            if(nextPos.z > safeLengthBack) nextPos.z = safeLengthBack;
+            if(nextPos.z < safeLengthFront) nextPos.z = safeLengthFront;
+            
+            // If user falls off (glitch), respawn
+            if (nextPos.y < -50) {
+                nextPos.set(0, 32, 100);
+            }
+
+            camera.position.copy(nextPos);
+        }
+
+        function updateEnvironment() {
+            // Day/Night Cycle
+            const time = clock.getElapsedTime();
+            const cycle = (time % config.dayDuration) / config.dayDuration;
+            
+            // Sun Position
+            const angle = cycle * Math.PI * 2;
+            const sunX = Math.cos(angle) * 200;
+            const sunY = Math.sin(angle) * 200;
+            
+            sunLight.position.set(sunX, sunY, 100);
+
+            // Colors
+            if (sunY > 0) {
+                // Day
+                state.isDay = true;
+                scene.background.setHSL(0.55, 0.6, 0.5 + sunY/400);
+                scene.fog.color.setHSL(0.55, 0.6, 0.5 + sunY/400);
+                sunLight.intensity = Math.max(0, sunY/100);
+                ambientLight.intensity = 0.6;
+                matWindowLit.emissiveIntensity = 0;
+                
+                document.getElementById('time-display').innerText = "Daytime";
+                document.getElementById('time-display').className = "text-sm text-yellow-300";
+            } else {
+                // Night
+                state.isDay = false;
+                const nightDarkness = Math.abs(sunY)/200;
+                scene.background.setHSL(0.6, 0.8, 0.02 + nightDarkness * 0.05);
+                scene.fog.color.setHSL(0.6, 0.8, 0.02 + nightDarkness * 0.05);
+                sunLight.intensity = 0;
+                ambientLight.intensity = 0.1;
+                matWindowLit.emissiveIntensity = 1; // Turn on cabin lights
+                
+                document.getElementById('time-display').innerText = "Nighttime";
+                document.getElementById('time-display').className = "text-sm text-blue-300";
+            }
+
+            // Weather Randomization
+            if(Math.random() > 0.995) {
+                state.rain = !state.rain;
+                rainSystem.visible = state.rain;
+                document.getElementById('weather-display').innerText = state.rain ? "Heavy Rain" : "Clear Skies";
+            }
+
+            if(state.rain) {
+                const pos = rainSystem.geometry.attributes.position;
+                for(let i=1; i<pos.count*3; i+=3) {
+                    pos.array[i] -= 3; // Fall speed
+                    if(pos.array[i] < 0) pos.array[i] = 150; // Reset height
+                }
+                pos.needsUpdate = true;
+            }
+
+            // Clouds
+            state.clouds.forEach(c => {
+                c.rotation.y += 0.001;
+                c.position.x += 0.05;
+                if(c.position.x > 500) c.position.x = -500;
+            });
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            
+            const delta = clock.getDelta();
+            updatePhysics(delta);
+            updateEnvironment();
+
+            renderer.render(scene, camera);
+        }
+
+        // Handle Resize
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        // Start
+        animate();
+    </script>
+</body>
+</html>
