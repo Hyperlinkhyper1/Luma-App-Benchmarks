@@ -68,6 +68,7 @@
     </style>
 </head>
 <body>
+<canvas id="canvas"></canvas>
     <div id="controls" class="ui-panel">
         <h2>Fluid Control</h2>
         <div class="row"><label>Method:</label><span id="methodName">CPU-SPH</span></div>
@@ -157,11 +158,17 @@
 
     // Main Simulation Class
     class FluidSimulation {
-        constructor() {
-            this.particleCount = 12000;
-            this.maxParticles = 20000;
-            this.tankSize = { x: 4, y: 3, z: 4 };
+        constructor(count = 12000, tankSize, scene) {
+            this.particleCount = count;
+            this.numParticles = count;
+            this.maxParticles = Math.max(count, 20000);
+            this.tankSize = tankSize || { x: 4, y: 3, z: 4 };
+            this.scene = scene;
             this.h = 0.12; // smoothing radius
+            this.hashSize = 1 / this.h;
+            this.tableSize = 8192;
+            this.faucet = false;
+            this.waveMachine = false;
             this.dt = 0.008;
             this.substeps = 3;
             this.viscosity = 0.2;
@@ -195,10 +202,21 @@
             
             this.objects = []; // Interactive rigid bodies
             
-            this.initScene();
-            this.initFluid();
-            this.setupEvents();
+            if(this.scene) {
+                const geom = new THREE.IcosahedronGeometry(this.h * 0.4, 1);
+                const mat = new THREE.MeshPhysicalMaterial({ color: 0x29b6f6, metalness: 0.1, roughness: 0.2, transmission: 0.6, thickness: 0.2, ior: 1.33, attenuationColor: new THREE.Color(0x0277bd), attenuationDistance: 0.5, clearcoat: 1, clearcoatRoughness: 0.1 });
+                this.instancedMesh = new THREE.InstancedMesh(geom, mat, this.maxParticles);
+                this.instancedMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+                this.instancedMesh.castShadow = true;
+                this.scene.add(this.instancedMesh);
+                this.particleMesh = this.instancedMesh;
+            } else {
+                this.initScene();
+                this.instancedMesh = this.particleMesh;
+            }
+            this.hash = (x, y, z) => { const cx = Math.floor((x + this.tankSize.x/2) / this.cellSize) + 1; const cy = Math.floor(y / this.cellSize) + 1; const cz = Math.floor((z + this.tankSize.z/2) / this.cellSize) + 1; const idx = cx + cy * this.gridRes.x + cz * this.gridRes.x * this.gridRes.y; return (idx >= 0 && idx < this.gridCellCount) ? idx : -1; };
             this.reset();
+            this.activeCount = this.numParticles;
         }
         
         initScene() {
@@ -473,7 +491,7 @@
         
         step(dt) {
             if(this.paused) return;
-            const n = this.activeCount;
+            const n = this.activeCount || this.numParticles;
             
             // 1. Build spatial grid (counting sort style linked list)
             this.grid.fill(-1);
@@ -790,6 +808,30 @@
         }
         
         updateInstances() {
+            const n = this.activeCount || this.numParticles || 0;
+            const h = this.h;
+            const h2 = h * h;
+            const POLY6 = 315.0 / (64.0 * Math.PI * Math.pow(h, 9));
+            const mass = 0.02;
+            const dt = this.dt || 0.008;
+            let densError = 0;
+            for(let i=0; i<n; i++) {
+                let rho = 0;
+                const xi = this.pos[i*3];
+                const yi = this.pos[i*3+1];
+                const zi = this.pos[i*3+2];
+                const cx = Math.floor((xi + this.tankSize.x/2) / this.cellSize) + 1;
+                const cy = Math.floor(yi / this.cellSize) + 1;
+                const cz = Math.floor((zi + this.tankSize.z/2) / this.cellSize) + 1;
+                for(let nx=-1; nx<=1; nx++) {
+                    for(let ny=-1; ny<=1; ny++) {
+                        for(let nz=-1; nz<=1; nz++) {
+                            const cellIdx = (cx+nx) + (cy+ny)*this.gridRes.x + (cz+nz)*this.gridRes.x*this.gridRes.y;
+                            if(cellIdx < 0 || cellIdx >= this.gridCellCount) continue;
+                            let j = this.grid[cellIdx];
+                            while(j >= 0) {
+                                if(i !== j) {
+                                    const dx = xi - this.pos[j*3];
                                     const dy = yi - this.pos[j*3+1];
                                     const dz = zi - this.pos[j*3+2];
                                     const r2 = dx*dx + dy*dy + dz*dz;
@@ -1331,15 +1373,7 @@
                 }
             }
         }
-    }
-    
-    // Spatial hash for neighbor finding
-    hash(x, y, z) {
-        const px = Math.floor(x * this.hashSize);
-        const py = Math.floor(y * this.hashSize);
-        const pz = Math.floor(z * this.hashSize);
-        return Math.abs((px * 73856093) ^ (py * 19349663) ^ (pz * 83492791)) % this.tableSize;
-    }
+
 }
 
 // Global variables
@@ -1416,10 +1450,10 @@ function init() {
     
     // Environment
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
-    scene.environment = pmremGenerator.fromScene(new THREE.RoomEnvironment(), 0.04).texture;
+    scene.environment = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
     
     // Controls
-    controls = new THREE.OrbitControls(camera, renderer.domElement);
+    controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.05;
     controls.target.set(0, 0.5, 0);
@@ -1471,10 +1505,10 @@ function init() {
     scene.add(floorMesh);
     
     // Wood table top
-    const canvas = document.createElement('canvas');
-    canvas.width = 512;
-    canvas.height = 512;
-    const ctx = canvas.getContext('2d');
+    const woodCanvas = document.createElement('canvas');
+    woodCanvas.width = 512;
+    woodCanvas.height = 512;
+    const ctx = woodCanvas.getContext('2d');
     ctx.fillStyle = '#5c4033';
     ctx.fillRect(0,0,512,512);
     for(let i=0; i<1000; i++) {
@@ -1533,7 +1567,7 @@ function init() {
     scene.add(line);
     
     // Simulation
-    simulation = new FluidSimulation(50000, tankSize, scene);
+    simulation = new FluidSimulation(12000, tankSize, scene);
     simulation.wallRight = wallRight;
     setupUI();
     
