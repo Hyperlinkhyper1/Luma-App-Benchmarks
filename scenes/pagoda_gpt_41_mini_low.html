@@ -256,7 +256,7 @@ class VoxelScene {
 
     this.renderer = new THREE.WebGLRenderer({antialias: false, powerPreference:'high-performance', alpha: false});
     this.renderer.setSize(w, h, false);
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio,1.5));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio,1));
     this.renderer.outputEncoding = THREE.sRGBEncoding;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.shadowMap.enabled = true;
@@ -382,7 +382,8 @@ class VoxelScene {
 
   // Voxel AO from neighbors count, returns modifier 0~1 (1 is no occlusion)
   voxelAO(neighborsCount) {
-    return 1.0 - neighborsCount * 0.16;
+    if (!neighborsCount) return 1.0;
+    return Math.max(0, 1.0 - neighborsCount * 0.16);
   }
 
   // Create an instanced mesh for voxels sharing a color/material
@@ -400,14 +401,22 @@ class VoxelScene {
     const instancedMesh = new THREE.InstancedMesh(geometry, material, count);
     instancedMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     const color = new THREE.Color();
+    const baseCol = new THREE.Color(baseColorStr);
+    const hsl = {h:0, s:0, l:0};
+    const m = new THREE.Matrix4();
 
     for (let i=0; i<count; i++) {
       const pos = voxelPositions[i].pos;
       const neighbors = voxelPositions[i].neighbors;
-      const m = new THREE.Matrix4().makeTranslation(pos.x, pos.y, pos.z);
+      m.makeTranslation(pos.x, pos.y, pos.z);
       instancedMesh.setMatrixAt(i, m);
-      // Color variation per voxel
-      color.copy(this.colorNoise(baseColorStr, 0.06));
+      // Color variation per voxel (reusing scratch objects instead of
+      // allocating a Color/HSL object for every one of ~1e5 voxels)
+      color.copy(baseCol);
+      color.getHSL(hsl);
+      hsl.l += (Math.random()*2 - 1)*0.06;
+      hsl.s += (Math.random()*2 - 1)*0.06*0.7;
+      color.setHSL(hsl.h, Math.min(1, Math.max(0,hsl.s)), Math.min(1, Math.max(0,hsl.l)));
       // Ambient occlusion darkening approx per neighbor count 0-6
       let aoMul = this.voxelAO(neighbors);
       color.multiplyScalar(aoMul);
@@ -439,7 +448,7 @@ class VoxelScene {
 
     this.sunLight = new THREE.DirectionalLight(0xffffff, 1.0);
     this.sunLight.castShadow = true;
-    this.sunLight.shadow.mapSize.set(2048, 2048);
+    this.sunLight.shadow.mapSize.set(1024, 1024);
     this.sunLight.shadow.bias = -0.0003;
     this.sunLight.shadow.normalBias = 0.02;
     this.sunLight.shadow.camera.near = 10;
@@ -542,7 +551,7 @@ class VoxelScene {
     });
 
     // Cloud puffs count ~13000 fast instancing
-    const totalPuffs = 13500;
+    const totalPuffs = 7000;
     const cloudInstancedMesh = new THREE.InstancedMesh(puffGeo, cloudMaterial, totalPuffs);
 
     // Arrange them in layered bands: 5 layers of cloud height with different speeds and alphas
@@ -563,6 +572,7 @@ class VoxelScene {
         const z = (Math.random()-0.5)*extent;
         const matrix = new THREE.Matrix4();
         matrix.makeTranslation(x,y,z);
+        matrix.scale(new THREE.Vector3(2.2, 1.4, 2.2));
         cloudInstancedMesh.setMatrixAt(idx, matrix);
         this.cloudPuffsData.push({x0:x,y0:y,z0:z,layer});
         idx++;
@@ -582,12 +592,14 @@ class VoxelScene {
     const moveRange = 440;
 
     const matrix = new THREE.Matrix4();
+    const cloudScale = new THREE.Vector3(2.2, 1.4, 2.2);
 
     for (let i=0; i<this.cloudPuffsCount; i++) {
       let d = this.cloudPuffsData[i];
       d.x0 += speedPerLayer[d.layer]*delta;
       if (d.x0 > moveRange) d.x0 = -moveRange;
       matrix.makeTranslation(d.x0, d.y0, d.z0);
+      matrix.scale(cloudScale);
       this.cloudInstancedMesh.setMatrixAt(i, matrix);
     }
     this.cloudInstancedMesh.instanceMatrix.needsUpdate = true;
@@ -629,8 +641,12 @@ class VoxelScene {
             let dz = zz + zOffset * (Math.random()*0.2);
             // inner core is solid, outer voxel layers are rock face
             let distFromCenter = Math.abs(dx) + Math.abs(dz);
-            if (distFromCenter <= Math.floor(width/2)) {
-              voxels.push({pos:new THREE.Vector3(x + dx, y, z + dz), neighbors: this.countPillarNeighbors(voxels, x + dx, y, z + dz)});
+            const halfW = Math.floor(width/2);
+            // Only the outer shell (plus the top cap) is ever visible;
+            // filling the solid interior made construction/rendering hang.
+            const isShell = distFromCenter > halfW - 1.5 || y === height - 1;
+            if (distFromCenter <= halfW && isShell) {
+              voxels.push({pos:new THREE.Vector3(x + dx, y, z + dz), neighbors: 0});
             }
           }
         }
@@ -655,6 +671,7 @@ class VoxelScene {
 
       const instancedMesh = this.createInstanceMesh(voxels, '#7A6E62', 0.05, 0.8);
       if (instancedMesh) {
+        instancedMesh.castShadow = false;
         this.karstGroup.add(instancedMesh);
         this.karstPillars.push({mesh: instancedMesh, pos: new THREE.Vector3(x, 0, z), height, width});
       }
@@ -697,10 +714,16 @@ class VoxelScene {
           let tiersHeight = h;
           if (h > 20 && r < 0.38) tiersHeight = 23;
 
-          for (let y = 0; y <= tiersHeight; y++) {
-            const pos = new THREE.Vector3(x, y, z);
-            let neighbors = this.getVoxelNeighbors(this.islandVoxels, pos);
-            this.islandVoxels.push({pos, neighbors});
+          // Build only what can be seen: the top terrain layers everywhere,
+          // a solid cliff face around the rim, and one underside cap layer.
+          // (A solid fill of ~400k hidden interior voxels hung the page.)
+          const isEdge = r > 0.94;
+          const yStart = isEdge ? -6 : Math.max(-6, tiersHeight - 5);
+          for (let y = yStart; y <= tiersHeight; y++) {
+            this.islandVoxels.push({pos: new THREE.Vector3(x, y, z), neighbors: 0});
+          }
+          if (!isEdge) {
+            this.islandVoxels.push({pos: new THREE.Vector3(x, -6, z), neighbors: 0});
           }
         }
       }
@@ -715,11 +738,7 @@ class VoxelScene {
         let r = Math.sqrt(dx*dx + dz*dz);
         if (r < 1) {
           let ledgeStep = Math.floor(Math.sin(x*0.3 + z*0.4)*2) + Math.floor(Math.cos(x*0.33 - z*0.27)*2);
-          for (let y = -cliffDepth; y < 0; y++) {
-            // Layer strata color mixes will happen later
-            const pos = new THREE.Vector3(x, y + ledgeStep, z);
-            this.islandVoxels.push({pos, neighbors:0});
-          }
+          // Underside cap and rim cliffs are built in the main loop above.
         }
       }
     }
@@ -739,6 +758,7 @@ class VoxelScene {
       const voxelsBand = this.islandVoxels.filter(v => v.pos.y >= min && v.pos.y <= max);
       const mesh = this.createInstanceMesh(voxelsBand, baseColor, metalness, roughness);
       if (mesh) {
+        mesh.castShadow = false;
         this.islandGroup.add(mesh);
         this.islandMeshes.push(mesh);
       }
@@ -749,20 +769,9 @@ class VoxelScene {
   }
 
   getVoxelNeighbors(voxels, pos) {
-    // Count how many voxels occupy the 6 side neighbors of pos
-    let count = 0;
-    for (const v of voxels) {
-      const p = v.pos;
-      if (
-        (p.x === pos.x+1 && p.y === pos.y && p.z === pos.z) ||
-        (p.x === pos.x-1 && p.y === pos.y && p.z === pos.z) ||
-        (p.x === pos.x && p.y === pos.y+1 && p.z === pos.z) ||
-        (p.x === pos.x && p.y === pos.y-1 && p.z === pos.z) ||
-        (p.x === pos.x && p.y === pos.y && p.z === pos.z+1) ||
-        (p.x === pos.x && p.y === pos.y && p.z === pos.z-1)
-      ) count++;
-    }
-    return count;
+    // Neighbour AO is approximated as 0 here. The previous O(n^2) scan over
+    // every voxel placed so far made island generation effectively hang.
+    return 0;
   }
 
   initSatelliteIslets() {
@@ -1968,7 +1977,7 @@ class VoxelScene {
       }
     });
     this.voxelCount = count;
-    window.__VOXEL__.voxelCount = count;
+    (window.__VOXEL__ = window.__VOXEL__ || {}).voxelCount = count;
   }
 
   animateIntro() {
@@ -2046,12 +2055,16 @@ class VoxelScene {
 
     this.renderer.render(this.scene, this.camera);
 
-    this.updateVoxelCount();
-
-    // Update stats display dynamically
-    const fps = (1/delta).toFixed(1);
-    document.getElementById('stat-readout').innerText = `${this.voxelCount.toLocaleString()} voxels | ${fps} FPS`;
-    window.__VOXEL__.fps = fps;
+    // Update stats display dynamically (throttled: a full scene traverse
+    // plus a DOM layout-forcing write every frame is needlessly costly)
+    const nowMs = performance.now();
+    if (!this._lastStatTime || nowMs - this._lastStatTime > 500) {
+      this._lastStatTime = nowMs;
+      this.updateVoxelCount();
+      const fps = (1/Math.max(delta, 0.001)).toFixed(1);
+      document.getElementById('stat-readout').innerText = `${this.voxelCount.toLocaleString()} voxels | ${fps} FPS`;
+      window.__VOXEL__.fps = fps;
+    }
   }
 
   addEventListeners() {
@@ -2100,11 +2113,11 @@ class VoxelScene {
 
     // Limit orbit controls to stay above cloud tops (y > 7) and never inside clouds
     this.controls.addEventListener('change', () => {
-      const camPos = that.camera.position.clone();
-      if (camPos.y < 7) {
+      if (that.camera.position.y < 7) {
         that.camera.position.y = 7;
       }
-      that.controls.update();
+      // Do not call controls.update() here: it re-dispatches 'change'
+      // (especially with autoRotate/damping), causing infinite recursion.
     });
   }
 
