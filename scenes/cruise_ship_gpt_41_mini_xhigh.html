@@ -1,0 +1,909 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>MSC Virtuosa Cruise Ship - Three.js</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+    background: #87ceeb;
+    font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+    user-select: none;
+  }
+  canvas {
+    display: block;
+    outline: none;
+  }
+</style>
+</head>
+<body>
+<script src="https://cdn.jsdelivr.net/npm/three@0.153.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.153.0/examples/js/controls/OrbitControls.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.153.0/examples/js/libs/lil-gui.module.min.js"></script>
+<script>
+// ====== GLOBALS & SETUP ======
+let scene, camera, renderer, controls;
+let clock = new THREE.Clock();
+let ship, sea, deck7Group;
+let sunLight, moonLight, ambientLight;
+let rainParticles;
+let rainGeometry, rainMaterial;
+let rainCount = 1500;
+let dayRatio = 0; // 0..1, cycle progress
+let weather = { rain: false, clouds: 0.3 };
+let clouds = [];
+let cloudCount = 30;
+let gui;
+
+init();
+animate();
+
+function init(){
+  // SCENE & CAMERA
+  scene = new THREE.Scene();
+
+  camera = new THREE.PerspectiveCamera(45, window.innerWidth/window.innerHeight, 0.1, 1000);
+  camera.position.set(30,15,50);
+
+  // RENDERER
+  renderer = new THREE.WebGLRenderer({antialias:true});
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setClearColor(0x87ceeb, 1);
+  document.body.appendChild(renderer.domElement);
+
+  // CONTROLS
+  controls = new THREE.OrbitControls(camera, renderer.domElement);
+  controls.target.set(0,7,0);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.1;
+  controls.minDistance = 10;
+  controls.maxDistance = 120;
+  controls.maxPolarAngle = Math.PI * 0.48;
+
+  // LIGHTS
+  ambientLight = new THREE.AmbientLight(0x666666);
+  scene.add(ambientLight);
+
+  sunLight = new THREE.DirectionalLight(0xfff7d1, 1);
+  sunLight.position.set(50, 70, 30);
+  sunLight.castShadow = true;
+  sunLight.shadow.mapSize.width = 2048;
+  sunLight.shadow.mapSize.height = 2048;
+  sunLight.shadow.camera.near = 1;
+  sunLight.shadow.camera.far = 200;
+  sunLight.shadow.camera.left = -50;
+  sunLight.shadow.camera.right = 50;
+  sunLight.shadow.camera.top = 50;
+  sunLight.shadow.camera.bottom = -50;
+  scene.add(sunLight);
+
+  moonLight = new THREE.DirectionalLight(0x8899bb, 0);
+  moonLight.position.set(-50, 50, -30);
+  scene.add(moonLight);
+
+  // SEA
+  sea = createSea();
+  scene.add(sea);
+
+  // SHIP
+  ship = createVirtuosa();
+  scene.add(ship.container);
+
+  // DECK 7 LIFEBOATS GROUP
+  deck7Group = ship.deck7LifeBoatsGroup;
+
+  // CLOUDS
+  createClouds();
+
+  // RAIN
+  createRain();
+
+  // GUI CONTROLS
+  gui = new lil.GUI();
+  let dayNightFolder = gui.addFolder('Day / Night Cycle');
+  dayNightFolder.add(window, 'dayRatio', 0, 1, 0.001).name('Time of day').onChange(updateDayNight);
+  dayNightFolder.open();
+
+  let weatherFolder = gui.addFolder('Weather');
+  weatherFolder.add(weather, 'rain').name('Rain').onChange(toggleRain);
+  weatherFolder.add(weather, 'clouds', 0, 1, 0.01).name('Cloud Coverage').onChange(updateClouds);
+  weatherFolder.open();
+
+  window.addEventListener('resize', onWindowResize);
+
+  updateDayNight(dayRatio);
+  updateClouds(weather.clouds);
+  toggleRain(weather.rain);
+}
+
+// ============= SEA =============
+function createSea(){
+  // Large water plane with subtle waves via sine waves animated
+  let seaGeometry = new THREE.PlaneGeometry(400, 400, 40, 40);
+  let seaMaterial = new THREE.MeshStandardMaterial({
+    color: 0x0a3e4a,
+    roughness: 0.7,
+    metalness: 0.1,
+    transparent: true,
+    opacity: 0.9,
+    side: THREE.DoubleSide
+  });
+
+  let seaMesh = new THREE.Mesh(seaGeometry, seaMaterial);
+  seaMesh.rotation.x = -Math.PI/2;
+  seaMesh.receiveShadow = true;
+
+  // Add wave offsets for vertices to animate
+  let vertices = seaGeometry.attributes.position;
+  let waveData = [];
+  for(let i=0; i<vertices.count; i++){
+    let x = vertices.getX(i);
+    let y = vertices.getY(i);
+    let phase = Math.random()*Math.PI*2;
+    let amp = 0.3 + Math.random()*0.35;
+    waveData.push({x:x, y:y, phase: phase, amp: amp});
+  }
+  seaMesh.userData.waveData = waveData;
+
+  return seaMesh;
+}
+
+function updateSeaWaves(time){
+  let positions = sea.geometry.attributes.position;
+  let waves = sea.userData.waveData;
+  for(let i = 0; i < positions.count; i++){
+    let d = waves[i];
+    let z = Math.sin(time * 1.5 + d.phase) * d.amp;
+    positions.setZ(i, z);
+  }
+  positions.needsUpdate = true;
+  sea.geometry.computeVertexNormals();
+}
+
+// ============= SHIP =============
+// We'll build the ship container object setting approximate "chunks" and organic shapes.
+// Focus on Deck 7 lifeboat area and outside decks walkable.
+// Dimensions approximated with scale to feel monumental (MSC Virtuosa ~331m length, but here ~30 units length for user scale)
+
+function createVirtuosa(){
+  let shipGroup = new THREE.Group();
+
+  // Hull Main Body
+  let hullLength = 30;
+  let hullWidth = 6;
+  let hullHeight = 7;
+
+  // The hull is an organic elongated hull with smooth bow
+  let hull = createHull(hullLength, hullWidth, hullHeight);
+  hull.castShadow = true;
+  hull.receiveShadow = true;
+  shipGroup.add(hull);
+
+  // Decks stack
+  let decksGroup = new THREE.Group();
+  decksGroup.position.y = hullHeight;
+  shipGroup.add(decksGroup);
+
+  let deckHeight = 1.1;
+  let deckCount = 12;
+
+  // Decks boxes with layered height but organic rounded corners and some "cutouts"
+  for(let i=0; i<deckCount; i++){
+    let h = deckHeight;
+    let deckWidth = hullWidth * (0.92 - i*0.015);
+    let deckLength = hullLength * (0.97 - i*0.006);
+
+    let geometry = new RoundedBoxGeometry(deckLength, h, deckWidth, 8, 0.1);
+    let material = new THREE.MeshStandardMaterial({
+      color: new THREE.Color().setHSL(0.58, 0.07, 0.95 - i*0.03),
+      roughness: 0.42,
+      metalness: 0.3,
+      transparent: true,
+      opacity: 0.95
+    });
+    let deckMesh = new THREE.Mesh(geometry, material);
+    deckMesh.position.y = i * deckHeight + h*0.5;
+    deckMesh.castShadow = true;
+    deckMesh.receiveShadow = false;
+
+    // Add some windows with emissive colors to some decks
+    let windowRows = 6 + Math.floor(i/2);
+    for(let w=0; w<windowRows; w++){
+      let win = createWindow();
+      let xPos = THREE.MathUtils.lerp(-deckLength/2 + 1.5, deckLength/2 - 1.5, w/(windowRows-1));
+      win.position.set(xPos, deckMesh.position.y, deckWidth/2 + 0.05);
+      deckMesh.add(win);
+
+      // Back windows on rear side for lower decks letting some windows here
+      if(i < deckCount/2){
+        let winBack = win.clone();
+        winBack.position.z = -win.position.z;
+        deckMesh.add(winBack);
+      }
+    }
+    decksGroup.add(deckMesh);
+  }
+
+  // Add glass bridge at bow on top deck (deck 11 roughly)
+  let bridgeHeight = 1.4;
+  let bridgeWidth = hullWidth * 0.85;
+  let bridgeLength = hullLength * 0.35;
+  let bridgeGeom = new RoundedBoxGeometry(bridgeLength, bridgeHeight, bridgeWidth, 6, 0.2);
+  let bridgeMat = new THREE.MeshPhysicalMaterial({
+    transmission: 0.9,
+    thickness: 0.5,
+    roughness: 0.1,
+    metalness: 0.0,
+    clearcoat: 1,
+    clearcoatRoughness: 0,
+    color: 0xb0d9ff,
+    side: THREE.FrontSide,
+    transparent: true,
+    opacity: 0.85
+  });
+  let bridge = new THREE.Mesh(bridgeGeom, bridgeMat);
+  bridge.position.set(-hullLength*0.3, deckHeight * 11 + bridgeHeight/2, 0);
+  bridge.castShadow = true;
+  shipGroup.add(bridge);
+
+  // Funnels (3 big white funnels with openings)
+  let funnelGroup = new THREE.Group();
+  let funnelHeight = 3.6;
+  let funnelRadius = 0.7;
+  const funnelPositions = [5, 0, -5];
+  let funnelMat = new THREE.MeshStandardMaterial({
+    color: 0xefefef,
+    roughness: 0.45,
+    metalness: 0.3
+  });
+
+  funnelPositions.forEach(xpos => {
+    let base = createFunnel(funnelRadius, funnelHeight);
+    base.position.set(xpos, deckHeight*9 + funnelHeight/2 + hullHeight, 0);
+    base.castShadow = true;
+    funnelGroup.add(base);
+  });
+
+  shipGroup.add(funnelGroup);
+
+  // Outside Deck Walkways - railings and floors on sides on decks 1 through 7
+  let walkways = new THREE.Group();
+  let walkwayHeightOffset = 0.12;
+  for(let d=1; d<=7; d++){
+    let yPos = d*deckHeight + walkwayHeightOffset + hullHeight;
+
+    let length = hullLength * (0.95 - d*0.005);
+    let width = 0.7;
+
+    // two long walkways port/starboard sides along hull length
+    let sideWalkLeft = createWalkway(length, width);
+    sideWalkLeft.position.set(0, yPos, hullWidth/2 + width/2);
+    walkways.add(sideWalkLeft);
+
+    let sideWalkRight = sideWalkLeft.clone();
+    sideWalkRight.position.z = -sideWalkLeft.position.z;
+    walkways.add(sideWalkRight);
+
+    // railings on sides
+    let railingHeight = 0.8;
+    let railingLeft = createRailing(length, railingHeight);
+    railingLeft.position.set(0, yPos + railingHeight/2, hullWidth/2 + width);
+    walkways.add(railingLeft);
+    let railingRight = railingLeft.clone();
+    railingRight.position.z = -railingLeft.position.z;
+    walkways.add(railingRight);
+  }
+
+  shipGroup.add(walkways);
+
+  // Deck 7 lifeboat area (main user walkthrough target)
+  // Life boat placement approx along centre of hull starboard side, spaced with davits.
+  // We'll create small lifeboats hanging under a dedicated walkway on deck 7 on starboard side.
+
+  // Lifeboat walkway extends out a bit on starboard side deck 7
+  let lifeboatWalkwayLength = hullLength * 0.6;
+  let lifeboatWalkwayWidth = 1.4;
+  let deck7Height = 7 * deckHeight + walkwayHeightOffset + hullHeight;
+
+  let lifeboatWalkway = createWalkway(lifeboatWalkwayLength, lifeboatWalkwayWidth);
+  lifeboatWalkway.position.set(4, deck7Height, hullWidth/2 + lifeboatWalkwayWidth/2 + 0.2);  // starboard side, slightly forward
+  shipGroup.add(lifeboatWalkway);
+
+  // Lifeboats group (for interaction/visual focus in user walkthrough)
+  let lifeboatsGroup = new THREE.Group();
+
+  // Lifeboats are oval hull shape boats (about 2.6m long, scaled here to ~2 units length)
+  let lifeboatCount = 7;
+  let spacing = lifeboatWalkwayLength / lifeboatCount;
+  for(let i=0; i < lifeboatCount; i++){
+    let lifeboat = createLifeboat();
+    let x = -lifeboatWalkwayLength/2 + spacing*0.5 + i*spacing;
+    lifeboat.position.set(x, deck7Height - 1.4, hullWidth/2 + 0.75);
+    lifeboat.castShadow = true;
+    lifeboat.receiveShadow = true;
+    lifeboatsGroup.add(lifeboat);
+
+    // Davit (metal crane-arm to hold lifeboat): two tall poles hold lifeboat with wire frame
+    let davit = createDavit();
+    davit.position.set(x, deck7Height + 0.4, hullWidth/2 + lifeboatWalkwayWidth + 0.05);
+    davit.castShadow = true;
+    lifeboatsGroup.add(davit);
+  }
+  shipGroup.add(lifeboatsGroup);
+
+  // Store deck7 lifeboats group for future reference
+  shipGroup.deck7LifeBoatsGroup = lifeboatsGroup;
+
+  // Add some small signal antennas and masts on top decks near bridge
+  let antennaGroup = new THREE.Group();
+  let antennaCount = 8;
+  for(let a=0; a < antennaCount; a++){
+    let tall = 1.2 + Math.random()*0.5;
+    let antenna = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.04, 0.04, tall, 6),
+      new THREE.MeshStandardMaterial({color:0x444444, metalness:0.8, roughness:0.3})
+    );
+    antenna.position.set(
+      THREE.MathUtils.lerp(-hullLength*0.23, -hullLength*0.12, Math.random()),
+      deckHeight*11 + deckHeight*0.5 + hullHeight + tall/2,
+      THREE.MathUtils.lerp(-1.0, 1.0, Math.random())
+    );
+    antenna.castShadow = true;
+    antennaGroup.add(antenna);
+  }
+  shipGroup.add(antennaGroup);
+
+  return {container: shipGroup, deck7LifeBoatsGroup: lifeboatsGroup};
+}
+
+// ====== RoundedBoxGeometry with smooth edges ======
+function RoundedBoxGeometry(width, height, depth, radiusSegments, radius){
+  // Adapted from: https://threejs.org/examples/webgl_geometry_roundedsquare.html
+  let shape = new THREE.Shape();
+  let eps = 0.00001;
+  let radius_minus_eps = radius - eps;
+  shape.absarc( -width/2 + radius, -depth/2 + radius, radius, Math.PI, Math.PI*1.5, false );
+  shape.absarc( width/2 - radius, -depth/2 + radius, radius, Math.PI*1.5, 0, false );
+  shape.absarc( width/2 - radius, depth/2 - radius, radius, 0, Math.PI*0.5, false );
+  shape.absarc( -width/2 + radius, depth/2 - radius, radius, Math.PI*0.5, Math.PI, false );
+
+  let geometry = new THREE.ExtrudeGeometry(shape, {
+    depth: height,
+    bevelEnabled: true,
+    bevelSegments: radiusSegments,
+    steps: 1,
+    bevelSize: radius_minus_eps,
+    bevelThickness: radius,
+    curveSegments: radiusSegments
+  });
+  geometry.center();
+
+  return geometry;
+}
+
+// ====== Hull Creation (Organic curved multi-section hull) ======
+function createHull(length, width, height){
+  // Base shape: A lathed profile with three different hull cross-section curves & smoothing
+  // We'll create a profile and lathe it longitudinally with shape modifiers
+
+  let points = [];
+  let lenSegments = 40;
+  let maxWidth = width;
+  let maxHeight = height;
+
+  // Hull profile curves (width along length)
+  for(let i=0; i <= lenSegments; i++){
+    let x = i / lenSegments;
+    // For bow curve - narrowing strongly on bow (x=0)
+    let bowFactor = Math.sin(x * Math.PI * 0.5);
+    let hullWidthAtX = maxWidth * (0.95 * bowFactor + 0.05);
+    // Hull height curve - midship higher, bow and stern sloping
+    let hullHeightAtX = maxHeight * (0.8 + 0.3 * Math.sin(x * Math.PI));
+    points.push(new THREE.Vector3(x*length, hullHeightAtX, hullWidthAtX));
+  }
+
+  // Create hull geometry by modifiers:
+  // 1) SkinGeometry using lathe and extrude technique is complex.
+  // 2) We approximate hull by stacking scale curves along X axis using LatheGeometry along Y axis rotated
+
+  // We'll manually build a BufferGeometry with vertices in longitudinal slices:
+  // Each slice: an elliptical cross-section (Y-Z plane) centered on x.
+
+  let slices = lenSegments + 1;
+  let radialSegments = 24;
+
+  let positions = [];
+  let normals = [];
+  let uvs = [];
+  let indices = [];
+
+  function ellipsePoint(a, b, t){
+    return new THREE.Vector2(a*Math.cos(t), b*Math.sin(t));
+  }
+
+  for(let i=0; i < slices; i++){
+    let p = points[i];
+    let x = p.x - length/2;
+
+    // Hull cross section: oval shape with b=width/2 * (curve)
+    let a = p.z * 0.9; // radius Z
+    let b = p.z * 0.5; // radius Y
+
+    for(let j=0; j <= radialSegments; j++){
+      let theta = (j / radialSegments) * Math.PI * 2;
+      let pt = ellipsePoint(a, b, theta);
+      positions.push(x, pt.y, pt.x);
+      // Approx normal
+      let n = new THREE.Vector3(0, pt.y / b, pt.x/a).normalize();
+      normals.push(n.x, n.y, n.z);
+      uvs.push(i/slices, j/radialSegments);
+    }
+  }
+
+  for(let i=0; i < slices-1; i++){
+    for(let j=0; j < radialSegments; j++){
+      let a = i * (radialSegments+1) + j;
+      let b = a + radialSegments + 1;
+      indices.push(a, b, a + 1);
+      indices.push(b, b + 1, a + 1);
+    }
+  }
+
+  let geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions,3));
+  geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normals,3));
+  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs,2));
+  geometry.setIndex(indices);
+
+  geometry.computeBoundingBox();
+  geometry.computeBoundingSphere();
+
+  // Material hull - offwhite/blueish with subtle livery stripes
+  let hullMat = new THREE.MeshStandardMaterial({
+    color: 0xe7ecf0,
+    roughness: 0.65,
+    metalness: 0.15,
+    flatShading: false,
+  });
+
+  // Add procedural livery stripes by vertex colors (simulate MSC Virtuosa style)
+  // We'll add a vertex color attribute with horizontal stripes and big tail fin shape
+
+  let colors = [];
+  let bb = geometry.boundingBox;
+  for(let i=0; i < positions.length/3; i++){
+    let px = positions[i*3];
+    let pz = positions[i*3+2];
+    // Base white-blue-gray palette
+    let c = new THREE.Color(0xe7ecf0);
+
+    // Add a dark blue stripe running lengthwise near bottom hull (at y < 0)
+    let py = positions[i*3+1];
+    if(py < 0.3){
+      c.lerp(new THREE.Color(0x011829), THREE.MathUtils.smoothstep(py, -0.5, 0.3)*0.65);
+    }
+    // Tail livery dark blue abstract shape near stern (x > length*0.1)
+    let xNorm = (px + length/2) / length; //0..1
+    if(xNorm > 0.1 && pz > 0 && px < 0){
+      let t = THREE.MathUtils.smoothstep(pz, 0, width*0.35);
+      let s = Math.exp(-((xNorm-0.2)*25)*((xNorm-0.2)*25));
+      c.lerp(new THREE.Color(0x003b7f), t*s*0.9);
+    }
+    colors.push(c.r, c.g, c.b);
+  }
+  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  hullMat.vertexColors = true;
+
+  let hullMesh = new THREE.Mesh(geometry, hullMat);
+  hullMesh.castShadow = true;
+  hullMesh.receiveShadow = true;
+
+  return hullMesh;
+}
+
+// ===== Window Mesh =====
+function createWindow(){
+  let geom = new THREE.PlaneGeometry(0.35, 0.27);
+  let mat = new THREE.MeshBasicMaterial({
+    color: 0x2a9df4,
+    transparent: true,
+    opacity: 0.72,
+  });
+  let win = new THREE.Mesh(geom, mat);
+  win.position.z = 0.01;
+
+  // Add an emissive glow behind (using THREE.Sprite for subtle effect)
+  let spriteMat = new THREE.SpriteMaterial({color: 0x52a6ff, opacity: 0.18, transparent: true});
+  let sprite = new THREE.Sprite(spriteMat);
+  sprite.scale.set(0.37, 0.28, 1);
+  sprite.position.set(0, 0, -0.01);
+  win.add(sprite);
+
+  return win;
+}
+
+// ===== Walkway (simple plank floor) =====
+function createWalkway(length, width){
+  let geom = new THREE.BoxGeometry(length, 0.04, width);
+  let mat = new THREE.MeshStandardMaterial({
+    color: 0xbbbbb8,
+    roughness: 0.85,
+    metalness: 0.2,
+  });
+
+  let walk = new THREE.Mesh(geom, mat);
+  walk.receiveShadow = true;
+
+  // Groove lines to simulate planks using custom shader or texture without textures
+  // Instead, add thin line geometries every 0.3 units along length
+  let lineGroup = new THREE.Group();
+  let plankCount = Math.floor(length / 0.3);
+  for(let i=0; i <= plankCount; i++){
+    let geomLine = new THREE.BoxGeometry(0.01, 0.041, width*1.02);
+    let matLine = new THREE.MeshStandardMaterial({color:0x888888, roughness: 0.9, metalness: 0});
+    let line = new THREE.Mesh(geomLine, matLine);
+    line.position.set(THREE.MathUtils.lerp(-length/2, length/2, i/plankCount), 0.02, 0);
+    lineGroup.add(line);
+  }
+  walk.add(lineGroup);
+
+  return walk;
+}
+
+// ===== Railing (vertical balusters and top rail) =====
+function createRailing(length, height){
+  let group = new THREE.Group();
+
+  let balusterHeight = height * 0.7;
+  let balusterRadius = 0.04;
+  let balusterSpacing = 0.5;
+  let balusterCount = Math.floor(length / balusterSpacing);
+
+  let balusterGeom = new THREE.CylinderGeometry(balusterRadius, balusterRadius, balusterHeight, 10);
+  let balusterMat = new THREE.MeshStandardMaterial({color: 0xdddddd, metalness: 0.7, roughness: 0.3});
+
+  for(let i=0; i <= balusterCount; i++){
+    let baluster = new THREE.Mesh(balusterGeom, balusterMat);
+    baluster.position.set(THREE.MathUtils.lerp(-length/2, length/2, i/balusterCount), balusterHeight/2, 0);
+    baluster.castShadow = true;
+    group.add(baluster);
+  }
+
+  // Top rail
+  let railGeom = new THREE.CylinderGeometry(0.055, 0.055, length, 18);
+  let railMat = new THREE.MeshStandardMaterial({color: 0xf0f0f0, metalness: 0.8, roughness: 0.2});
+  let rail = new THREE.Mesh(railGeom, railMat);
+  rail.rotation.z = Math.PI/2;
+  rail.position.set(0, height * 0.9, 0);
+  rail.castShadow = true;
+  group.add(rail);
+
+  return group;
+}
+
+// ===== Lifeboat =====
+function createLifeboat(){
+  // Hull is a smooth oval shape with hollow inside
+  let boatLength = 2.6;
+  let boatWidth = 0.8;
+  let boatHeight = 0.65;
+
+  // Outer hull - lathe ellipse shape
+  let points = [];
+  // From bottom hull profile
+  for(let i=0; i <= 10; i++){
+    let t = i / 10;
+    let y = -boatHeight/2 + t * boatHeight;
+    // elliptical half profile
+    let w = boatWidth * Math.sin(Math.PI * t);
+    points.push(new THREE.Vector2(w, y));
+  }
+  let geom = new THREE.LatheGeometry(points, 32);
+
+  // Cut the Ends tapering lengthwise with morphing of the cylinder
+  geom.scale(boatLength, 1, boatLength);
+
+  // We morph the lathe by bending slightly in geometry vertices later for a more organic shape
+  // For simplicity we will just scale Z
+  let mat = new THREE.MeshStandardMaterial({
+    color: 0xd1442e,
+    roughness: 0.5,
+    metalness: 0.15,
+    side: THREE.DoubleSide
+  });
+
+  let boat = new THREE.Mesh(geom, mat);
+
+  // Inner hull floor (platform) - for detail
+  let floorGeo = new THREE.BoxGeometry(boatLength*0.85, 0.06, boatWidth*0.52);
+  let floorMat = new THREE.MeshStandardMaterial({color: 0x855544, roughness: 0.9, metalness: 0.1});
+  let floor = new THREE.Mesh(floorGeo, floorMat);
+  floor.position.set(0, -boatHeight*0.3, 0);
+  boat.add(floor);
+
+  // Add seats - 3 thin boxes inside lifeboat
+  let seatGeo = new THREE.BoxGeometry(boatLength*0.12, 0.08, boatWidth*0.1);
+  let seatMat = new THREE.MeshStandardMaterial({color: 0x6e3d2f, roughness: 0.7, metalness: 0.05});
+
+  for(let s=0; s < 3; s++){
+    let seat = new THREE.Mesh(seatGeo, seatMat);
+    seat.position.set(THREE.MathUtils.lerp(-boatLength*0.25, boatLength*0.25, s/2), -boatHeight*0.21, 0);
+    boat.add(seat);
+  }
+
+  return boat;
+}
+
+// ===== Davit (lifeboat hanging crane) =====
+function createDavit(){
+  // Two poles + a top arm with cables
+
+  let group = new THREE.Group();
+  let poleHeight = 2.3;
+  let poleRadius = 0.05;
+
+  let matMetal = new THREE.MeshStandardMaterial({
+    color: 0x777a7e,
+    roughness: 0.2,
+    metalness: 0.85,
+  });
+
+  // Two poles
+  let poleGeo = new THREE.CylinderGeometry(poleRadius, poleRadius, poleHeight, 12);
+
+  let poleLeft = new THREE.Mesh(poleGeo, matMetal);
+  poleLeft.position.set(-0.22, poleHeight/2, 0);
+  poleLeft.castShadow = true;
+  group.add(poleLeft);
+
+  let poleRight = poleLeft.clone();
+  poleRight.position.x = 0.22;
+  group.add(poleRight);
+
+  // Top crossbar
+  let crossbarGeo = new THREE.CylinderGeometry(0.04, 0.04, 0.52, 12);
+  let crossbar = new THREE.Mesh(crossbarGeo, matMetal);
+  crossbar.position.set(0, poleHeight - 0.06, 0);
+  crossbar.rotation.z = Math.PI/2;
+  crossbar.castShadow = true;
+  group.add(crossbar);
+
+  // Cables from crossbar to base poles (approximate with thin cylinders)
+  let cableGeo = new THREE.CylinderGeometry(0.008, 0.008, poleHeight*0.96, 8);
+  let cableMat = new THREE.MeshStandardMaterial({color:0x666b71, roughness: 0.4, metalness: 0.7});
+  let cableLeft = new THREE.Mesh(cableGeo, cableMat);
+  cableLeft.position.set(-0.22, poleHeight/2 - 0.02, 0);
+  cableLeft.rotation.z = Math.PI/6;
+  group.add(cableLeft);
+
+  let cableRight = cableLeft.clone();
+  cableRight.position.x = 0.22;
+  cableRight.rotation.z = -Math.PI/6;
+  group.add(cableRight);
+
+  return group;
+}
+
+// ===== Funnel =====
+function createFunnel(radius, height){
+  // Funnel lower cylinder with round top
+  let baseGeom = new THREE.CylinderGeometry(radius, radius, height*0.8, 24, 1, true);
+  let fillGeo = new THREE.CircleGeometry(radius, 24);
+
+  let bottomMat = new THREE.MeshStandardMaterial({color: 0xf2f2f2, roughness:0.75, metalness:0.25});
+  let funnel = new THREE.Mesh(baseGeom, bottomMat);
+  funnel.castShadow = true;
+
+  let top = new THREE.Mesh(fillGeo, bottomMat);
+  top.rotation.x = -Math.PI/2;
+  top.position.y = height*0.4;
+  funnel.add(top);
+
+  // Slightly conical tapering top pipe, black inside
+  let pipeGeom = new THREE.CylinderGeometry(radius*0.45, radius*0.5, height*0.3, 20,1,true);
+  let pipeMat = new THREE.MeshStandardMaterial({color: 0x0e0f11, roughness: 0.4, metalness: 0.7, side: THREE.BackSide});
+  let pipe = new THREE.Mesh(pipeGeom, pipeMat);
+  pipe.position.y = height*0.55;
+  funnel.add(pipe);
+
+  return funnel;
+}
+
+// ======= CLOUDS =======
+function createClouds(){
+  // Clouds are groups of multiple combined spheres with grayish-blue tones
+
+  let cloudBaseMat = new THREE.MeshPhysicalMaterial({
+    color: 0xd8e2f0,
+    roughness: 0.45,
+    metalness: 0,
+    clearcoat: 0.6,
+    clearcoatRoughness: 0.1,
+    transmission: 0.28,
+    thickness: 1.5,
+    side: THREE.DoubleSide,
+    transparent: true,
+    opacity: 0.85,
+  });
+
+  for(let i=0; i < cloudCount; i++){
+    let cloud = new THREE.Group();
+
+    let baseRadius = THREE.MathUtils.lerp(1.5, 3.8, Math.random());
+    let parts = 5 + Math.floor(Math.random()*3);
+    for(let p=0; p < parts; p++){
+      let sphereGeom = new THREE.SphereGeometry(baseRadius * THREE.MathUtils.lerp(0.3,0.6,Math.random()), 12, 10);
+      let sph = new THREE.Mesh(sphereGeom, cloudBaseMat);
+      sph.position.set(
+        THREE.MathUtils.lerp(-baseRadius/2, baseRadius/2, Math.random()),
+        THREE.MathUtils.lerp(-baseRadius/4, baseRadius/3, Math.random()),
+        THREE.MathUtils.lerp(-baseRadius/2, baseRadius/2, Math.random())
+      );
+      cloud.add(sph);
+    }
+
+    cloud.position.set(
+      THREE.MathUtils.lerp(-100, 50, Math.random()),
+      THREE.MathUtils.lerp(18, 24, Math.random()),
+      THREE.MathUtils.lerp(-30, 50, Math.random())
+    );
+    cloud.userData.baseY = cloud.position.y;
+
+    scene.add(cloud);
+    clouds.push(cloud);
+  }
+}
+
+function updateClouds(coverage){
+  // Show/hide clouds by coverage factor and set alpha
+  clouds.forEach((cloud,i) => {
+    if(i / clouds.length < coverage) {
+      cloud.visible = true;
+      cloud.traverse(o => {
+        if(o.material) o.material.opacity = THREE.MathUtils.lerp(0.35, 0.85, coverage);
+      });
+    } else {
+      cloud.visible = false;
+    }
+  });
+}
+
+// ======= RAIN =======
+function createRain(){
+  rainGeometry = new THREE.BufferGeometry();
+  let rainPositions = [];
+  let rainSpeeds = [];
+  for(let i=0; i < rainCount; i++){
+    let x = THREE.MathUtils.randFloatSpread(180);
+    let y = THREE.MathUtils.randFloat(5, 55);
+    let z = THREE.MathUtils.randFloatSpread(120);
+    rainPositions.push(x, y, z);
+    rainSpeeds.push(THREE.MathUtils.randFloat(22, 40));
+  }
+  rainGeometry.setAttribute('position', new THREE.Float32BufferAttribute(rainPositions, 3));
+  rainGeometry.setAttribute('speed', new THREE.Float32BufferAttribute(rainSpeeds, 1));
+
+  rainMaterial = new THREE.PointsMaterial({
+    color: 0x91c7ff,
+    size: 0.14,
+    transparent: true,
+    opacity: 0.66,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending
+  });
+
+  rainParticles = new THREE.Points(rainGeometry, rainMaterial);
+  rainParticles.visible = false;
+  scene.add(rainParticles);
+}
+
+function toggleRain(enabled){
+  rainParticles.visible = enabled;
+}
+
+// ==== DAY/NIGHT & LIGHT UPDATE ====
+function updateDayNight(t){
+  // t from 0.0 (midnight) to 1.0 (next midnight), 0.5 is noon
+
+  // Sun moves in an arc from left-bow through zenith to starboard stern
+  let angle = t * Math.PI * 2; // Full circle per day
+
+  // Sun light position (rotate around XZ plane with some elevation)
+  sunLight.position.set(
+    Math.cos(angle) * 70, 
+    Math.sin(angle) * 70,
+    Math.sin(angle*1.6) * 40
+  );
+
+  sunLight.intensity = THREE.MathUtils.clamp(Math.sin(angle), 0, 1) * 1.2 + 0.2;
+
+  // Moon opposite to sun
+  let moonAngle = angle + Math.PI;
+  moonLight.position.set(
+    Math.cos(moonAngle) * 60,
+    Math.sin(moonAngle) * 40,
+    Math.cos(moonAngle*1.5) * 40
+  );
+  moonLight.intensity = THREE.MathUtils.clamp(Math.sin(moonAngle), 0, 1) * 0.7;
+
+  // Ambient light changes from night to day
+  let ambientIntensity = THREE.MathUtils.clamp(Math.sin(angle)*1.3, 0.1, 1);
+  ambientLight.intensity = ambientIntensity;
+
+  // Adjust background color smoothly day->night
+  if(t >= 0.25 && t <= 0.75){
+    // Day sky: bright blue with subtle gradient
+    let skyColor = new THREE.Color(0x87ceeb);
+    let duskFactor = 1 - Math.abs(t - 0.5)*4;
+    skyColor.lerp(new THREE.Color(0x6699bb), 0.8 - duskFactor * 0.6);
+    renderer.setClearColor(skyColor, 1);
+  } else {
+    // Night sky: dark blue / navy gradient with stars (simulated by particles later?)
+    let nightColor = new THREE.Color(0x001521);
+    renderer.setClearColor(nightColor, 1);
+  }
+
+  // Windows light on some decks during night
+  ship.container.traverse(obj => {
+    if(obj.material && obj.material.opacity && obj.material.color){
+      if(obj.material.color.r === 0x2a9df4){ // windows blue plane color approx
+        if(ambientIntensity < 0.3){
+          obj.material.opacity = 0.88 + Math.sin(t*100)*0.06;
+        } else {
+          obj.material.opacity = 0.7;
+        }
+      }
+    }
+  });
+}
+
+// ==== WINDOW RESIZE ====
+function onWindowResize(){
+  camera.aspect = window.innerWidth/window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+}
+
+// ===== RAIN UPDATE =======
+function updateRain(delta){
+  let positions = rainGeometry.attributes.position.array;
+  let speeds = rainGeometry.attributes.speed.array;
+  for(let i=0; i < rainCount; i++){
+    positions[i*3+1] -= speeds[i]*delta;
+    if(positions[i*3+1] < 1){
+      positions[i*3] = THREE.MathUtils.randFloatSpread(180);
+      positions[i*3+1] = THREE.MathUtils.randFloat(40,60);
+      positions[i*3+2] = THREE.MathUtils.randFloatSpread(120);
+    }
+  }
+  rainGeometry.attributes.position.needsUpdate = true;
+}
+
+// ==== ANIMATE LOOP ====
+function animate(){
+  requestAnimationFrame(animate);
+  let elapsed = clock.getElapsedTime();
+
+  controls.update();
+
+  // Animate sea waves
+  updateSeaWaves(elapsed*1.5);
+
+  // Animate clouds gentle floating
+  clouds.forEach(cloud => {
+    cloud.position.x += 0.02 * weather.clouds;
+    cloud.position.y = cloud.userData.baseY + Math.sin(elapsed*0.7 + cloud.position.x*0.3)*0.123;
+    if(cloud.position.x > 70) cloud.position.x = -100;
+  });
+
+  // Animate rain if enabled
+  if(weather.rain){
+    updateRain(clock.getDelta());
+  }
+
+  renderer.render(scene, camera);
+}
+</script>
+</body>
+</html>
