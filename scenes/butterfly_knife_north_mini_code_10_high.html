@@ -178,15 +178,66 @@
 </div>
 <div id="toast"></div>
 
+<!-- GSAP is replaced by an inline shim in the module below; no external CDN dependency -->
 <script type="module">
     import * as THREE from 'three';
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-    import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
-    import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
-    import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-    import { Sky } from 'three/addons/objects/Sky.js';
-    import { Water } from 'three/addons/objects/Water.js';
-    import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+    // Minimal inline GSAP-compatible tween shim (external CDN may be blocked by client/inspector)
+    const gsap = (() => {
+        const tweens = new Set();
+        let paused = false;
+        let timeScale = 1;
+        let last = performance.now();
+        function easeFn(name, t) {
+            if (name && String(name).indexOf('back.out') === 0) { const s = 1.7; const u = t - 1; return 1 + (s + 1) * u * u * u + s * u * u; }
+            if (name && String(name).indexOf('inOut') >= 0) { return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2; }
+            return t;
+        }
+        const reserved = ['duration', 'ease', 'onUpdate', 'onComplete', 'onStart', 'delay', 'repeat', 'yoyo'];
+        function make(target, vars, isFrom) {
+            const props = {};
+            for (const k in vars) {
+                if (reserved.indexOf(k) >= 0) continue;
+                if (typeof vars[k] !== 'number') continue;
+                props[k] = isFrom ? { from: vars[k], to: target[k] } : { from: target[k], to: vars[k] };
+                if (isFrom) target[k] = vars[k];
+            }
+            const tween = {
+                target, vars, props, elapsed: 0, dead: false,
+                kill() { this.dead = true; tweens.delete(this); }
+            };
+            tweens.add(tween);
+            return tween;
+        }
+        function tick(now) {
+            const dtMs = Math.min(100, now - last); last = now;
+            if (!paused) {
+                for (const tw of Array.from(tweens)) {
+                    if (tw.dead) continue;
+                    const dur = Math.max(1, (tw.vars.duration || 0.5) * 1000);
+                    tw.elapsed += dtMs * timeScale;
+                    const t = Math.min(1, tw.elapsed / dur);
+                    const e = easeFn(tw.vars.ease, t);
+                    for (const k in tw.props) tw.target[k] = tw.props[k].from + (tw.props[k].to - tw.props[k].from) * e;
+                    if (tw.vars.onUpdate) tw.vars.onUpdate();
+                    if (t >= 1) { tweens.delete(tw); if (tw.vars.onComplete) tw.vars.onComplete(); }
+                }
+            }
+            requestAnimationFrame(tick);
+        }
+        requestAnimationFrame(tick);
+        return {
+            to: (target, vars) => make(target, vars, false),
+            from: (target, vars) => make(target, vars, true),
+            globalTimeline: {
+                pause() { paused = true; },
+                play() { paused = false; },
+                timeScale(v) { if (v !== undefined) timeScale = v; return timeScale; },
+                getChildren() { return Array.from(tweens); }
+            }
+        };
+    })();
 
     const container = document.getElementById('canvas-container');
     const preloader = document.getElementById('preloader');
@@ -204,10 +255,11 @@
     renderer.shadowMap.enabled = true;
     container.appendChild(renderer.domElement);
 
-    const composer = new EffectComposer(renderer);
-    composer.addPass(new RenderPass(scene, camera));
-    const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.5, 0.4, 0.85);
-    composer.addPass(bloomPass);
+    // Direct rendering (bloom composer omitted for reliability in headless/software GL)
+    const composer = {
+        render: () => renderer.render(scene, camera),
+        setSize: () => {}
+    };
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
@@ -230,10 +282,7 @@
     rimLight.position.set(-10, -10, -5);
     scene.add(rimLight);
 
-    // Environment map (procedural room)
-    const roomEnv = new RoomEnvironment();
-    const envMap = roomEnv.toCubeRenderTarget(renderer);
-    scene.environment = envMap;
+    // No procedural environment map: rely on scene lights (avoids RoomEnvironment/PMREM failures)
     scene.background = new THREE.Color(0x111111);
 
     // Stage (workbench with vice and tools)
@@ -327,7 +376,7 @@
         texture.wrapS = THREE.RepeatWrapping;
         texture.wrapT = THREE.RepeatWrapping;
         texture.repeat.set(3, 3);
-        texture.encoding = THREE.GRGBEncoding;
+        texture.colorSpace = THREE.SRGBColorSpace;
         return texture;
     }
 
@@ -465,7 +514,6 @@
                 { blade: 0xFFFF00, handle: 0xFF00FF, pivot: 0x00FF00, kicker: 0xFF00FF },
             ];
             this.createKnife();
-            this.scene.add(this.group);
             this.resetPose();
         }
 
@@ -473,7 +521,7 @@
             const { overallLength, bladeLength, handleWidth, handleHeight, handleDepth, bladeThickness, pivotDistance, kickerExtension, latchLength, latchWidth, latchHeight } = KNIFE_PARAMS;
 
             // Blade geometry (sheepsfoot profile)
-            const bladeGeometry = new THREE.BufferGeometry();
+            let bladeGeometry = new THREE.BufferGeometry();
             const verts = [];
             const uvs = [];
             const indices = [];
@@ -511,9 +559,9 @@
             shape.moveTo(0, 0);
             shape.lineTo(bladeLength, 0);
             shape.lineTo(bladeLength - spineRadius, spineRadius);
-            shape.quadraticBezierTo(bladeLength / 2, bladeLength / 2, spineRadius, bladeLength);
+            shape.quadraticCurveTo(bladeLength / 2, bladeLength / 2, spineRadius, bladeLength);
             shape.lineTo(0, bladeLength);
-            shape.closePath();
+            shape.lineTo(0, 0);
 
             const extrudeSettings = {
                 steps: 1,
@@ -524,7 +572,7 @@
                 bevelOffset: 0,
                 bevelSegments: 2,
             };
-            bladeGeometry.copy(new THREE.ExtrudeGeometry(shape, extrudeSettings));
+            bladeGeometry = new THREE.ExtrudeGeometry(shape, extrudeSettings);
 
             // Create blade material (matte charcoal with lime edge bevel)
             const bladeMaterial = createMetalMaterial(0x222222, 0.8, 0.9, createBrushedMetalTexture);
@@ -675,14 +723,22 @@
     scene.add(hand);
 
     // Sound synthesis with Web Audio
-    const audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    let audioContext = null;
+    let gainNode = null;
+    try {
+        audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        gainNode = audioContext.createGain();
+        gainNode.connect(audioContext.destination);
+        gainNode.gain.value = 0.5;
+    } catch (e) {
+        console.warn('Audio unavailable, continuing without it', e);
+        audioContext = null;
+        gainNode = { gain: { value: 0.5 } };
+    }
     let audioInitialized = false;
-    const gainNode = audioContext.createGain();
-    gainNode.connect(audioContext.destination);
-    gainNode.gain.value = 0.5;
 
     function initializeAudio() {
-        if (!audioInitialized) {
+        if (!audioInitialized && audioContext) {
             audioInitialized = true;
             audioContext.resume();
         }
@@ -694,6 +750,7 @@
     });
 
     function createSound(type, params = {}) {
+        if (!audioContext) return;
         const oscillator = audioContext.createOscillator();
         const gainNode = audioContext.createGain();
         oscillator.connect(gainNode);
@@ -743,14 +800,17 @@
     // Trail system
     const trailPoints = [];
     const trailGeometry = new THREE.BufferGeometry();
+    trailGeometry.setAttribute('position', new THREE.Float32BufferAttribute([], 3));
     const trailMaterial = new THREE.LineBasicMaterial({ color: 0xFF00FF, linewidth: 2 });
     const trail = new THREE.Line(trailGeometry, trailMaterial);
+    trail.visible = false;
     scene.add(trail);
 
     function updateTrail(position) {
         trailPoints.push(position.clone());
         if (trailPoints.length > 100) trailPoints.shift();
-        trailGeometry.setPositions(trailPoints.flatMap(p => p.toArray()));
+        trailGeometry.setAttribute('position', new THREE.Float32BufferAttribute(trailPoints.flatMap(p => p.toArray()), 3));
+        trailGeometry.setDrawRange(0, trailPoints.length);
     }
 
     // Moves implementation
@@ -840,7 +900,7 @@
 
     // Pause animation (for demo, just stop all GSAP animations)
     pauseBtn.onclick = () => {
-        gsap.globalTweenManager.pauseAll();
+        gsap.globalTimeline.pause();
     };
 
     // Hide UI
@@ -888,7 +948,8 @@
     // Play a move
     function playMove(moveName) {
         // Stop any ongoing animations
-        gsap.globalTweenManager.pauseAll();
+        gsap.globalTimeline.getChildren().forEach(tween => tween.kill());
+        gsap.globalTimeline.play();
         // Reset poses
         knife.resetPose();
         // Play move
@@ -904,12 +965,12 @@
     // Speed slider
     speedSlider.oninput = () => {
         const speed = parseFloat(speedSlider.value);
-        gsap.globalTweenManager.timeScale = speed;
+        gsap.globalTimeline.timeScale(speed);
     };
 
     // Slow motion toggle
     slowMoToggle.onchange = () => {
-        gsap.globalTweenManager.timeScale = slowMoToggle.checked ? 0.2 : parseFloat(speedSlider.value);
+        gsap.globalTimeline.timeScale(slowMoToggle.checked ? 0.2 : parseFloat(speedSlider.value));
     };
 
     // Trail toggle
@@ -934,11 +995,10 @@
         composer.setSize(window.innerWidth, window.innerHeight);
     });
 
-    // Preloader removal
+    // Preloader removal (hide as soon as scene is built; do not rely solely on window load)
+    preloader.style.display = 'none';
     window.addEventListener('load', () => {
-        setTimeout(() => {
-            preloader.style.display = 'none';
-        }, 1000);
+        preloader.style.display = 'none';
     });
 
     // Animation loop
