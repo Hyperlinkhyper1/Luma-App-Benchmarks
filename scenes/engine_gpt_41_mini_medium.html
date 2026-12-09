@@ -138,9 +138,73 @@
     <label><input type="checkbox" id="toggleTiming" checked> Timing</label>
   </div>
 </div>
+<script type="importmap">
+{"imports":{"three":"https://cdnjs.cloudflare.com/ajax/libs/three.js/0.160.0/three.module.min.js","three/addons/":"https://cdnjs.cloudflare.com/ajax/libs/three.js/0.160.0/"}}
+</script>
 <script type="module">
-import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.153.0/build/three.module.js';
-import { OrbitControls } from 'https://cdn.jsdelivr.net/npm/three@0.153.0/examples/jsm/controls/OrbitControls.js';
+let THREE = null;
+const threeUrls = [
+  'https://cdnjs.cloudflare.com/ajax/libs/three.js/0.160.0/three.module.min.js',
+  'https://cdnjs.cloudflare.com/ajax/libs/three.js/0.153.0/three.module.min.js',
+  'https://esm.sh/three@0.160.0',
+  'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js',
+  'https://unpkg.com/three@0.160.0/build/three.module.js',
+  'https://threejs.org/build/three.module.js'
+];
+for (const url of threeUrls) {
+  try { THREE = await import(url); if (THREE && THREE.WebGLRenderer) break; } catch (e) { console.warn('three load failed', url, e); THREE = null; }
+}
+if (!THREE) throw new Error('Could not load three.js from any CDN');
+
+class OrbitControls {
+  constructor(camera, domElement) {
+    this.camera = camera; this.domElement = domElement;
+    this.enabled = true; this.enableDamping = true; this.dampingFactor = 0.1;
+    this.minDistance = 0.3; this.maxDistance = 4.0;
+    this.target = new THREE.Vector3(0, 0.11, 0);
+    this.sphericalDelta = new THREE.Spherical(); this.scale = 1;
+    this._dragging = false; this._lastX = 0; this._lastY = 0;
+    const el = domElement;
+    el.addEventListener('pointerdown', e => { if (!this.enabled) return; this._dragging = true; this._lastX = e.clientX; this._lastY = e.clientY; try{el.setPointerCapture(e.pointerId);}catch(_){} });
+    el.addEventListener('pointermove', e => { if (!this.enabled || !this._dragging) return; const dx = e.clientX - this._lastX, dy = e.clientY - this._lastY; this._lastX = e.clientX; this._lastY = e.clientY; this.sphericalDelta.theta -= dx * 0.005; this.sphericalDelta.phi -= dy * 0.005; });
+    const end = () => { this._dragging = false; };
+    el.addEventListener('pointerup', end); el.addEventListener('pointercancel', end);
+    el.addEventListener('wheel', e => { if (!this.enabled) return; e.preventDefault(); this.scale *= Math.exp(e.deltaY * 0.001); }, { passive: false });
+    el.addEventListener('contextmenu', e => e.preventDefault());
+  }
+  update() {
+    if (!this.enabled) { this.sphericalDelta.set(0,0,0); this.scale = 1; return; }
+    const offset = new THREE.Vector3().subVectors(this.camera.position, this.target);
+    const spherical = new THREE.Spherical().setFromVector3(offset);
+    spherical.theta += this.sphericalDelta.theta;
+    spherical.phi += this.sphericalDelta.phi;
+    spherical.radius *= this.scale;
+    spherical.radius = THREE.MathUtils.clamp(spherical.radius, this.minDistance, this.maxDistance);
+    spherical.phi = THREE.MathUtils.clamp(spherical.phi, 0.01, Math.PI - 0.01);
+    this.camera.position.copy(this.target).add(new THREE.Vector3().setFromSpherical(spherical));
+    this.camera.lookAt(this.target);
+    if (this.enableDamping) { const k = 1 - this.dampingFactor; this.sphericalDelta.theta *= k; this.sphericalDelta.phi *= k; }
+    else this.sphericalDelta.set(0,0,0);
+    this.scale = 1;
+  }
+}
+
+function mergeBufferGeometries(geometries, useGroups) {
+  try {
+    const geos = geometries.map(g => g.index ? g.toNonIndexed() : g);
+    const names = Object.keys(geos[0].attributes);
+    const total = geos.reduce((s,g) => s + g.attributes.position.count, 0);
+    const merged = new THREE.BufferGeometry();
+    for (const name of names) {
+      const itemSize = geos[0].attributes[name].itemSize;
+      const arr = new Float32Array(total * itemSize);
+      let off = 0;
+      for (const g of geos) { arr.set(g.attributes[name].array, off); off += g.attributes[name].count * itemSize; }
+      merged.setAttribute(name, new THREE.BufferAttribute(arr, itemSize));
+    }
+    return merged;
+  } catch (e) { console.warn('merge failed', e); return null; }
+}
 
 class Engine {
   constructor(scene) {
@@ -593,7 +657,7 @@ class Engine {
     wristPinGeom.rotateZ(Math.PI/2);
 
     // Combine geometries on one BufferGeometry
-    let merged = THREE.BufferGeometryUtils ? THREE.BufferGeometryUtils.mergeBufferGeometries([crownGeom, skirtGeom, wristPinGeom], false) : null;
+    let merged = mergeBufferGeometries ? mergeBufferGeometries([crownGeom, skirtGeom, wristPinGeom], false) : null;
 
     // Fallback merge without BufferGeometryUtils: merge manually
     if (!merged) {
@@ -639,19 +703,11 @@ class Engine {
     smallEndGeom.rotateX(Math.PI / 2);
     smallEndGeom.translate(0, shaftLength/2, 0);
 
-    // Merge geometries
-    // No BufferGeometryUtils imported, so create group for composite mesh
-    const rodGroup = new THREE.Group();
-
-    const shaftMesh = new THREE.Mesh(shaftGeom);
-    const bigEndMesh = new THREE.Mesh(bigEndGeom);
-    const smallEndMesh = new THREE.Mesh(smallEndGeom);
-
-    rodGroup.add(shaftMesh);
-    rodGroup.add(bigEndMesh);
-    rodGroup.add(smallEndMesh);
-
-    return rodGroup;
+    // Merge geometries into a single BufferGeometry so it can be used by THREE.Mesh
+    const mergedRod = mergeBufferGeometries
+      ? mergeBufferGeometries([shaftGeom, bigEndGeom, smallEndGeom], false)
+      : null;
+    return mergedRod || shaftGeom;
   }
 
   _createValvesAndValveTrain() {
@@ -701,7 +757,7 @@ class Engine {
       const valveHeadGeom = new THREE.CylinderGeometry(valveHeadRadius, valveHeadRadius, valveHeadThickness, 24);
       valveHeadGeom.translate(0, 0, 0);
       // Combine valve stem and head into one geometry - manual merge
-      const valveGeom = THREE.BufferGeometryUtils ? THREE.BufferGeometryUtils.mergeBufferGeometries([valveStemGeom, valveHeadGeom], false) : null;
+      const valveGeom = mergeBufferGeometries ? mergeBufferGeometries([valveStemGeom, valveHeadGeom], false) : null;
 
       if (!valveGeom) {
         // fallback: create group mesh
@@ -1366,22 +1422,13 @@ class Engine {
       // Apply lift to valve meshes (translate along valve axis Y)
 
       if(cyl.valveIntake) {
-        if(cyl.valveIntake.isMesh) {
-          cyl.valveIntake.position.y = cyl.valveIntake.position.y - cyl.valveIntake.userData.baseY + maxValveLift * liftIntake;
-        } else {
-          // Group fallback
-          cyl.valveIntake.position.y = cyl.valveIntake.position.y - (cyl.valveIntake.userData.baseY||0) + maxValveLift * liftIntake;
-        }
-        cyl.valveIntake.userData.baseY = cyl.valveIntake.userData.baseY || cyl.valveIntake.position.y - maxValveLift*liftIntake;
+        if(cyl.valveIntake.userData.baseY === undefined) cyl.valveIntake.userData.baseY = cyl.valveIntake.position.y;
+        cyl.valveIntake.position.y = cyl.valveIntake.userData.baseY + maxValveLift * liftIntake;
       }
 
       if(cyl.valveExhaust) {
-        if(cyl.valveExhaust.isMesh) {
-          cyl.valveExhaust.position.y = cyl.valveExhaust.position.y - cyl.valveExhaust.userData.baseY + maxValveLift * liftExhaust;
-        } else {
-          cyl.valveExhaust.position.y = cyl.valveExhaust.position.y - (cyl.valveExhaust.userData.baseY||0) + maxValveLift * liftExhaust;
-        }
-        cyl.valveExhaust.userData.baseY = cyl.valveExhaust.userData.baseY || cyl.valveExhaust.position.y - maxValveLift*liftExhaust;
+        if(cyl.valveExhaust.userData.baseY === undefined) cyl.valveExhaust.userData.baseY = cyl.valveExhaust.position.y;
+        cyl.valveExhaust.position.y = cyl.valveExhaust.userData.baseY + maxValveLift * liftExhaust;
       }
 
       // Valve spring compression inversely scaled with valve lift (spring compresses as valve opens)
@@ -1617,14 +1664,8 @@ function main() {
   gridHelper.position.y = 0;
   scene.add(gridHelper);
 
-  // Environment map (simple)
-  {
-    const envTexture = new THREE.CubeTextureLoader()
-      .setPath('https://threejs.org/examples/textures/cube/Bridge2/')
-      .load(['posx.jpg','negx.jpg','posy.jpg','negy.jpg','posz.jpg','negz.jpg']);
-    scene.environment = envTexture;
-    scene.background = new THREE.Color(0x181a1d);
-  }
+  // Environment map omitted (external textures blocked); plain background
+  scene.background = new THREE.Color(0x181a1d);
 
   // Lights
   // Key light
