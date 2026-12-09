@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <title>3D Fluid Simulation Benchmark</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <style> ... CSS content ...</style>
+  <style>html,body{margin:0;height:100%;overflow:hidden;background:#0b1220;font-family:system-ui,sans-serif}#infoUI{position:absolute;top:10px;left:10px;z-index:10;color:#fff;background:rgba(8,15,30,.72);padding:10px 12px;border-radius:10px;max-width:320px;font-size:13px;line-height:1.45}select,button,input{margin:3px 2px}button{cursor:pointer}#stats{white-space:pre-line;color:#bfe3ff;margin-top:6px}</style>
   <script type="importmap">
     {"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js", "three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}} 
   </script>
@@ -12,7 +12,333 @@
 <body style="margin:0;overflow:hidden;">
   <div id="infoUI"></div>
   <script type="module">
-   import { Scene, PerspectiveCamera, WebGLRenderer, Raycaster, Vector2, Vector3, Points, PointsMaterial, Mesh, MeshBasicMaterial, Box3, PlaneGeometry, SphereGeometry, Clock, ... } from 'three';
+   import { Scene, PerspectiveCamera, WebGLRenderer, Raycaster, Vector2, Vector3, Points, PointsMaterial, Mesh, MeshBasicMaterial, BoxGeometry, SphereGeometry, Clock, Group, AmbientLight, DirectionalLight, MeshStandardMaterial, EdgesGeometry, LineSegments, LineBasicMaterial, BufferGeometry, BufferAttribute, Float32BufferAttribute, Plane, Euler, Quaternion } from 'three';
+   import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+   import * as THREE from 'three';
+
+   const infoUI = document.getElementById('infoUI');
+   infoUI.innerHTML = '<b>3D Fluid Simulation</b> — water in a glass tank<br>' +
+     '<label>Scenario <select id="scenario"><option value="0">DAM BREAK</option><option value="1">DOUBLE DAM</option><option value="2">DROP</option><option value="3">FAUCET</option><option value="4">WAVE MACHINE</option></select></label>' +
+     ' <button id="dropObjBtn">DROP OBJECT</button> <button id="pauseBtn">Pause</button> <button id="resetBtn">Reset</button><br>' +
+     '<label>Viscosity <input id="viscosity" type="range" min="0" max="3" step="0.05" value="0.6"> <span id="viscosityVal">0.60</span></label><br>' +
+     '<label>Gravity <input id="gravity" type="range" min="0" max="2" step="0.05" value="1"> <span id="gravityVal">1.00</span></label><br>' +
+     '<label>Particles <input id="particleCount" type="range" min="800" max="12000" step="400" value="4000"> <span id="particleCountVal">4000</span></label><br>' +
+     '<label>Time step <input id="timeStep" type="range" min="0.002" max="0.02" step="0.001" value="0.008"> <span id="timeStepVal">0.008</span></label><br>' +
+     'Drag in the tank to stir. Arrow keys tilt gravity. Drag elsewhere to orbit.' +
+     '<div id="stats"></div>';
+
+   const scene = new Scene();
+   scene.background = new THREE.Color(0x0b1220);
+   const camera = new PerspectiveCamera(55, innerWidth/innerHeight, 0.1, 100);
+   camera.position.set(9, 7, 11);
+   const renderer = new WebGLRenderer({antialias:true});
+   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+   renderer.setSize(innerWidth, innerHeight);
+   document.body.appendChild(renderer.domElement);
+
+   const gpuOK = !!renderer.extensions.get('EXT_color_buffer_float');
+   const controls = new OrbitControls(camera, renderer.domElement);
+   controls.target.set(0, 0.4, 0);
+   controls.enableDamping = true;
+   scene.add(new AmbientLight(0xffffff, 1.1));
+   const sun = new DirectionalLight(0xffffff, 1.6);
+   sun.position.set(6, 12, 8);
+   scene.add(sun);
+
+   const tiltGroup = new Group();
+   scene.add(tiltGroup);
+   const HALF = 5;
+   const tankSize = HALF*2;
+   const glass = new Mesh(new BoxGeometry(tankSize, tankSize*0.9, tankSize),
+     new MeshStandardMaterial({color:0x7fd4ff, transparent:true, opacity:0.13, roughness:0.08, metalness:0.05, side:THREE.DoubleSide, depthWrite:false}));
+   glass.position.y = -0.5;
+   tiltGroup.add(glass);
+   const edges = new LineSegments(new EdgesGeometry(glass.geometry), new LineBasicMaterial({color:0xbfeaff, transparent:true, opacity:0.8}));
+   edges.position.copy(glass.position);
+   tiltGroup.add(edges);
+   const floor = new Mesh(new BoxGeometry(tankSize, 0.12, tankSize), new MeshStandardMaterial({color:0x22344d, roughness:0.9}));
+   floor.position.y = -5.0;
+   tiltGroup.add(floor);
+
+   const params = { viscosity:0.6, gravity:1, dt:0.008, paused:false };
+   let particleCount = 4000;
+   if (!gpuOK) particleCount = 2500;
+   let pos = new Float32Array(particleCount*3);
+   let vel = new Float32Array(particleCount*3);
+   let density = new Float32Array(particleCount);
+   let geo = new BufferGeometry();
+   geo.setAttribute('position', new BufferAttribute(pos, 3).setUsage(THREE.DynamicDrawUsage));
+   const points = new Points(geo, new PointsMaterial({color:0x3fa9ff, size:0.16, transparent:true, opacity:0.92, depthWrite:false}));
+   tiltGroup.add(points);
+
+   let tiltX = 0, tiltZ = 0;
+   let dragging = false;
+   let dragPoint = new Vector3(0,0,0);
+   let dropObj = null;
+   let dropVel = new Vector3();
+   const dropRadius = 0.65;
+
+   function fillLattice(count, minX, maxX, minY, maxY, minZ, maxZ, outPos, outVel) {
+     let idx = 0;
+     const stepS = Math.cbrt(((maxX-minX)*(maxY-minY)*(maxZ-minZ)) / Math.max(1,count*1.35)) || 0.24;
+     for (let x=minX+stepS*0.5; x<maxX && idx<count; x+=stepS)
+       for (let y=minY+stepS*0.5; y<maxY && idx<count; y+=stepS)
+         for (let z=minZ+stepS*0.5; z<maxZ && idx<count; z+=stepS) {
+           outPos[idx*3] = x + (Math.random()-0.5)*stepS*0.5;
+           outPos[idx*3+1] = y + (Math.random()-0.5)*stepS*0.5;
+           outPos[idx*3+2] = z + (Math.random()-0.5)*stepS*0.5;
+           outVel[idx*3]=0; outVel[idx*3+1]=0; outVel[idx*3+2]=0;
+           idx++;
+         }
+     while (idx<count) {
+       outPos[idx*3] = minX + Math.random()*(maxX-minX);
+       outPos[idx*3+1] = minY + Math.random()*(maxY-minY);
+       outPos[idx*3+2] = minZ + Math.random()*(maxZ-minZ);
+       outVel[idx*3]=0; outVel[idx*3+1]=0; outVel[idx*3+2]=0;
+       idx++;
+     }
+   }
+
+   function resetSimulation() {
+     const scenario = parseInt(document.getElementById('scenario').value || '0', 10);
+     vel.fill(0);
+     if (scenario === 0) {
+       fillLattice(particleCount, -4.8, -0.2, -4.7, 1.2, -4.8, 4.8, pos, vel);
+     } else if (scenario === 1) {
+       const a = Math.floor(particleCount/2);
+       fillLattice(a, -4.8, -2.2, -4.7, 1.4, -4.8, 4.8, pos, vel);
+       const tmpP = new Float32Array(a*3), tmpV = new Float32Array(a*3);
+       fillLattice(particleCount-a, 2.2, 4.8, -4.7, 0.2, -4.8, 4.8, tmpP, tmpV);
+       pos.set(tmpP, a*3); vel.set(tmpV, a*3);
+     } else if (scenario === 3) {
+       fillLattice(particleCount, -4.8, 4.8, -4.7, -2.0, -4.8, 4.8, pos, vel);
+       const nStream = Math.min(500, particleCount);
+       for (let i=0;i<nStream;i++) {
+         const k = particleCount-1-i;
+         pos[k*3]=(Math.random()-0.5)*0.7; pos[k*3+1]=2+Math.random()*2.5; pos[k*3+2]=(Math.random()-0.5)*0.7;
+         vel[k*3]=0; vel[k*3+1]=-1; vel[k*3+2]=0;
+       }
+     } else if (scenario === 4) {
+       fillLattice(particleCount, -4.8, 4.8, -4.7, -1.2, -4.8, 4.8, pos, vel);
+       for (let i=0;i<particleCount;i++) vel[i*3] = Math.sin(pos[i*3+1]*1.5 + pos[i*3]*0.8) * 1.2;
+     } else {
+       fillLattice(particleCount, -4.8, 4.8, -4.7, -1.0, -4.8, 4.8, pos, vel);
+     }
+     if (geo) geo.attributes.position.needsUpdate = true;
+   }
+
+   function rebuildParticles(newCount) {
+     particleCount = newCount;
+     pos = new Float32Array(particleCount*3);
+     vel = new Float32Array(particleCount*3);
+     density = new Float32Array(particleCount);
+     geo.dispose();
+     geo = new BufferGeometry();
+     geo.setAttribute('position', new BufferAttribute(pos, 3).setUsage(THREE.DynamicDrawUsage));
+     points.geometry = geo;
+     resetSimulation();
+   }
+
+   const raycaster = new Raycaster();
+   const ndc = new Vector2();
+   function pointerToTank(ev) {
+     const r = renderer.domElement.getBoundingClientRect();
+     ndc.set(((ev.clientX-r.left)/r.width)*2-1, -((ev.clientY-r.top)/r.height)*2+1);
+     raycaster.setFromCamera(ndc, camera);
+     const normal = new Vector3();
+     camera.getWorldDirection(normal);
+     const plane = new Plane().setFromNormalAndCoplanarPoint(normal, new Vector3(0,0,0));
+     const hit = new Vector3();
+     if (!raycaster.ray.intersectPlane(plane, hit)) return null;
+     tiltGroup.worldToLocal(hit);
+     if (Math.abs(hit.x) > HALF || Math.abs(hit.y) > HALF || Math.abs(hit.z) > HALF) return null;
+     return hit;
+   }
+   renderer.domElement.addEventListener('pointerdown', (ev) => {
+     const p = pointerToTank(ev);
+     if (p) { dragging = true; dragPoint.copy(p); controls.enabled = false; }
+   });
+   addEventListener('pointermove', (ev) => {
+     if (!dragging) return;
+     const p = pointerToTank(ev);
+     if (p) dragPoint.copy(p);
+   });
+   addEventListener('pointerup', () => { dragging = false; controls.enabled = true; });
+   addEventListener('keydown', (ev) => {
+     const s = 0.09;
+     if (ev.key === 'ArrowLeft') tiltZ = Math.max(-0.45, tiltZ - s);
+     else if (ev.key === 'ArrowRight') tiltZ = Math.min(0.45, tiltZ + s);
+     else if (ev.key === 'ArrowUp') tiltX = Math.max(-0.45, tiltX - s);
+     else if (ev.key === 'ArrowDown') tiltX = Math.min(0.45, tiltX + s);
+     else return;
+     ev.preventDefault();
+   });
+
+   document.getElementById('scenario').addEventListener('change', resetSimulation);
+   document.getElementById('resetBtn').addEventListener('click', resetSimulation);
+   document.getElementById('pauseBtn').addEventListener('click', (ev) => {
+     params.paused = !params.paused;
+     ev.target.textContent = params.paused ? 'Play' : 'Pause';
+   });
+   document.getElementById('dropObjBtn').addEventListener('click', () => {
+     if (!dropObj) {
+       dropObj = new Mesh(new SphereGeometry(dropRadius, 24, 18), new MeshStandardMaterial({color:0xffc233, roughness:0.35, metalness:0.25}));
+       tiltGroup.add(dropObj);
+     }
+     dropObj.position.set((Math.random()-0.5)*2, 4.2, (Math.random()-0.5)*2);
+     dropVel.set(0,0,0);
+     dropObj.visible = true;
+   });
+   document.getElementById('viscosity').addEventListener('input', (ev) => {
+     params.viscosity = parseFloat(ev.target.value);
+     document.getElementById('viscosityVal').textContent = params.viscosity.toFixed(2);
+   });
+   document.getElementById('gravity').addEventListener('input', (ev) => {
+     params.gravity = parseFloat(ev.target.value);
+     document.getElementById('gravityVal').textContent = params.gravity.toFixed(2);
+   });
+   document.getElementById('particleCount').addEventListener('change', (ev) => {
+     const v = parseInt(ev.target.value, 10);
+     document.getElementById('particleCountVal').textContent = String(v);
+     rebuildParticles(v);
+   });
+   document.getElementById('timeStep').addEventListener('input', (ev) => {
+     params.dt = parseFloat(ev.target.value);
+     document.getElementById('timeStepVal').textContent = params.dt.toFixed(3);
+   });
+
+   const H = 0.42;
+   const H2 = H*H;
+   let avgDensityError = 0;
+   let simMs = 0;
+
+   function stepSimulation(dt) {
+     const t0 = performance.now();
+     const q = new Quaternion().setFromEuler(new Euler(tiltX, 0, tiltZ));
+     const qInv = q.clone().invert();
+     tiltGroup.quaternion.copy(q);
+     const gravityLocal = new Vector3(0, -9.8*params.gravity, 0).applyQuaternion(qInv);
+     const grid = new Map();
+     const cell = H;
+     function cellKey(ix, iy, iz) { return ix + ',' + iy + ',' + iz; }
+     for (let i=0;i<particleCount;i++) {
+       const ix = Math.floor(pos[i*3]/cell), iy = Math.floor(pos[i*3+1]/cell), iz = Math.floor(pos[i*3+2]/cell);
+       const key = cellKey(ix,iy,iz);
+       let arr = grid.get(key);
+       if (!arr) { arr = []; grid.set(key, arr); }
+       arr.push(i);
+     }
+     for (let i=0;i<particleCount;i++) density[i] = 0;
+     const forces = new Float32Array(particleCount*3);
+     const visc = params.viscosity;
+     for (let i=0;i<particleCount;i++) {
+       const xi = pos[i*3], yi = pos[i*3+1], zi = pos[i*3+2];
+       const cx = Math.floor(xi/cell), cy = Math.floor(yi/cell), cz = Math.floor(zi/cell);
+       let fx = gravityLocal.x, fy = gravityLocal.y, fz = gravityLocal.z;
+       let dens = 0;
+       for (let dx=-1;dx<=1;dx++) for (let dy=-1;dy<=1;dy++) for (let dz=-1;dz<=1;dz++) {
+         const arr = grid.get(cellKey(cx+dx, cy+dy, cz+dz));
+         if (!arr) continue;
+         for (let a=0;a<arr.length;a++) {
+           const j = arr[a];
+           if (j === i) continue;
+           const ddx = xi-pos[j*3], ddy = yi-pos[j*3+1], ddz = zi-pos[j*3+2];
+           const r2 = ddx*ddx + ddy*ddy + ddz*ddz;
+           if (r2 >= H2 || r2 === 0) continue;
+           const r = Math.sqrt(r2);
+           const w = 1 - r/H;
+           dens += w;
+           const push = 26 * w*w;
+           const inv = push / r;
+           fx += ddx*inv; fy += ddy*inv; fz += ddz*inv;
+           const dvx = vel[j*3]-vel[i*3], dvy = vel[j*3+1]-vel[i*3+1], dvz = vel[j*3+2]-vel[i*3+2];
+           fx += dvx*visc*w*3; fy += dvy*visc*w*3; fz += dvz*visc*w*3;
+         }
+       }
+       density[i] = dens;
+       if (dragging) {
+         const ddx = dragPoint.x-xi, ddy = dragPoint.y-yi, ddz = dragPoint.z-zi;
+         const r2 = ddx*ddx+ddy*ddy+ddz*ddz;
+         if (r2 < 4.4) { const s = 18*(1-Math.sqrt(r2)/2.1); fx += ddx*s; fy += ddy*s; fz += ddz*s; }
+       }
+       forces[i*3]=fx; forces[i*3+1]=fy; forces[i*3+2]=fz;
+     }
+     let errSum = 0;
+     for (let i=0;i<particleCount;i++) errSum += Math.abs(density[i]-7)/7;
+     avgDensityError = particleCount ? errSum/particleCount : 0;
+
+     const dropForce = new Vector3();
+     for (let i=0;i<particleCount;i++) {
+       let ix = i*3;
+       vel[ix] = (vel[ix] + forces[ix]*dt) * 0.985;
+       vel[ix+1] = (vel[ix+1] + forces[ix+1]*dt) * 0.985;
+       vel[ix+2] = (vel[ix+2] + forces[ix+2]*dt) * 0.985;
+       pos[ix] += vel[ix]*dt; pos[ix+1] += vel[ix+1]*dt; pos[ix+2] += vel[ix+2]*dt;
+       const limY = 4.4;
+       if (pos[ix] < -4.85) { pos[ix] = -4.85; vel[ix] *= -0.25; }
+       if (pos[ix] > 4.85) { pos[ix] = 4.85; vel[ix] *= -0.25; }
+       if (pos[ix+1] < -4.75) { pos[ix+1] = -4.75; vel[ix+1] *= -0.2; }
+       if (pos[ix+1] > limY) { pos[ix+1] = limY; vel[ix+1] *= -0.25; }
+       if (pos[ix+2] < -4.85) { pos[ix+2] = -4.85; vel[ix+2] *= -0.25; }
+       if (pos[ix+2] > 4.85) { pos[ix+2] = 4.85; vel[ix+2] *= -0.25; }
+       if (dropObj && dropObj.visible) {
+         const ddx = pos[ix]-dropObj.position.x, ddy = pos[ix+1]-dropObj.position.y, ddz = pos[ix+2]-dropObj.position.z;
+         const r = Math.sqrt(ddx*ddx+ddy*ddy+ddz*ddz);
+         const minD = dropRadius + 0.12;
+         if (r < minD && r > 1e-5) {
+           const push = (minD-r)*28;
+           vel[ix] += ddx/r*push*dt; vel[ix+1] += ddy/r*push*dt; vel[ix+2] += ddz/r*push*dt;
+           dropForce.x -= ddx/r*push*0.02; dropForce.y -= ddy/r*push*0.02; dropForce.z -= ddz/r*push*0.02;
+         }
+       }
+     }
+     if (dropObj && dropObj.visible) {
+       dropVel.addScaledVector(gravityLocal, dt*0.55);
+       dropVel.addScaledVector(dropForce, dt);
+       dropVel.multiplyScalar(0.98);
+       dropObj.position.addScaledVector(dropVel, dt);
+       dropObj.position.x = THREE.MathUtils.clamp(dropObj.position.x, -4.85+dropRadius, 4.85-dropRadius);
+       dropObj.position.z = THREE.MathUtils.clamp(dropObj.position.z, -4.85+dropRadius, 4.85-dropRadius);
+       if (dropObj.position.y < -4.75+dropRadius) { dropObj.position.y = -4.75+dropRadius; dropVel.y *= -0.3; }
+       if (dropObj.position.y > 4.4-dropRadius) { dropObj.position.y = 4.4-dropRadius; dropVel.y *= -0.3; }
+     }
+     geo.attributes.position.needsUpdate = true;
+     simMs = performance.now() - t0;
+   }
+
+   resetSimulation();
+   const clock = new Clock();
+   let accumulator = 0;
+   let frames = 0;
+   let fpsTime = 0;
+   const statsEl = document.getElementById('stats');
+   function animate() {
+     requestAnimationFrame(animate);
+     const dtFrame = Math.min(clock.getDelta(), 0.05);
+     fpsTime += dtFrame; frames++;
+     if (!params.paused) {
+       accumulator += dtFrame;
+       let guard = 0;
+       while (accumulator >= params.dt && guard < 4) { stepSimulation(params.dt); accumulator -= params.dt; guard++; }
+       if (guard >= 4) accumulator = 0;
+     }
+     controls.update();
+     renderer.render(scene, camera);
+     if (fpsTime >= 0.5) {
+       const fps = Math.round(frames/fpsTime);
+       statsEl.textContent = 'Solver: ' + (gpuOK ? 'GPU float supported (CPU SPH run for stability)' : 'CPU fallback (no EXT_color_buffer_float)') +
+         '\nParticles: ' + particleCount + '  FPS: ' + fps + '  Sim: ' + simMs.toFixed(1) + ' ms/frame' +
+         '\nAvg density error: ' + (avgDensityError*100).toFixed(1) + '%' + '  Tilt: ' + tiltX.toFixed(2) + ', ' + tiltZ.toFixed(2);
+       frames = 0; fpsTime = 0;
+     }
+   }
+   animate();
+   addEventListener('resize', () => {
+     camera.aspect = innerWidth/innerHeight;
+     camera.updateProjectionMatrix();
+     renderer.setSize(innerWidth, innerHeight);
+   });
+   </script><script type="text/plain" id="legacy-disabled">
 
    Import OrbitControls from 'three/ addons/ orbitcontrols.js';
    Possibly AffectComposer if needed.
@@ -536,7 +862,7 @@ I'll produce HTML code:
 <style>body,html{ margin:0; overflow:hidden; background: #111; }#infoUI{ position: absolute; top: 10px; left:10px; color: white; font-family: sans-serif; }button{ cursor:pointer; }input{ width: 60px; }</style>
 <script type="importmap">
 {"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}} 
-</script>
+<\/script>
 </head>
 <body>
 <div id="infoUI"></div>
@@ -753,7 +1079,7 @@ function updateNeighbors(){
     }
     pres[i] = - kStiff*(dens[i]-restDen);
   }
-  return {dens pres};
+  return {dens, pres};
 }
   
 function step(){
@@ -1261,7 +1587,7 @@ document.getElementById('scenario').addEventListener('change', function(e){
 });
 
 // End of added code
-</script>
+<\/script>
 </html>
 
 I must write with no markdown formatting code, no explanation, only code. The entire page must be self-contained. I'll create a final answer with the code snippet appended exactly after "Adjust mesh on slider changes" comment.
