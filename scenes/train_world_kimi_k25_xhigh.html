@@ -142,6 +142,7 @@
         let uiUpdateTimer = 0;
         let selectedTrain = null;
         let showBlockColors = false;
+        let blockVisibility = false;
         
         // Canvas for procedural textures
         function createWoodTexture() {
@@ -320,7 +321,7 @@
             constructor(block, position, distanceFromStart, direction) {
                 this.block = block;
                 this.position = position; // Vector3
-                this.distance = distanceFromStart; // Distance along block
+                this.distance = distanceFromStart < 2 ? block.length * 0.95 : distanceFromStart; // Distance along block
                 this.direction = direction; // 1 or -1 (facing)
                 this.aspect = 0; // 0=red, 1=yellow, 2=green
                 this.manualRed = false;
@@ -757,7 +758,9 @@
                         const myDist = this.distanceIntoBlock;
                         if (sigDist > myDist) {
                             distToSignal = sigDist - myDist;
-                            nextSignalAspect = signal.manualRed ? 0 : signal.aspect;
+                            const nextRB = blocks[this.route[(this.currentBlockIdx + 1) % this.route.length]];
+                            const blockedByOther = nextRB && ((nextRB.occupiedBy && nextRB.occupiedBy !== this) || (nextRB.reservedBy && nextRB.reservedBy !== this));
+                            nextSignalAspect = (signal.manualRed || blockedByOther) ? 0 : 2;
                         }
                     }
                 }
@@ -938,6 +941,61 @@
                 }
             }
         }
+        
+        Train.prototype.updateCarPositions = function () {
+            const routeBlocks = this.route.map(i => blocks[i]).filter(Boolean);
+            if (!routeBlocks.length) return;
+            let orientations = routeBlocks.map(() => true);
+            let exitOfLast = null;
+            for (let pass = 0; pass < 2; pass++) {
+                let prevExit = pass === 0 ? null : exitOfLast;
+                orientations = routeBlocks.map(block => {
+                    const segs = block.segments;
+                    const fEntry = segs[0].start.pos;
+                    const rEntry = segs[segs.length - 1].end.pos;
+                    let forward = true;
+                    if (prevExit) forward = fEntry.distanceTo(prevExit) <= rEntry.distanceTo(prevExit);
+                    const exit = forward ? rEntry : fEntry;
+                    prevExit = exit;
+                    exitOfLast = exit;
+                    return forward;
+                });
+            }
+            const totalLength = routeBlocks.reduce((s, b) => s + b.length, 0);
+            if (!(totalLength > 0)) return;
+            let engineDist = 0;
+            for (let i = 0; i < this.currentBlockIdx && i < routeBlocks.length; i++) engineDist += routeBlocks[i].length;
+            engineDist += this.distanceIntoBlock;
+            for (const car of this.cars) {
+                if (!car.mesh) continue;
+                let d = engineDist - car.distanceAlongTrain - car.length / 2;
+                d = ((d % totalLength) + totalLength) % totalLength;
+                let cum = 0;
+                for (let ri = 0; ri < routeBlocks.length; ri++) {
+                    const block = routeBlocks[ri];
+                    if (d <= cum + block.length || ri === routeBlocks.length - 1) {
+                        let db = Math.max(0, Math.min(block.length, d - cum));
+                        const distFromStart = orientations[ri] ? db : block.length - db;
+                        let segCum = 0;
+                        for (const seg of block.segments) {
+                            if (distFromStart <= segCum + seg.length || seg === block.segments[block.segments.length - 1]) {
+                                const t = seg.length > 0 ? Math.max(0, Math.min(1, (distFromStart - segCum) / seg.length)) : 0;
+                                const pos = seg.getPointAt(t);
+                                const tangent = seg.getTangentAt(t);
+                                if (!orientations[ri]) tangent.negate();
+                                car.mesh.position.copy(pos);
+                                car.mesh.position.y += 0.45;
+                                car.mesh.rotation.set(0, Math.atan2(-tangent.z, tangent.x), 0);
+                                break;
+                            }
+                            segCum += seg.length;
+                        }
+                        break;
+                    }
+                    cum += block.length;
+                }
+            }
+        };
         
         function createTrackGeometry() {
             const trackGroup = new THREE.Group();
@@ -1311,7 +1369,7 @@
             
             // Position trains
             trains.forEach((train, i) => {
-                train.distanceIntoBlock = i * 20; // Stagger starts
+                train.distanceIntoBlock = Math.min(i * 5, blocks[train.route[0]].length * 0.4); // Stagger starts
                 // Reserve initial block
                 const block = blocks[train.route[0]];
                 block.enter(train);
@@ -1383,7 +1441,7 @@
             
             // Start
             document.getElementById('loading').classList.add('hidden');
-            animate();
+            animate(performance.now());
         }
         
         function setupUI() {
@@ -1439,23 +1497,27 @@
             }
             
             // Toggle buttons
-            document.getElementById('toggle-schematic').onchange = (e) => {
-                document.getElementById('schematic').style.display = e.target.checked ? 'block' : 'none';
+            document.getElementById('toggle-schematic').onclick = (e) => {
+                const sch = document.getElementById('schematic');
+                const show = sch.style.display !== 'block';
+                sch.style.display = show ? 'block' : 'none';
+                e.currentTarget.classList.toggle('active', show);
             };
             
-            document.getElementById('toggle-blocks').onchange = (e) => {
-                blockVisibility = e.target.checked;
+            document.getElementById('toggle-blocks').onclick = (e) => {
+                blockVisibility = !blockVisibility;
+                e.currentTarget.classList.toggle('active', blockVisibility);
                 if (blockVisibility) updateTrackColors();
             };
             
             document.getElementById('toggle-help').onclick = () => {
                 const help = document.getElementById('help-panel');
-                help.classList.toggle('hidden');
+                help.style.display = help.style.display === 'block' ? 'none' : 'block';
             };
         }
         
         function updateLighting() {
-            const t = timeOfDay;
+            const t = timeOfDay / 24;
             const isNight = t < 0.25 || t > 0.75;
             
             const dayColor = new THREE.Color(0x87CEEB);
@@ -1520,7 +1582,14 @@
         }
         
         function updatePhysics(delta) {
-            const dt = delta * simulationSpeed;
+            const dt = (isFinite(delta) ? delta : 0) * simulationSpeed;
+            if (dt > 0) {
+                trains.forEach(train => train.update(dt));
+                signals.forEach(s => s.update());
+                switches.forEach(s => { if (s.update) s.update(dt); });
+                updateLevelCrossing();
+            }
+            return;
             
             trains.forEach(train => {
                 const currentBlockIdx = train.route[train.currentRouteIndex];
@@ -1701,10 +1770,10 @@
         
         function updateLevelCrossing() {
             if (!window.levelCrossing) return;
-            const crossingBlock = blocks.find(b => b.name === "return");
+            const crossingBlock = blocks.find(b => b.id === "return");
             if (!crossingBlock) return;
             
-            const active = crossingBlock.occupied !== null;
+            const active = crossingBlock.occupiedBy !== null;
             const data = window.levelCrossing.userData;
             
             if (active && !data.active) {
@@ -1747,9 +1816,46 @@
         }
         
         function updateSchematic() {
-            const canvas = document.getElementById('schematic-canvas');
-            if (!canvas || canvas.style.display === 'none') return;
+            const canvas = document.getElementById('schematic');
+            if (!canvas || canvas.style.display !== 'block') return;
             const ctx = canvas.getContext('2d');
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            const mapPt = v => ({ x: 150 + v.x * 4, y: 100 - v.z * 4 });
+            blocks.forEach(block => {
+                ctx.beginPath();
+                let firstPt = true;
+                block.segments.forEach(seg => {
+                    for (let t = 0; t <= 1.001; t += 0.1) {
+                        const p = mapPt(seg.getPointAt(Math.min(t, 1)));
+                        if (firstPt) { ctx.moveTo(p.x, p.y); firstPt = false; } else ctx.lineTo(p.x, p.y);
+                    }
+                });
+                ctx.strokeStyle = block.occupiedBy ? '#ff0000' : (block.reservedBy ? '#ffff00' : (blockVisibility ? '#00ff00' : '#666666'));
+                ctx.lineWidth = block.occupiedBy ? 4 : 2;
+                ctx.stroke();
+            });
+            signals.forEach(sig => {
+                const p = mapPt(sig.position);
+                ctx.beginPath();
+                ctx.arc(p.x, p.y, 4, 0, Math.PI * 2);
+                ctx.fillStyle = sig.manualRed ? '#ff00ff' : (sig.aspect === 2 ? '#00ff00' : (sig.aspect === 1 ? '#ffff00' : '#ff0000'));
+                ctx.fill();
+                ctx.strokeStyle = '#000000';
+                ctx.stroke();
+            });
+            trains.forEach(train => {
+                const mesh = train.cars[0] && train.cars[0].mesh;
+                if (!mesh) return;
+                const c = mapPt(mesh.position);
+                ctx.fillStyle = '#00ffff';
+                ctx.beginPath();
+                ctx.arc(c.x, c.y, 5, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.fillStyle = '#000000';
+                ctx.font = '9px Arial';
+                ctx.fillText(train.name.substring(0, 3), c.x + 6, c.y);
+            });
+            return;
             ctx.clearRect(0, 0, canvas.width, canvas.height);
             
             const scale = 8;
@@ -1847,16 +1953,19 @@
             if (intersects.length > 0) {
                 const sig = signals.find(s => s.mesh === intersects[0].object);
                 if (sig) {
-                    sig.manualHold = !sig.manualHold;
-                    updateSignalVisuals(sig);
+                    sig.toggleManual();
+                    sig.update();
                 }
                 return;
             }
             
-            const trainMeshes = trains.map(t => t.mesh);
-            const tInt = raycaster.intersectObjects(trainMeshes);
+            const trainMeshes = [];
+            trains.forEach(t => t.cars.forEach(c => { if (c.mesh) trainMeshes.push(c.mesh); }));
+            const tInt = raycaster.intersectObjects(trainMeshes, true);
             if (tInt.length > 0) {
-                selectedTrain = trains.find(t => t.mesh === tInt[0].object);
+                let obj = tInt[0].object;
+                while (obj && !trains.some(t => t.cars.some(c => c.mesh === obj))) obj = obj.parent;
+                selectedTrain = obj ? trains.find(t => t.cars.some(c => c.mesh === obj)) : null;
                 controls.enabled = false;
             }
         }
@@ -1889,18 +1998,18 @@
         let lastTime = 0;
         function animate(time) {
             requestAnimationFrame(animate);
-            const delta = Math.min((time - lastTime) / 1000, 0.1);
+            const delta = isFinite(time) ? Math.min(Math.max((time - lastTime) / 1000, 0), 0.05) : 0.016;
             lastTime = time;
             
             if (!isPaused) {
                 updatePhysics(delta);
-                signals.forEach(updateSignalVisuals);
+                // signals are updated inside updatePhysics
                 if (blockVisibility) updateTrackColors();
                 updateUI();
             }
             
             if (selectedTrain) {
-                const targetPos = selectedTrain.mesh.position.clone();
+                const targetPos = selectedTrain.cars[0].mesh.position.clone();
                 const offset = new THREE.Vector3(15, 8, 15);
                 camera.position.lerp(targetPos.clone().add(offset), 0.05);
                 camera.lookAt(targetPos);
@@ -1915,6 +2024,18 @@
         function updateUI() {
             const container = document.getElementById('train-displays');
             if (!container) return;
+            trains.forEach((train, i) => {
+                let div = document.getElementById(`train-info-${i}`);
+                if (!div) {
+                    div = document.createElement('div');
+                    div.id = `train-info-${i}`;
+                    div.style.cssText = "background:rgba(0,0,0,0.7);color:white;padding:8px;margin:4px;border-radius:4px;font-size:12px;";
+                    container.appendChild(div);
+                }
+                const blk = blocks[train.route[train.currentBlockIdx]];
+                div.innerHTML = '<div style="font-weight:bold;color:#0ff">' + train.name + '</div><div>' + train.trainType + ' | ' + ((train.speed || 0) * 20).toFixed(0) + ' km/h</div><div>Block: ' + (blk ? blk.id : '?') + '</div><div>State: ' + train.state + '</div>';
+            });
+            return;
             
             trains.forEach((train, i) => {
                 let div = document.getElementById(`train-info-${i}`);
