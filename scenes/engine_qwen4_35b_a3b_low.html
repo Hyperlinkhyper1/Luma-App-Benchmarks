@@ -1,0 +1,666 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Procedural Cross-Plane V8 — Four Stroke Cutaway</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#101216;font-family:Segoe UI,Roboto,sans-serif;}
+  canvas{display:block;}
+  #ui{position:fixed;top:10px;left:10px;width:250px;max-height:calc(100% - 20px);overflow-y:auto;
+      background:rgba(16,19,24,.82);border:1px solid #2c333d;border-radius:10px;padding:10px 12px;
+      color:#cfd6df;font-size:11px;backdrop-filter:blur(6px);z-index:5;}
+  #ui h1{font-size:13px;margin:0 0 2px;color:#e8eef6;letter-spacing:.5px;}
+  #ui .sub{color:#7f8b99;font-size:10px;margin-bottom:8px;}
+  #ui label{display:block;margin:6px 0 2px;color:#9fb0c2;}
+  #ui input[type=range]{width:100%;}
+  .btns{display:flex;flex-wrap:wrap;gap:3px;margin:4px 0;}
+  button{background:#232a33;color:#cfd6df;border:1px solid #39424e;border-radius:5px;
+      padding:3px 7px;font-size:10px;cursor:pointer;}
+  button:hover{background:#2f3945;}
+  button.on{background:#2e66b3;border-color:#4d8ae0;color:#fff;}
+  .sec{border-top:1px solid #262d37;margin-top:8px;padding-top:6px;}
+  #cylinfo{background:#181d24;border:1px solid #2c333d;border-radius:6px;padding:6px;margin-top:4px;
+      font-size:10px;line-height:1.5;min-height:34px;}
+  #vis label{display:inline-block;width:48%;margin:1px 0;}
+  #title{position:fixed;top:10px;right:14px;color:#5d6975;font-size:10px;z-index:5;text-align:right;}
+</style>
+</head>
+<body>
+<div id="ui">
+  <h1>90° CROSS-PLANE V8</h1>
+  <div class="sub">OHV · 4-stroke · firing 1-8-4-3-6-5-7-2</div>
+  <label>RPM <b id="rpmv">700</b></label>
+  <input id="rpm" type="range" min="0" max="8000" step="10" value="700">
+  <div class="btns">
+    <button data-rpm="0">STOP</button><button data-rpm="700">IDLE</button>
+    <button data-rpm="2000">2000</button><button data-rpm="4000">4000</button>
+    <button data-rpm="6000">6000</button><button data-rpm="8000">8000</button>
+  </div>
+  <div class="sec btns">
+    <button id="pause">PAUSE</button>
+    <button data-ts="1" class="on">1×</button><button data-ts="0.25">0.25×</button><button data-ts="0.05">0.05×</button>
+  </div>
+  <div class="sec">
+    <label><input type="checkbox" id="manual"> Manual crank scrub</label>
+    <input id="scrub" type="range" min="0" max="720" step="0.5" value="0">
+  </div>
+  <div class="sec">Cylinder inspection
+    <div class="btns" id="cylbtns"></div>
+    <div id="cylinfo">Select a cylinder (1–8)</div>
+  </div>
+  <div class="sec">Camera
+    <div class="btns">
+      <button data-cam="hero">HERO</button><button data-cam="front">FRONT</button>
+      <button data-cam="side">SIDE</button><button data-cam="top">TOP</button>
+      <button data-cam="internal">INTERNAL</button>
+    </div>
+  </div>
+  <div class="sec"><label>Exploded view</label>
+    <input id="expl" type="range" min="0" max="1" step="0.01" value="0"></div>
+  <div class="sec" id="vis">
+    <label><input type="checkbox" data-v="block" checked> Block</label>
+    <label><input type="checkbox" data-v="pistons" checked> Pistons</label>
+    <label><input type="checkbox" data-v="crank" checked> Crankshaft</label>
+    <label><input type="checkbox" data-v="rods" checked> Rods</label>
+    <label><input type="checkbox" data-v="vt" checked> Valve train</label>
+    <label><input type="checkbox" data-v="intake" checked> Intake</label>
+    <label><input type="checkbox" data-v="exhaust" checked> Exhaust</label>
+    <label><input type="checkbox" data-v="timing" checked> Timing</label>
+  </div>
+</div>
+<div id="title">procedural geometry · slider-crank kinematics<br>cam @ ½ crank · 720° cycle</div>
+
+<script type="module">
+import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
+import {OrbitControls} from 'https://unpkg.com/three@0.160.0/examples/jsm/controls/OrbitControls.js';
+import {RoomEnvironment} from 'https://unpkg.com/three@0.160.0/examples/jsm/environments/RoomEnvironment.js';
+
+const DEG=Math.PI/180, mod=(a,n)=>((a%n)+n)%n;
+
+/* ============================== ENGINE CONSTANTS ==============================
+   Engine space:  z = crankshaft axis (front = -z), y = up, x = lateral.
+   V90 banks: bank axis a = (±sin45, cos45). Bore axes are parallel to a and
+   offset outward by E along n (perpendicular to a in the XY plane), so the
+   slider-crank equation is solved in the rotated (a,n) basis of each bank.   */
+const R=0.55;          // crank radius (half stroke)
+const L=1.55;          // connecting rod length (pin-to-pin)
+const E=0.16;          // bore axis offset from crank centerline
+const SP=1.35;         // crank throw (station) spacing
+const CAMY=1.05;       // camshaft height in the valley
+const LIFT=0.09;       // max valve lift
+const FIRE={1:0,8:90,4:180,3:270,6:360,5:450,7:540,2:630}; // firing order 1-8-4-3-6-5-7-2
+
+/* ============================== RENDERER / SCENE ============================== */
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.setSize(innerWidth,innerHeight);
+renderer.shadowMap.enabled=true; renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+renderer.toneMapping=THREE.ACESFilmicToneMapping; renderer.toneMappingExposure=1.05;
+document.body.appendChild(renderer.domElement);
+
+const scene=new THREE.Scene(); scene.background=new THREE.Color(0x14171c);
+scene.fog=new THREE.Fog(0x14171c,26,60);
+const pmrem=new THREE.PMREMGenerator(renderer);
+scene.environment=pmrem.fromScene(new RoomEnvironment(),0.04).texture;
+
+const camera=new THREE.PerspectiveCamera(45,innerWidth/innerHeight,0.05,200);
+camera.position.set(7.4,3.8,-6.6);
+const controls=new OrbitControls(camera,renderer.domElement);
+controls.enableDamping=true; controls.target.set(0,0.9,0);
+
+const hemi=new THREE.HemisphereLight(0xbfd4e6,0x30281e,0.5); scene.add(hemi);
+const key=new THREE.DirectionalLight(0xfff2e0,2.2); key.position.set(6,10,-5);
+key.castShadow=true; key.shadow.mapSize.set(2048,2048);
+key.shadow.camera.left=-8;key.shadow.camera.right=8;key.shadow.camera.top=8;key.shadow.camera.bottom=-8;
+key.shadow.camera.far=40; key.shadow.bias=-0.0004; scene.add(key);
+const fill=new THREE.DirectionalLight(0x9fb6cc,0.7); fill.position.set(-8,3,4); scene.add(fill);
+const rim=new THREE.DirectionalLight(0x86a7ff,1.1); rim.position.set(-3,4,9); scene.add(rim);
+
+const floor=new THREE.Mesh(new THREE.CircleGeometry(34,48),
+  new THREE.MeshStandardMaterial({color:0x1d2126,roughness:.92,metalness:.1}));
+floor.rotation.x=-Math.PI/2; floor.position.y=-2.2; floor.receiveShadow=true; scene.add(floor);
+const grid=new THREE.GridHelper(34,34,0x2c333c,0x22272e); grid.position.y=-2.19; scene.add(grid);
+
+/* ============================== MATERIALS ============================== */
+const M={
+  block :new THREE.MeshStandardMaterial({color:0x353b42,metalness:.55,roughness:.75,transparent:true,opacity:.28,depthWrite:false,side:THREE.DoubleSide}),
+  solid :new THREE.MeshStandardMaterial({color:0x2b3036,metalness:.5,roughness:.8}),
+  head  :new THREE.MeshStandardMaterial({color:0x3d444c,metalness:.6,roughness:.6,transparent:true,opacity:.36,depthWrite:false,side:THREE.DoubleSide}),
+  cover :new THREE.MeshStandardMaterial({color:0x27436b,metalness:.7,roughness:.35}),
+  liner :new THREE.MeshPhysicalMaterial({color:0x9db4c4,metalness:0,roughness:.12,transparent:true,opacity:.16,side:THREE.DoubleSide,depthWrite:false}),
+  alu   :new THREE.MeshStandardMaterial({color:0xc3c9d1,metalness:.85,roughness:.35}),
+  piston:new THREE.MeshStandardMaterial({color:0xdde1e6,metalness:.9,roughness:.26}),
+  ring  :new THREE.MeshStandardMaterial({color:0x3a3e44,metalness:.9,roughness:.4}),
+  rod   :new THREE.MeshStandardMaterial({color:0x99a0a8,metalness:.95,roughness:.4}),
+  crank :new THREE.MeshStandardMaterial({color:0x767d87,metalness:1,roughness:.3}),
+  cam   :new THREE.MeshStandardMaterial({color:0xb9c0c8,metalness:1,roughness:.2}),
+  spring:new THREE.MeshStandardMaterial({color:0x3c4046,metalness:.85,roughness:.45}),
+  valve :new THREE.MeshStandardMaterial({color:0xd2d8de,metalness:1,roughness:.16}),
+  exh   :new THREE.MeshStandardMaterial({color:0x8a7362,metalness:.9,roughness:.42}),
+  intake:new THREE.MeshStandardMaterial({color:0xb6bcc4,metalness:.8,roughness:.28}),
+  dark  :new THREE.MeshStandardMaterial({color:0x1e2124,metalness:.4,roughness:.85}),
+  fly   :new THREE.MeshStandardMaterial({color:0x69707a,metalness:1,roughness:.32}),
+  plug  :new THREE.MeshStandardMaterial({color:0xe8e4da,metalness:.1,roughness:.4}),
+};
+const hlPiston=M.piston.clone(); hlPiston.emissive=new THREE.Color(0x2f7bff); hlPiston.emissiveIntensity=.8;
+const hlRod=M.rod.clone(); hlRod.emissive=new THREE.Color(0x2f7bff); hlRod.emissiveIntensity=.8;
+const hlLiner=M.liner.clone(); hlLiner.emissive=new THREE.Color(0xff8830); hlLiner.emissiveIntensity=.9; hlLiner.opacity=.3;
+
+/* ============================== HELPERS ============================== */
+const UP=new THREE.Vector3(0,1,0);
+const _J=new THREE.Vector3(),_W=new THREE.Vector3(),_M=new THREE.Vector3(),
+      _d=new THREE.Vector3(),_b=new THREE.Vector3(),_t=new THREE.Vector3();
+function box(w,h,d,mat,x=0,y=0,z=0){const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),mat);m.position.set(x,y,z);return m;}
+function tubeOf(pts,r,mat,seg=64,rad=10){const c=new THREE.CatmullRomCurve3(pts);
+  const m=new THREE.Mesh(new THREE.TubeGeometry(c,seg,r,rad),mat);return m;}
+function instanced(geo,mat,items){ // items: [{p:V3,q:Quaternion}]
+  const im=new THREE.InstancedMesh(geo,mat,items.length);const m4=new THREE.Matrix4();
+  items.forEach((it,i)=>{m4.compose(it.p,it.q||new THREE.Quaternion(),it.s||new THREE.Vector3(1,1,1));im.setMatrixAt(i,m4);});
+  im.instanceMatrix.needsUpdate=true;return im;}
+function ringItems(count,radius,axisPos,orient){ // ring of items around z at given pos
+  const items=[];const q=new THREE.Quaternion();
+  for(let i=0;i<count;i++){const a=i/count*Math.PI*2;
+    q.setFromAxisAngle(new THREE.Vector3(0,0,1),a);
+    items.push({p:new THREE.Vector3(radius*Math.cos(a),radius*Math.sin(a),0).add(axisPos),q:q.clone()});}
+  return items;}
+// external belt/chain path around two pulleys (centers in XY, plane z)
+function beltMesh(c1,r1,c2,r2,z,mat,tubeR){
+  const d=c2.clone().sub(c1),dist=d.length(),u=d.clone().divideScalar(dist);
+  const ny=THREE.MathUtils.clamp((r2-r1)/dist,-1,1),nx=Math.sqrt(Math.max(0,1-ny*ny));
+  const nA=new THREE.Vector2(nx,ny),nB=new THREE.Vector2(-nx,ny);
+  const arc=(c,rad,from,to,away)=>{
+    let a0=Math.atan2(from.y,from.x),a1=Math.atan2(to.y,to.x),s=a1-a0;
+    while(s<=1e-4)s+=Math.PI*2; let dir=1;
+    if(Math.cos(a0+s/2)*away.x+Math.sin(a0+s/2)*away.y<0){dir=-1;const t=a0;a0=a1;a1=t;s=a1-a0;while(s<=1e-4)s+=Math.PI*2;}
+    const o=[];for(let i=0;i<=20;i++){const a=a0+dir*s*i/20;o.push(new THREE.Vector3(c.x+rad*Math.cos(a),c.y+rad*Math.sin(a),z));}return o;};
+  const pts=[...arc(c2,r2,nB,nA,u),...arc(c1,r1,nA,nB,u.clone().negate())];
+  return new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts,true),160,tubeR,8),mat);
+}
+class Helix extends THREE.Curve{
+  constructor(r,h,c){super();this.r=r;this.h=h;this.c=c;}
+  getPoint(t){const a=2*Math.PI*this.c*t;return new THREE.Vector3(this.r*Math.cos(a),this.h*t,this.r*Math.sin(a));}
+}
+const springGeo=new THREE.TubeGeometry(new Helix(0.095,0.34,6),140,0.026,6);
+
+/* ============================== ENGINE ROOT ============================== */
+const engine=new THREE.Group(); scene.add(engine);
+const vis={block:[],pistons:[],crank:[],rods:[],vt:[],intake:[],exhaust:[],timing:[]};
+const explodeParts=[]; // {obj,dir}
+function explodeWrap(dir){const g=new THREE.Group();engine.add(g);explodeParts.push({obj:g,dir:new THREE.Vector3(...dir)});return g;}
+
+/* ----------------------------- CYLINDER DATA ----------------------------- */
+const cyls=[];
+for(let id=1;id<=8;id++){
+  const bank=[1,3,5,7].includes(id)?'L':'R';
+  const station={1:0,2:0,3:1,4:1,5:2,6:2,7:3,8:3}[id];
+  const fire=FIRE[id], aAng=(bank==='L'?135:45)*DEG;
+  const a=new THREE.Vector3(Math.cos(aAng),Math.sin(aAng),0);
+  const n=bank==='L'?new THREE.Vector3(-a.y,a.x,0):new THREE.Vector3(a.y,-a.x,0);
+  const zi=(station-1.5)*SP+(bank==='L'?-0.14:0.14);
+  cyls.push({id,bank,station,fire,aAng,a,n,zi,
+    ax:a.x,ay:a.y,nx:n.x,ny:n.y,refs:{}});
+}
+// crank pin phases (shared per station): p = aAng - fire
+const pinPhase=[135,225,45,315].map(v=>v*DEG); // stations 0..3 (derived from firing order)
+
+/* ----------------------------- CRANKSHAFT ----------------------------- */
+const crank=new THREE.Group(); engine.add(crank); vis.crank.push(crank);
+{
+  const journalGeo=new THREE.CylinderGeometry(0.3,0.3,0.5,24); journalGeo.rotateX(Math.PI/2);
+  const pinGeo=new THREE.CylinderGeometry(0.17,0.17,0.62,20); pinGeo.rotateX(Math.PI/2);
+  const cwGeo=new THREE.CylinderGeometry(0.9,0.9,0.15,26,1,false,(270-78)*DEG,156*DEG); cwGeo.rotateX(Math.PI/2);
+  const webs=[2.025,0.675,-0.675,-2.025];
+  webs.forEach((z,st)=>{
+    const p=pinPhase[st];
+    const th=new THREE.Group(); th.position.z=z; th.rotation.z=p;
+    const pin=new THREE.Mesh(pinGeo,M.crank); pin.position.x=R; th.add(pin);
+    [0.31,-0.31].forEach(zw=>{
+      const web=box(R+0.62,0.6,0.14,M.crank,(R+0.12-0.5)/2,0,zw); th.add(web);
+      const cw=new THREE.Mesh(cwGeo,M.crank); cw.position.z=zw; th.add(cw);
+    });
+    crank.add(th);
+  });
+  [-2.7,-1.35,0,1.35,2.7].forEach(z=>{const j=new THREE.Mesh(journalGeo,M.crank);j.position.z=z;crank.add(j);});
+  const nose=new THREE.Mesh(new THREE.CylinderGeometry(0.2,0.2,0.6,20).rotateX(Math.PI/2),M.crank);
+  nose.position.z=-3.0; crank.add(nose);
+  crank.traverse(o=>{if(o.isMesh)o.castShadow=true;});
+}
+
+/* ----------------------------- BLOCK / PAN ----------------------------- */
+const blockG=new THREE.Group(); engine.add(blockG); vis.block.push(blockG);
+{
+  blockG.add(box(2.15,2.05,5.9,M.block,0,0.02,0));               // crankcase (cutaway skin)
+  blockG.add(box(2.35,0.5,6.0,M.solid,0,-1.28,0));               // pan rails
+  blockG.add(box(1.7,0.45,2.6,M.solid,0,-1.72,0.4));             // sump
+  blockG.add(box(0.5,0.12,0.5,M.solid,0,-1.96,0.9));             // sump boss
+  // main bearing caps + bolts
+  const capItems=[],boltItems=[];
+  [-2.7,-1.35,0,1.35,2.7].forEach(z=>{
+    capItems.push({p:new THREE.Vector3(0,-0.5,z)});
+    for(const s of[-1,1])boltItems.push({p:new THREE.Vector3(s*0.42,-0.35,z)});
+  });
+  blockG.add(instanced(new THREE.BoxGeometry(0.95,0.34,0.28),M.solid,capItems));
+  blockG.add(instanced(new THREE.CylinderGeometry(0.05,0.05,0.16,6),M.alu,
+    boltItems.map(b=>({p:b.p,q:new THREE.Quaternion()}))));
+  // banks, decks, liners
+  const banks={},liners=[];
+  for(const bank of['L','R']){
+    const rot=bank==='L'?Math.PI/4:-Math.PI/4;
+    const a=bank==='L'?new THREE.Vector3(-Math.SQRT1_2,Math.SQRT1_2,0):new THREE.Vector3(Math.SQRT1_2,Math.SQRT1_2,0);
+    const n=bank==='L'?new THREE.Vector3(-Math.SQRT1_2,-Math.SQRT1_2,0):new THREE.Vector3(Math.SQRT1_2,-Math.SQRT1_2,0);
+    const b=box(1.3,1.78,5.9,M.block); b.rotation.z=rot;
+    b.position.copy(a.clone().multiplyScalar(1.74).addScaledVector(n,0.12)); blockG.add(b);
+    const deck=box(1.34,0.06,5.9,M.alu); deck.rotation.z=rot;
+    deck.position.copy(a.clone().multiplyScalar(2.65).addScaledVector(n,0.12)); blockG.add(deck);
+    banks[bank]=b;
+  }
+  cyls.forEach(c=>{
+    const g=new THREE.CylinderGeometry(0.48,0.48,1.42,28,1,true);
+    const m=new THREE.Mesh(g,M.liner);
+    m.quaternion.setFromUnitVectors(UP,c.a);
+    m.position.copy(c.a.clone().multiplyScalar(1.86).addScaledVector(c.n,E)); m.position.z=c.zi;
+    blockG.add(m); c.refs.liner=m;
+    const rimG=new THREE.TorusGeometry(0.49,0.028,8,28);
+    const rim=new THREE.Mesh(rimG,M.alu);
+    rim.quaternion.setFromUnitVectors(new THREE.Vector3(0,0,1),c.a);
+    rim.position.copy(c.a.clone().multiplyScalar(2.58).addScaledVector(c.n,E)); rim.position.z=c.zi;
+    blockG.add(rim);
+  });
+  // cam pedestals
+  [-2.7,0,2.7].forEach(z=>{blockG.add(box(0.34,0.42,0.22,M.solid,0,CAMY-0.24,z));});
+}
+
+/* ----------------------------- PISTONS + RODS ----------------------------- */
+const pistonsG=new THREE.Group(); engine.add(pistonsG); vis.pistons.push(pistonsG);
+const rodsG=new THREE.Group(); engine.add(rodsG); vis.rods.push(rodsG);
+{
+  const crownG=new THREE.CylinderGeometry(0.45,0.45,0.14,26);
+  const skirtG=new THREE.CylinderGeometry(0.45,0.44,0.3,26,1,true);
+  const ringG=new THREE.TorusGeometry(0.452,0.017,8,28); ringG.rotateX(Math.PI/2);
+  const pinG=new THREE.CylinderGeometry(0.09,0.09,0.5,12); pinG.rotateX(Math.PI/2);
+  const bigG=new THREE.TorusGeometry(0.25,0.085,10,22);
+  const smallG=new THREE.TorusGeometry(0.115,0.05,10,20);
+  const shaftG=new THREE.BoxGeometry(0.11,L-0.44,0.17);
+  const webG=new THREE.BoxGeometry(0.045,L-0.44,0.24);
+  cyls.forEach(c=>{
+    const p=new THREE.Group();
+    const crown=new THREE.Mesh(crownG,M.piston); crown.position.y=0.35; p.add(crown);
+    const skirt=new THREE.Mesh(skirtG,M.piston); skirt.position.y=-0.02; p.add(skirt);
+    [0.26,0.19,0.12].forEach(y=>{const r=new THREE.Mesh(ringG,M.ring);r.position.y=y;p.add(r);});
+    const wp=new THREE.Mesh(pinG,M.ring); p.add(wp);
+    p.quaternion.setFromUnitVectors(UP,c.a);
+    pistonsG.add(p); c.refs.piston=p;
+    const rod=new THREE.Group();
+    const big=new THREE.Mesh(bigG,M.rod); big.position.y=-L/2; rod.add(big);
+    const small=new THREE.Mesh(smallG,M.rod); small.position.y=L/2; rod.add(small);
+    rod.add(new THREE.Mesh(shaftG,M.rod)); rod.add(new THREE.Mesh(webG,M.rod));
+    rodsG.add(rod); c.refs.rod=rod;
+  });
+  pistonsG.traverse(o=>{if(o.isMesh)o.castShadow=true;});
+  rodsG.traverse(o=>{if(o.isMesh)o.castShadow=true;});
+}
+
+/* ----------------------------- CAMSHAFT + VALVE TRAIN ----------------------------- */
+const cam=new THREE.Group(); cam.position.set(0,CAMY,0); engine.add(cam); vis.vt.push(cam);
+{
+  const shaft=new THREE.Mesh(new THREE.CylinderGeometry(0.09,0.09,6.1,18).rotateX(Math.PI/2),M.cam);
+  shaft.position.z=-0.05; cam.add(shaft);
+  const discG=new THREE.CylinderGeometry(0.13,0.13,0.12,20); discG.rotateX(Math.PI/2);
+  const noseG=new THREE.CylinderGeometry(0.06,0.045,0.12,14); noseG.rotateX(Math.PI/2);
+  cyls.forEach(c=>{
+    // lobe orientation so nose points at the lifter (+y) at max lift
+    const bInt=(-135-c.fire/2)*DEG, bExh=(142.5-c.fire/2)*DEG;
+    [['i',c.zi-0.30,bInt],['e',c.zi+0.30,bExh]].forEach(([k,z,b])=>{
+      const lg=new THREE.Group(); lg.position.z=z; lg.rotation.z=b;
+      const d=new THREE.Mesh(discG,M.cam); lg.add(d);
+      const nz=new THREE.Mesh(noseG,M.cam); nz.position.x=0.145; lg.add(nz);
+      cam.add(lg);
+      c['lobe'+k]=lg;
+    });
+  });
+}
+const vtG=new THREE.Group(); engine.add(vtG); vis.vt.push(vtG);
+{
+  const lifterG=new THREE.CylinderGeometry(0.11,0.11,0.24,16);
+  const pushG=new THREE.CylinderGeometry(0.035,0.035,1,10); pushG.translate(0,0.5,0); // base at origin
+  const stemG=new THREE.CylinderGeometry(0.035,0.035,0.74,10); stemG.translate(0,0.37,0);
+  const vheadG=new THREE.CylinderGeometry(0.185,0.155,0.05,20);
+  const tipG=new THREE.CylinderGeometry(0.055,0.055,0.05,10);
+  const plugG=new THREE.CylinderGeometry(0.045,0.045,0.3,8);
+  cyls.forEach(c=>{
+    c.refs.valves={}; c.refs.springs={}; c.refs.rockers={}; c.refs.pushrods={}; c.refs.lifters={};
+    [['i',c.zi-0.30],['e',c.zi+0.30]].forEach(([k,zv])=>{
+      const V0=c.a.clone().multiplyScalar(2.55).addScaledVector(c.n,E); V0.z=zv;
+      // valve
+      const v=new THREE.Group(); v.position.copy(V0); v.quaternion.setFromUnitVectors(UP,c.a);
+      v.add(new THREE.Mesh(stemG,M.valve));
+      const vh=new THREE.Mesh(vheadG,M.valve); vh.position.y=0.0; v.add(vh);
+      const tip=new THREE.Mesh(tipG,M.valve); tip.position.y=0.74; v.add(tip);
+      vtG.add(v); c.refs.valves[k]=v; c['V0'+k]=V0;
+      // spring
+      const s=new THREE.Mesh(springGeo,M.spring);
+      const sb=c.a.clone().multiplyScalar(2.85).addScaledVector(c.n,E); sb.z=zv;
+      s.position.copy(sb); s.quaternion.setFromUnitVectors(UP,c.a);
+      vtG.add(s); c.refs.springs[k]=s;
+      // lifter
+      const lf=new THREE.Mesh(lifterG,M.crank); lf.position.set(0,CAMY+0.37,zv);
+      vtG.add(lf); c.refs.lifters[k]=lf;
+      // pushrod (unit rod, scaled each frame)
+      const pr=new THREE.Mesh(pushG,M.crank); vtG.add(pr); c.refs.pushrods[k]=pr;
+      // rocker: pivot group with two arms + shaft
+      const P0=c.a.clone().multiplyScalar(3.06).addScaledVector(c.n,-0.52); P0.z=zv;
+      const T0=c.a.clone().multiplyScalar(2.90).addScaledVector(c.n,-0.78); T0.z=zv;
+      const d1=c.a.clone().multiplyScalar(2.55+0.72-3.06).addScaledVector(c.n,E+0.52); // pivot->valve tip
+      const d2=T0.clone().sub(P0);
+      const piv=new THREE.Group(); piv.position.copy(P0); vtG.add(piv);
+      const arm1=new THREE.Mesh(new THREE.BoxGeometry(0.09,d1.length(),0.12),M.rod);
+      arm1.quaternion.setFromUnitVectors(UP,_d.copy(d1).normalize());
+      arm1.position.copy(_b.copy(d1).multiplyScalar(0.5)); piv.add(arm1);
+      const arm2=new THREE.Mesh(new THREE.BoxGeometry(0.08,d2.length(),0.1),M.rod);
+      arm2.quaternion.setFromUnitVectors(UP,_d.copy(d2).normalize());
+      arm2.position.copy(_b.copy(d2).multiplyScalar(0.5)); piv.add(arm2);
+      const sh=new THREE.Mesh(new THREE.CylinderGeometry(0.05,0.05,0.4,10).rotateX(Math.PI/2),M.alu);
+      vtG.add(sh); sh.position.copy(P0);
+      c.refs.rockers[k]=piv;
+      c['P0'+k]=P0; c['d2'+k]={x:d2.x,y:d2.y};
+      // spark plug
+      const pl=new THREE.Mesh(plugG,M.plug);
+      pl.quaternion.setFromUnitVectors(UP,c.a);
+      const pp=c.a.clone().multiplyScalar(3.2).addScaledVector(c.n,E*0.2); pp.z=c.zi+0.0;
+      pl.position.copy(pp); vtG.add(pl);
+    });
+  });
+}
+
+/* ----------------------------- CYLINDER HEADS + COVERS ----------------------------- */
+for(const bank of['L','R']){
+  const w=wrapExp(bank==='L'?[-1.1,1.1,0]:[1.1,1.1,0]);
+  const rot=bank==='L'?Math.PI/4:-Math.PI/4;
+  const a=bank==='L'?new THREE.Vector3(-Math.SQRT1_2,Math.SQRT1_2,0):new THREE.Vector3(Math.SQRT1_2,Math.SQRT1_2,0);
+  const n=bank==='L'?new THREE.Vector3(-Math.SQRT1_2,-Math.SQRT1_2,0):new THREE.Vector3(Math.SQRT1_2,-Math.SQRT1_2,0);
+  const h=box(1.35,0.55,5.6,M.head); h.rotation.z=rot;
+  h.position.copy(a.clone().multiplyScalar(2.95).addScaledVector(n,0.12)); w.add(h);
+  const cv=box(1.2,0.24,5.5,M.cover); cv.rotation.z=rot;
+  cv.position.copy(a.clone().multiplyScalar(3.42).addScaledVector(n,0.12)); w.add(cv);
+  const cap=new THREE.Mesh(new THREE.CylinderGeometry(0.14,0.14,0.12,14),M.alu);
+  cap.position.copy(a.clone().multiplyScalar(3.56).addScaledVector(n,0.12)); cap.position.z=-1.6; w.add(cap);
+  const boltItems=ringItems(6,0.35,cap.position.clone()); boltItems.forEach(b=>b.q.identity()); w.add(
+    instanced(new THREE.CylinderGeometry(0.04,0.04,0.06,6),M.alu,boltItems));
+  // head bolts along deck
+  const hb=[];for(let s=0;s<8;s++){hb.push({p:new THREE.Vector3().copy(a).multiplyScalar(3.24).addScaledVector(n,(s%2?0.45:-0.45))});hb[hb.length-1].p.z=-2.4+s*0.686;}
+  w.add(instanced(new THREE.CylinderGeometry(0.05,0.05,0.1,6),M.alu,
+    hb.map(b=>({p:b.p,q:new THREE.Quaternion().setFromUnitVectors(UP,a)}))));
+  if(bank==='L'){ vis.headL=w; c2bank(w,'L'); } else { vis.headR=w; c2bank(w,'R'); }
+}
+function c2bank(w,bank){
+  cyls.filter(c=>c.bank===bank).forEach(c=>{
+    // move this cylinder's head-mounted parts into the explode wrapper
+    ['i','e'].forEach(k=>{
+      vtG.remove(c.refs.valves[k]); w.add(c.refs.valves[k]);
+      vtG.remove(c.refs.springs[k]); w.add(c.refs.springs[k]);
+      vtG.remove(c.refs.rockers[k]); w.add(c.refs.rockers[k]);
+    });
+  });
+}
+function wrapExp(dir){const g=new THREE.Group();engine.add(g);explodeParts.push({obj:g,dir:new THREE.Vector3(...dir)});return g;}
+
+/* ----------------------------- INTAKE ----------------------------- */
+const intakeG=wrapExp([0,1.4,0]); vis.intake.push(intakeG);
+{
+  const pl=new THREE.Mesh(new THREE.CylinderGeometry(0.44,0.44,4.9,22).rotateX(Math.PI/2),M.intake);
+  pl.position.set(0,3.45,0); intakeG.add(pl);
+  intakeG.add(new THREE.Mesh(new THREE.SphereGeometry(0.44,20,14),M.intake)).position.set(0,3.45,-2.45);
+  const tb=new THREE.Mesh(new THREE.CylinderGeometry(0.2,0.2,0.4,16).rotateX(Math.PI/2),M.dark);
+  tb.position.set(0,3.45,-2.8); intakeG.add(tb);
+  const fl=new THREE.Mesh(new THREE.CylinderGeometry(0.27,0.27,0.06,16).rotateX(Math.PI/2),M.alu);
+  fl.position.set(0,3.45,-2.62); intakeG.add(fl);
+  cyls.forEach(c=>{
+    const s=c.bank==='L'?-1:1;
+    const zi=c.zi;
+    const pts=[new THREE.Vector3(s*0.34,3.42,zi),
+               new THREE.Vector3(s*1.0,3.35,zi),
+               new THREE.Vector3(s*1.55,2.95,zi),
+               c.a.clone().multiplyScalar(2.98).addScaledVector(c.n,-0.6).setZ(zi)];
+    const t=tubeOf(pts,0.12,M.intake,40); intakeG.add(t);
+    const port=new THREE.Mesh(new THREE.CylinderGeometry(0.16,0.16,0.1,14),M.alu);
+    port.position.copy(pts[3]); port.quaternion.setFromUnitVectors(UP,c.a); intakeG.add(port);
+  });
+  intakeG.traverse(o=>{if(o.isMesh)o.castShadow=true;});
+}
+
+/* ----------------------------- EXHAUST HEADERS ----------------------------- */
+const exhL=wrapExp([-1.0,-0.9,0]), exhR=wrapExp([1.0,-0.9,0]);
+vis.exhaust.push(exhL,exhR);
+{
+  const exits=[];
+  cyls.forEach(c=>{
+    const s=c.bank==='L'?-1:1;
+    const start=c.a.clone().multiplyScalar(2.9).addScaledVector(c.n,0.72).setZ(c.zi+0.30);
+    const pts=[start.clone(),
+      start.clone().addScaledVector(c.n,0.45).addScaledVector(c.a,-0.5),
+      new THREE.Vector3(s*2.95,0.3,c.zi*0.55),
+      new THREE.Vector3(s*2.65,-0.9,c.zi*0.3),
+      new THREE.Vector3(s*2.55,-1.5,c.zi*0.1)];
+    (c.bank==='L'?exhL:exhR).add(tubeOf(pts,0.1,M.exh,48));
+    const fl=new THREE.Mesh(new THREE.CylinderGeometry(0.16,0.16,0.08,12),M.solid);
+    fl.position.copy(start); fl.quaternion.setFromUnitVectors(UP,c.n); (c.bank==='L'?exhL:exhR).add(fl);
+    exits.push(new THREE.Vector3(s*2.55,-1.62,c.zi*0.1));
+  });
+  for(const [g,s] of [[exhL,-1],[exhR,1]]){
+    const col=new THREE.Mesh(new THREE.CylinderGeometry(0.3,0.3,2.2,16).rotateX(Math.PI/2),M.exh);
+    col.position.set(s*2.55,-1.62,0); g.add(col);
+    const tail=new THREE.Mesh(new THREE.CylinderGeometry(0.22,0.24,1.6,14).rotateX(Math.PI/2),M.dark);
+    tail.position.set(s*2.55,-1.62,2.0); g.add(tail);
+  }
+  cyls.forEach((c,i)=>c.refs.exit=exits[i]);
+  [exhL,exhR].forEach(g=>g.traverse(o=>{if(o.isMesh)o.castShadow=true;}));
+}
+
+/* ----------------------------- TIMING DRIVE + ACCESSORIES ----------------------------- */
+const timingG=wrapExp([0,0,-1.5]); vis.timing.push(timingG);
+let crankGear,camGear,crankPulley,wpPulley;
+{
+  const gearTeeth=(r,count)=>ringItems(count,0.035,new THREE.Vector3(0,0,0)).map((it,i)=>{
+    const a=i/count*Math.PI*2; it.p.set(r*Math.cos(a),r*Math.sin(a),0);
+    it.q.setFromAxisAngle(new THREE.Vector3(0,0,1),a); return it;});
+  const mkGear=(r,teeth)=>{
+    const g=new THREE.Group();
+    g.add(new THREE.Mesh(new THREE.CylinderGeometry(r,r,0.1,28).rotateX(Math.PI/2),M.crank));
+    const t=instanced(new THREE.BoxGeometry(0.07,0.09,0.09),M.crank,gearTeeth(r,teeth)); g.add(t);
+    return g;};
+  crankGear=mkGear(0.275,16); crankGear.position.set(0,0,-3.12); timingG.add(crankGear);
+  camGear=mkGear(0.55,32); camGear.position.set(0,CAMY,-3.12); timingG.add(camGear);
+  timingG.add(beltMesh(new THREE.Vector2(0,0),0.30,new THREE.Vector2(0,CAMY),0.58,-3.12,M.dark,0.045));
+  // front cover hint + crank pulley + accessory drive
+  crankPulley=new THREE.Group(); crankPulley.position.set(0,0,-3.5);
+  crankPulley.add(new THREE.Mesh(new THREE.CylinderGeometry(0.42,0.42,0.16,26).rotateX(Math.PI/2),M.dark));
+  [-0.045,0,0.045].forEach(z=>{const gr=new THREE.Mesh(new THREE.TorusGeometry(0.42,0.018,8,30),M.ring);gr.position.z=z;crankPulley.add(gr);});
+  engine.add(crankPulley); vis.timing.push(crankPulley);
+  wpPulley=new THREE.Group(); wpPulley.position.set(1.15,1.7,-3.55);
+  wpPulley.add(new THREE.Mesh(new THREE.CylinderGeometry(0.3,0.3,0.14,22).rotateX(Math.PI/2),M.alu));
+  engine.add(wpPulley); vis.timing.push(wpPulley);
+  engine.add(beltMesh(new THREE.Vector2(0,0),0.44,new THREE.Vector2(1.15,1.7),0.32,-3.52,M.dark,0.035));
+  engine.add(box(0.25,0.9,0.25,M.solid,1.15,2.15,-3.6)); // pump bracket
+}
+
+/* ----------------------------- FLYWHEEL ----------------------------- */
+const flywheel=new THREE.Group(); flywheel.position.z=3.1; engine.add(flywheel); vis.crank.push(flywheel);
+{
+  flywheel.add(new THREE.Mesh(new THREE.CylinderGeometry(1.28,1.28,0.16,48).rotateX(Math.PI/2),M.fly));
+  flywheel.add(new THREE.Mesh(new THREE.CylinderGeometry(1.0,1.0,0.06,40).rotateX(Math.PI/2),
+    new THREE.MeshStandardMaterial({color:0x8d949c,metalness:1,roughness:.18})));
+  flywheel.add(instanced(new THREE.BoxGeometry(0.07,0.1,0.14),M.crank,
+    ringItems(56,1.32,new THREE.Vector3(0,0,0)).map((it,i)=>{const a=i/56*Math.PI*2;
+      it.p.set(1.32*Math.cos(a),1.32*Math.sin(a),0);it.q.setFromAxisAngle(new THREE.Vector3(0,0,1),a);return it;})));
+  flywheel.add(instanced(new THREE.CylinderGeometry(0.05,0.05,0.1,6),M.alu,
+    ringItems(8,0.5,new THREE.Vector3(0,0,0.11)).map(b=>{b.q.setFromAxisAngle(new THREE.Vector3(1,0,0),Math.PI/2);return b;})));
+  const hub=new THREE.Mesh(new THREE.CylinderGeometry(0.3,0.3,0.24,20).rotateX(Math.PI/2),M.crank);
+  hub.position.z=0.05; flywheel.add(hub);
+  flywheel.traverse(o=>{if(o.isMesh)o.castShadow=true;});
+}
+
+/* ----------------------------- COMBUSTION FLASHES ----------------------------- */
+const flashMat=new THREE.MeshBasicMaterial({color:0xff8830,transparent:true,opacity:0,
+  blending:THREE.AdditiveBlending,depthWrite:false});
+cyls.forEach(c=>{
+  const m=new THREE.Mesh(new THREE.SphereGeometry(0.3,14,10),flashMat.clone());
+  m.position.copy(c.a.clone().multiplyScalar(2.4).addScaledVector(c.n,E)); m.position.z=c.zi;
+  engine.add(m); c.refs.flash=m;
+});
+
+/* ----------------------------- EXHAUST PARTICLES ----------------------------- */
+const PN=240;
+const pPos=new Float32Array(PN*3).fill(-999), pDat=new Array(PN).fill(0).map(()=>({v:new THREE.Vector3(),life:0}));
+const pGeo=new THREE.BufferGeometry(); pGeo.setAttribute('position',new THREE.BufferAttribute(pPos,3));
+const points=new THREE.Points(pGeo,new THREE.PointsMaterial({color:0x8b8f94,size:0.16,transparent:true,opacity:0.32,depthWrite:false}));
+scene.add(points);
+let pCur=0;
+function spawnP(pos,rate){
+  const d=pDat[pCur]; d.life=1.2+Math.random()*0.8;
+  d.v.set((Math.random()-0.5)*0.5,-1.2-Math.random(),(Math.random()-0.5)*0.5);
+  pPos[pCur*3]=pos.x+(Math.random()-0.5)*0.1;
+  pPos[pCur*3+1]=pos.y; pPos[pCur*3+2]=pos.z+(Math.random()-0.5)*0.1;
+  pCur=(pCur+1)%PN;
+}
+
+/* ============================== SIMULATION STATE ============================== */
+let theta=0, rpm=700, paused=false, timeScale=1, manual=false, selected=0;
+
+function liftBump(phi,open,close,max){ // smooth sin^2 lift with wrap past 720
+  let x;
+  if(close>720){ x = phi>=open ? (phi-open)/(close-open) : (phi+720-open)/(close-open); }
+  else x=(phi-open)/(close-open);
+  if(x<0||x>1)return 0;
+  const s=Math.sin(Math.PI*x); return max*s*s;
+}
+const strokeName=phi=>phi<180?'POWER':phi<360?'COMPRESSION':phi<540?'INTAKE':'EXHAUST';
+
+/* ============================== PER-FRAME ENGINE UPDATE ============================== */
+function update(dt){
+  const thetaDeg=theta/DEG;
+  crank.rotation.z=theta;
+  cam.rotation.z=theta/2;
+  crankGear.rotation.z=theta; camGear.rotation.z=theta/2;
+  flywheel.rotation.z=theta;
+  crankPulley.rotation.z=theta; wpPulley.rotation.z=theta*2.3;
+
+  for(const c of cyls){
+    const phi=mod(thetaDeg-c.fire,720);
+    // --- slider-crank in bank basis ---
+    const psi=(thetaDeg-c.fire)*DEG+c.aAng;               // journal world angle
+    const Jx=R*Math.cos(psi), Jy=R*Math.sin(psi);
+    const Ja=Jx*c.ax+Jy*c.ay, Jn=Jx*c.nx+Jy*c.ny;
+    const t=Ja+Math.sqrt(Math.max(0,L*L-(E-Jn)*(E-Jn))); // guard sqrt
+    _J.set(Jx,Jy,c.zi);
+    _W.set(c.ax*t+c.nx*E, c.ay*t+c.ny*E, c.zi);
+    c.refs.piston.position.copy(_W);
+    c.refs.rod.position.addVectors(_J,_W).multiplyScalar(0.5);
+    _d.subVectors(_W,_J);
+    if(_d.lengthSq()>1e-8){_d.normalize();c.refs.rod.quaternion.setFromUnitVectors(UP,_d);}
+    // --- valve events (intake 340-560, exhaust 500-730) ---
+    const li=liftBump(phi,340,560,LIFT), le=liftBump(phi,500,730,LIFT);
+    [['i',li],['e',le]].forEach(([k,lf])=>{
+      const v=c.refs.valves[k];
+      v.position.copy(c['V0'+k]).addScaledVector(c.a,-lf);
+      c.refs.springs[k].scale.y=Math.max(0.2,(0.34-lf)/0.34);
+      c.refs.lifters[k].position.y=CAMY+0.37+lf;
+      const rho=-lf/0.71;
+      c.refs.rockers[k].rotation.z=rho;
+      const d2=c['d2'+k],cs=Math.cos(rho),sn=Math.sin(rho);
+      const P0=c['P0'+k];
+      _t.set(P0.x+d2.x*cs-d2.y*sn, P0.y+d2.x*sn+d2.y*cs, c.zi+(k==='i'?-0.30:0.30));
+      _b.set(0,CAMY+0.49+lf,_t.z);
+      const pr=c.refs.pushrods[k];
+      pr.position.copy(_b);
+      _d.subVectors(_t,_b);
+      const len=Math.max(0.05,_d.length());
+      pr.scale.y=len;
+      if(_d.lengthSq()>1e-8){_d.normalize();pr.quaternion.setFromUnitVectors(UP,_d);}
+    });
+    // --- combustion (power stroke start, derived from 720 cycle) ---
+    const f=c.refs.flash;
+    f.material.opacity = phi<80 ? Math.pow(1-phi/80,1.6)*0.95 : 0;
+    f.scale.setScalar(1+ (phi<80? (1-phi/80)*0.5:0));
+    // --- exhaust flow particles ---
+    if(phi>545&&phi<620&&rpm>60&&Math.random()<dt*rpm/220) spawnP(c.refs.exit);
+  }
+  // particles
+  for(let i=0;i<PN;i++){const d=pDat[i];
+    if(d.life>0){d.life-=dt;
+      pPos[i*3]+=d.v.x*dt; pPos[i*3+1]+=d.v.y*dt; pPos[i*3+2]+=d.v.z*dt;
+      d.v.y-=0.6*dt;
+      if(d.life<=0)pPos[i*3+1]=-999;}}
+  pGeo.attributes.position.needsUpdate=true;
+  // inspection readout
+  if(selected){
+    const c=cyls[selected-1], phi=mod(thetaDeg-c.fire,720);
+    const disp=mod(phi+360,720);
+    document.getElementById('cylinfo').innerHTML=
+      `<b>Cyl ${c.id}</b> (${c.bank} bank, throw ${c.station+1})<br>`+
+      `stroke: <b>${strokeName(phi)}</b> · cycle ${disp.toFixed(0)}°/720°<br>`+
+      `fires at crank ${c.fire}° · pin phase ${(c.aAng/DEG-c.fire+360)%360}°`;
+    if(manual)document.getElementById('scrub').value=mod(thetaDeg,720);
+  }
+}
+
+/* ============================== UI WIRING ============================== */
+const $=id=>document.getElementById(id);
+$('rpm').addEventListener('input',e=>{rpm=+e.target.value;$('rpmv').textContent=rpm;
+  document.querySelectorAll('[data-rpm]').forEach(b=>b.classList.toggle('on',+b.dataset.rpm===rpm));});
+document.querySelectorAll('[data-rpm]').forEach(b=>b.addEventListener('click',()=>{
+  rpm=+b.dataset.rpm;$('rpm').value=rpm;$('rpmv').textContent=rpm;
+  document.querySelectorAll('[data-rpm]').forEach(x=>x.classList.toggle('on',x===b));}));
+$('pause').addEventListener('click',()=>{paused=!paused;$('pause').textContent=paused?'RESUME':'PAUSE';$('pause').classList.toggle('on',paused);});
+document.querySelectorAll('[data-ts]').forEach(b=>b.addEventListener('click',()=>{
+  timeScale=+b.dataset.ts;document.querySelectorAll('[data-ts]').forEach(x=>x.classList.toggle('on',x===b));}));
+$('manual').addEventListener('change',e=>{manual=e.target.checked;});
+$('scrub').addEventListener('input',e=>{if(manual)theta=(+e.target.value)*DEG;});
+$('expl').addEventListener('input',e=>{
+  const f=+e.target.value*1.5;
+  explodeParts.forEach(p=>p.obj.position.copy(p.dir).multiplyScalar(f));});
+document.querySelectorAll('#vis input').forEach(cb=>cb.addEventListener('change',()=>{
+  const list=vis[cb.dataset.v];const on=cb.checked;
+  if(cb.dataset.v==='block'){blockG.visible=on;}
+  else list.forEach(o=>o.visible=on);}));
+const camP={hero:{p:[7.4,3.8,-6.6],t:[0,0.9,0]},front:{p:[0,1.6,-11],t:[0,1,0]},
+  side:{p:[11,1.6,0],t:[0,0.9,0]},top:{p:[0,12,0.01],t:[0,0,0]},
+  internal:{p:[2.3,0.4,-2.4],t:[0,0.5,0.6]}};
+document.querySelectorAll('[data-cam]').forEach(b=>b.addEventListener('click',()=>{
+  const c=camP[b.dataset.cam];camera.position.set(...c.p);controls.target.set(...c.t);
+  document.querySelectorAll('[data-cam]').forEach(x=>x.classList.toggle('on',x===b));}));
+const cylbtns=$('cylbtns');
+for(let i=1;i<=8;i++){const b=document.createElement('button');b.textContent=i;
+  b.addEventListener('click',()=>selectCyl(selected===i?0:i));cylbtns.appendChild(b);}
+function selectCyl(k){
+  selected=k;
+  cyls.forEach(c=>{ // restore materials
+    c.refs.piston.traverse(m=>{if(m.isMesh&&m.userData.hi){m.material=m.userData.orig;m.userData.hi=false;}});
+    c.refs.rod.traverse(m=>{if(m.isMesh&&m.userData.hi){m.material=m.userData.orig;m.userData.hi=false;}});
+    if(c.refs.liner.material===hlLiner)c.refs.liner.material=M.liner;
+  });
+  [...cylbtns.children].forEach((b,i)=>b.classList.toggle('on',i+1===k));
+  if(k){const c=cyls[k-1];
+    c.refs.piston.traverse(m=>{if(m.isMesh){m.userData.orig=m.material;m.material=hlPiston;m.userData.hi=true;}});
+    c.refs.rod.traverse(m=>{if(m.isMesh){m.userData.orig=m.material;m.material=hlRod;m.userData.hi=true;}});
+    c.refs.liner.material=hlLiner;
+  } else $('cylinfo').textContent='Select a cylinder (1–8)';
+}
+
+/* ============================== MAIN LOOP ============================== */
+const clock=new THREE.Clock();
+function tick(){
+  requestAnimationFrame(tick);
+  const dt=Math.min(clock.getDelta(),0.05);
+  if(!paused&&!manual&&rpm>0) theta+=rpm/60*2*Math.PI*dt*timeScale;
+  update(dt);
+  controls.update();
+  renderer.render(scene,camera);
+}
+addEventListener('resize',()=>{
+  camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth,innerHeight);});
+update(0);
+tick();
+</script>
+</body>
+</html>
