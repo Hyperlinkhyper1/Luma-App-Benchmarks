@@ -377,12 +377,16 @@ function standardMat(color) {
 // We'll keep a voxel palette (material key names) and corresponding InstancedMesh per material color variant
 // We create a system that collects voxels on build, and at end of build uploads all buffer data and calls compute instance matrices/colors
 
+const _voxelMatrix = new THREE.Matrix4();
+const _voxelColor = new THREE.Color();
 class VoxelMeshGroup {
   constructor(material, maxCount) {
     this.material = material;
     this.geometry = voxelGeometry;
-    this.maxCount = maxCount || 200000; // safety cap
+    this.maxCount = maxCount || 24000; // safety cap (small: avoids huge pre-allocations)
     this.mesh = new THREE.InstancedMesh(this.geometry, this.material, this.maxCount);
+    this.mesh.count = 0;
+    this.mesh.frustumCulled = false;
     this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     this.mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(this.maxCount * 3), 3);
     this.count = 0;
@@ -391,14 +395,14 @@ class VoxelMeshGroup {
   addVoxel(position, color, ao=1.0) {
     if(this.count >= this.maxCount) return;
     const idx = this.count;
-    const matrix = new THREE.Matrix4();
-    matrix.setPosition(position.x, position.y, position.z);
-    this.mesh.setMatrixAt(idx, matrix);
+    _voxelMatrix.identity();
+    _voxelMatrix.setPosition(position.x, position.y, position.z);
+    this.mesh.setMatrixAt(idx, _voxelMatrix);
 
-    const c = color.clone();
+    _voxelColor.copy(color);
     // apply AO (ambient occlusion) darkening on color
-    c.multiplyScalar(ao * 1.0);
-    this.mesh.instanceColor.setXYZ(idx, c.r, c.g, c.b);
+    _voxelColor.multiplyScalar(ao * 1.0);
+    this.mesh.instanceColor.setXYZ(idx, _voxelColor.r, _voxelColor.g, _voxelColor.b);
 
     this.count++;
   }
@@ -421,7 +425,7 @@ const voxelGroups = new Map();
 function getVoxelGroup(matKey, color) {
   if(voxelGroups.has(matKey)) return voxelGroups.get(matKey);
   const mat = standardMat(color);
-  const group = new VoxelMeshGroup(mat, 300000);
+  const group = new VoxelMeshGroup(mat, 24000);
   voxelGroups.set(matKey, group);
   return group;
 }
@@ -457,7 +461,7 @@ const globalVoxelGrid = new Set();
 // Clouds beneath island: 3 layers of large rounded puffs
 
 const cloudPuffs = [];
-const cloudAmount = 4500; // number of cloud puffs
+const cloudAmount = 1300; // number of cloud puffs (effective cap is 6000 voxels)
 const cloudInstanced = new VoxelMeshGroup(standardMat(palette.cloud1), 6000);
 const cloudSizeMean = 0.8;
 const cloudHeight = 5;
@@ -557,6 +561,7 @@ function buildKarstPillars() {
           // Random irregularity on edges, keeping shaped stepped look
           const edgeNoise = Math.abs(x) === halfWidth || Math.abs(z) === halfDepth;
           if(edgeNoise && Math.random() < 0.15) continue;
+          if(y < height-1 && !edgeNoise) continue; // interior voxels are hidden
 
           // Voxels near top and edges sometimes missing for natural shape
           if(y > height - 4 && Math.random() < 0.12) continue;
@@ -641,7 +646,7 @@ function addIslandVoxel(x,y,z,color,ao=1) {
   group.addVoxel(new THREE.Vector3(x,y,z), color, ao);
 }
 
-function createLayeredStrataLayer(xStart, zStart, widthVox, depthVox, yBaseVox, yHeightVox, color1, color2) {
+function createLayeredStrataLayer(xStart, zStart, widthVox, depthVox, yBaseVox, yHeightVox, color1, color2, isTopLayer) {
   // creates layered horizontal strata of rock voxels with some noise
   // alternates colors roughly per level, with ledges and irregular patches
   const layers = yHeightVox;
@@ -650,6 +655,7 @@ function createLayeredStrataLayer(xStart, zStart, widthVox, depthVox, yBaseVox, 
     for(let x=0; x < widthVox; x++) {
       for(let z=0; z < depthVox; z++) {
         if(Math.random() < 0.07) continue; // small holes
+        if(!isTopLayer && x>7 && x<widthVox-8 && z>7 && z<depthVox-8) continue; // hidden interior under layers above
 
         // ledge effect by raising some 'overhang' voxels on edges randomly every few layers
         const edgeX = (x === 0 || x === widthVox-1);
@@ -698,7 +704,8 @@ for(let l=0; l< layersCount; l++) {
     layerYBase,
     1,
     palette.stone1,
-    palette.stone2
+    palette.stone2,
+    l === layersCount-1
   );
 }
 
@@ -1295,6 +1302,7 @@ const particleMaterial = new THREE.MeshStandardMaterial({color: palette.sakura1,
 const particleMesh = new THREE.InstancedMesh(particleGeometry, particleMaterial, particleCount);
 particleMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
 scene.add(particleMesh);
+const _particleMatrix = new THREE.Matrix4();
 
 const particles = new Array(particleCount).fill(0).map(() => {
   return {
@@ -1736,21 +1744,9 @@ function animate(time=0) {
   // Animate doors
   animateDoors(delta);
 
-  // Animate clouds drifting - move cloud instance matrices slowly on xz plane with smooth cycle
-  if(cloudInstanced.count) {
-    const count = cloudInstanced.count;
-    for(let i=0; i< count; i++){
-      let matrix = new THREE.Matrix4();
-      cloudInstanced.mesh.getMatrixAt(i, matrix);
-      const pos = new THREE.Vector3();
-      pos.setFromMatrixPosition(matrix);
-      pos.x += cloudDriftSpeed * delta * 60;
-      if(pos.x > 90) pos.x = -90;
-      matrix.setPosition(pos);
-      cloudInstanced.mesh.setMatrixAt(i, matrix);
-    }
-    cloudInstanced.mesh.instanceMatrix.needsUpdate = true;
-  }
+  // Animate clouds drifting: move whole cloud mesh gently (avoids rewriting thousands of instances per frame)
+  cloudInstanced.mesh.position.x = Math.sin(time * 0.00005) * 4;
+  cloudInstanced.mesh.position.z = Math.cos(time * 0.00003) * 2;
 
   // Animate falling petals/ leaves/ snow particles
   for(let i=0; i < particleCount; i++){
@@ -1763,9 +1759,8 @@ function animate(time=0) {
       p.position.z = (Math.random()-0.5)*70;
       p.velocity.y = -0.03 - Math.random()*0.03;
     }
-    let matrix = new THREE.Matrix4();
-    matrix.makeTranslation(p.position.x, p.position.y, p.position.z);
-    particleMesh.setMatrixAt(i, matrix);
+    _particleMatrix.makeTranslation(p.position.x, p.position.y, p.position.z);
+    particleMesh.setMatrixAt(i, _particleMatrix);
   }
   particleMesh.instanceMatrix.needsUpdate = true;
 
@@ -1793,8 +1788,7 @@ function animate(time=0) {
 
   statsReadout.textContent = `${(voxelCount/1000).toFixed(0)}k voxels | ${fps} FPS`;
 
-  window.__VOXEL__.voxelCount = voxelCount;
-  window.__VOXEL__.fps = fps;
+
 
   renderer.render(scene, camera);
   requestAnimationFrame(animate);
