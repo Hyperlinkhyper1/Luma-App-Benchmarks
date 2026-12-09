@@ -164,11 +164,12 @@ const state = {
 };
 
 // Scenes
-let renderer, composer, activeCamera, controls;
+let renderer, composer, renderPass, activeCamera, controls;
 let localScene, galaxyScene, warpScene;
 let ship, galaxy, blackHole, nebula, starSystem1, starSystem2;
 let minimapCamera, minimapRenderer;
 let clock = new THREE.Clock();
+let frameCount = 0;
 let journeyTime = 0;
 const JOURNEY_DURATION = 150; // seconds
 
@@ -278,7 +279,7 @@ function createSpaceship() {
         new THREE.SphereGeometry(1.2, 32, 16, 0, Math.PI * 2, 0, Math.PI/2),
         new THREE.MeshPhysicalMaterial({ 
             color: 0x88ccff, 
-            transmission: 0.9, 
+            transmission: 0, 
             opacity: 0.3, 
             transparent: true,
             roughness: 0,
@@ -367,7 +368,7 @@ function createSpaceship() {
 
 // Galaxy Generation with Custom Shader
 function createGalaxy() {
-    const starCount = 200000;
+    const starCount = 60000;
     const geometry = new THREE.BufferGeometry();
     const positions = new Float32Array(starCount * 3);
     const colors = new Float32Array(starCount * 3);
@@ -453,11 +454,10 @@ function createGalaxy() {
     // Custom shader with logarithmic depth and differential rotation
     const material = new THREE.ShaderMaterial({
         uniforms: {
-            time: { value: 0 },
-            viewMatrix: { value: new THREE.Matrix4() },
-            projectionMatrix: { value: new THREE.Matrix4() }
+            time: { value: 0 }
         },
         vertexShader: `
+            uniform float time;
             attribute float size;
             attribute float type;
             varying vec3 vColor;
@@ -481,11 +481,8 @@ function createGalaxy() {
                 vec4 mvPosition = modelViewMatrix * vec4(rotatedPos, 1.0);
                 vDist = -mvPosition.z;
                 
-                gl_PointSize = size * (300.0 / -mvPosition.z);
+                gl_PointSize = clamp(size * (300.0 / max(1.0, -mvPosition.z)), 1.0, 32.0);
                 gl_Position = projectionMatrix * mvPosition;
-                
-                // Log depth buffer approximation
-                gl_Position.z = log2(max(1e-6, gl_Position.w + 1.0)) * (1.0 / log2(1e6 + 1.0)) * gl_Position.w;
             }
         `,
         fragmentShader: `
@@ -505,6 +502,7 @@ function createGalaxy() {
                 gl_FragColor = vec4(vColor, alpha * fog);
             }
         `,
+        vertexColors: true,
         transparent: true,
         blending: THREE.AdditiveBlending,
         depthWrite: false
@@ -591,7 +589,7 @@ function createBlackHole() {
 // Volumetric Nebula
 function createNebula() {
     const group = new THREE.Group();
-    const particleCount = 100;
+    const particleCount = 25;
     const tex = createProceduralTexture('nebula', 256, 256);
     
     const material = new THREE.SpriteMaterial({
@@ -783,11 +781,10 @@ function init() {
     // Renderer setup
     renderer = new THREE.WebGLRenderer({ 
         antialias: false, 
-        powerPreference: "high-performance",
-        logarithmicDepthBuffer: true 
+        powerPreference: "high-performance" 
     });
     renderer.setSize(window.innerWidth, window.innerHeight);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setPixelRatio(1);
     renderer.autoClear = false;
     document.getElementById('canvas-container').appendChild(renderer.domElement);
     
@@ -801,6 +798,11 @@ function init() {
     
     // Fog for local scene (exponential for smooth fade)
     localScene.fog = new THREE.FogExp2(0x000000, 0.00001);
+    localScene.add(new THREE.AmbientLight(0xffffff, 1.2));
+    const sunLight = new THREE.DirectionalLight(0xfff2dd, 3.0);
+    sunLight.position.set(200, 800, -1000);
+    localScene.add(sunLight);
+    localScene.add(sunLight.target);
     
     // Create content
     ship = createSpaceship();
@@ -824,7 +826,7 @@ function init() {
     warpScene.add(warp.group);
     
     // Cameras
-    activeCamera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1e12);
+    activeCamera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 500000);
     
     // Controls for galaxy map
     controls = new OrbitControls(activeCamera, renderer.domElement);
@@ -853,8 +855,8 @@ function init() {
 }
 
 function setupPostProcessing() {
-    const renderScene = new RenderPass(localScene, activeCamera);
-    composer.addPass(renderScene);
+    renderPass = new RenderPass(localScene, activeCamera);
+    composer.addPass(renderPass);
     
     const bloomPass = new UnrealBloomPass(
         new THREE.Vector2(window.innerWidth, window.innerHeight),
@@ -950,7 +952,12 @@ function updateJourney(delta) {
         ship.position.set(0, 6500 + cruiseHeight, 2000);
         ship.lookAt(0, 6500 + cruiseHeight + 100, 0);
         
+        if (state.cameraMode !== 'cockpit') {
+            activeCamera.position.set(ship.position.x + 28, ship.position.y + 10, ship.position.z + 38);
+            activeCamera.lookAt(ship.position);
+        }
         activeCamera.far = 100000;
+        activeCamera.updateProjectionMatrix();
         
     } else if (state.currentPhase.includes('hyperdrive')) {
         // Warp tunnel mode
@@ -963,9 +970,7 @@ function updateJourney(delta) {
         activeCamera.lookAt(0, 0, 1);
         
         // Activate warp lines
-        warpScene.children[0].children.forEach((child, i) => {
-            if (child.material) child.material.opacity = Math.random() * 0.8;
-        });
+        warpScene.children[0].children[0].material.opacity = 0.8;
         
         // Move galaxy stars for parallax
         galaxy.mesh.position.copy(galacticPos).multiplyScalar(-1);
@@ -976,6 +981,8 @@ function updateJourney(delta) {
         localScene.visible = false;
         warpScene.visible = false;
         
+        activeCamera.far = 500000;
+        activeCamera.updateProjectionMatrix();
         // Camera follows path but offset
         const offset = new THREE.Vector3(0, 500, 2000);
         if (state.cameraMode === 'chase') {
@@ -1046,21 +1053,22 @@ function updateHUD(t) {
 function animate() {
     requestAnimationFrame(animate);
     
+    frameCount++;
     const delta = clock.getDelta();
     updateJourney(delta);
     
     // Render main view
     if (state.currentPhase.includes('hyperdrive')) {
-        renderer.render(warpScene, activeCamera);
+        renderPass.scene = warpScene;
     } else if (galaxyScene.visible) {
-        // Direct render galaxy with bloom
-        composer.render();
+        renderPass.scene = galaxyScene;
     } else {
-        composer.render();
+        renderPass.scene = localScene;
     }
+    composer.render();
     
     // Render minimap (always galaxy view from top)
-    if (minimapRenderer && galaxyScene.visible) {
+    if (minimapRenderer && galaxyScene.visible && frameCount % 15 === 0) {
         minimapRenderer.render(galaxyScene, minimapCamera);
     }
     
@@ -1103,8 +1111,10 @@ function onMinimapClick(event) {
 // UI Functions
 window.setCameraMode = function(mode) {
     state.cameraMode = mode;
-    document.querySelectorAll('.cam-btn').forEach(b => b.classList.remove('active'));
-    event.target.classList.add('active');
+    document.querySelectorAll('.cam-btn').forEach(b => {
+        b.classList.remove('active');
+        if (b.getAttribute('onclick') && b.getAttribute('onclick').includes("'" + mode + "'")) b.classList.add('active');
+    });
     
     controls.enabled = (mode === 'galaxy');
     
