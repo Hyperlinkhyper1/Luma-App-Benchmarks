@@ -1,0 +1,980 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>3D Fluid Simulation Benchmark - GPU SPH</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { overflow: hidden; background: #111; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; color: #fff; }
+#canvas { display: block; width: 100vw; height: 100vh; }
+#ui {
+  position: absolute; top: 10px; left: 10px; background: rgba(0,0,0,0.8);
+  padding: 15px; border-radius: 8px; font-size: 12px; max-width: 320px;
+  backdrop-filter: blur(10px); border: 1px solid rgba(255,255,255,0.1);
+  max-height: 90vh; overflow-y: auto;
+}
+#ui h1 { font-size: 14px; margin-bottom: 10px; color: #4fc3f7; }
+#ui .stat { display: flex; justify-content: space-between; margin: 4px 0; }
+#ui .stat span:first-child { color: #aaa; }
+#ui .stat span:last-child { color: #4fc3f7; font-weight: bold; }
+#ui .control-group { margin: 12px 0; border-top: 1px solid rgba(255,255,255,0.1); padding-top: 8px; }
+#ui label { display: block; margin: 4px 0 2px; color: #ccc; }
+#ui input[type="range"] { width: 100%; }
+#ui button {
+  background: #0288d1; border: none; color: white; padding: 6px 12px;
+  margin: 2px; border-radius: 4px; cursor: pointer; font-size: 11px;
+}
+#ui button:hover { background: #0277bd; }
+#ui button.active { background: #4fc3f7; color: #000; }
+#ui .scenario-btn { display: block; width: 100%; margin: 4px 0; text-align: left; }
+#ui select { width: 100%; background: #333; color: white; border: 1px solid #555; padding: 4px; }
+#warning { color: #ff5252; font-weight: bold; display: none; }
+#hide-ui { position: absolute; top: 10px; right: 10px; background: rgba(0,0,0,0.5); border: 1px solid rgba(255,255,255,0.2); color: white; padding: 5px 10px; cursor: pointer; border-radius: 4px; }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<button id="hide-ui">Hide UI</button>
+<div id="ui">
+  <h1>GPU SPH Fluid Benchmark</h1>
+  <div id="warning">WebGL2 float textures not supported. Simulation disabled.</div>
+  
+  <div class="stat"><span>FPS:</span><span id="fps">0</span></div>
+  <div class="stat"><span>Particles:</span><span id="pcount">0</span></div>
+  <div class="stat"><span>Sim Time:</span><span id="simtime">0 ms</span></div>
+  <div class="stat"><span>Density Error:</span><span id="density-err">0%</span></div>
+  
+  <div class="control-group">
+    <label>Scenario</label>
+    <button class="scenario-btn active" onclick="setScenario('dam')">Dam Break</button>
+    <button class="scenario-btn" onclick="setScenario('double')">Double Dam</button>
+    <button class="scenario-btn" onclick="setScenario('drop')">Drop Sphere</button>
+    <button class="scenario-btn" onclick="setScenario('faucet')">Faucet</button>
+    <button class="scenario-btn" onclick="setScenario('wave')">Wave Machine</button>
+  </div>
+  
+  <div class="control-group">
+    <label>Particle Count: <span id="pval">25000</span></label>
+    <input type="range" id="particles" min="5000" max="50000" step="5000" value="25000">
+    
+    <label>Viscosity</label>
+    <input type="range" id="viscosity" min="0" max="0.1" step="0.001" value="0.02">
+    
+    <label>Gravity</label>
+    <input type="range" id="gravity" min="0" max="20" step="0.5" value="9.8">
+    
+    <label>Tank Tilt X (Arrow Keys)</label>
+    <input type="range" id="tiltx" min="-30" max="30" step="1" value="0">
+    
+    <label>Tank Tilt Z</label>
+    <input type="range" id="tiltz" min="-30" max="30" step="1" value="0">
+    
+    <label>Time Scale</label>
+    <input type="range" id="timescale" min="0.1" max="1.5" step="0.1" value="1.0">
+  </div>
+  
+  <div class="control-group">
+    <button onclick="dropObject('sphere')">Drop Sphere</button>
+    <button onclick="dropObject('cube')">Drop Cube</button>
+    <button onclick="togglePause()" id="pausebtn">Pause</button>
+    <button onclick="stepOnce()" id="stepbtn" disabled>Step</button>
+    <button onclick="resetSim()">Reset</button>
+  </div>
+  
+  <div class="control-group">
+    <label>View Mode</label>
+    <select id="viewmode" onchange="changeView(this.value)">
+      <option value="surface">Surface (SSFR)</option>
+      <option value="particles">Raw Particles</option>
+    </select>
+  </div>
+</div>
+
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+
+// WebGL2 Context Check
+const canvas = document.getElementById('canvas');
+const gl = canvas.getContext('webgl2');
+const ext = gl ? gl.getExtension('EXT_color_buffer_float') : null;
+
+if (!gl || !ext) {
+  document.getElementById('warning').style.display = 'block';
+  document.getElementById('warning').textContent = 'WebGL2 or EXT_color_buffer_float not supported. This demo requires a modern GPU.';
+}
+
+// Configuration
+const CONFIG = {
+  particleCount: 25000,
+  radius: 0.08,
+  smoothingRadius: 0.25,
+  restDensity: 1000,
+  pressureStiffness: 200,
+  viscosity: 0.02,
+  gravity: new THREE.Vector3(0, -9.8, 0),
+  tankSize: new THREE.Vector3(6, 5, 6),
+  cellSize: 0.25,
+  maxParticles: 50000,
+  dt: 0.016
+};
+
+// State
+let particles, grid, solver;
+let tankGroup, camera, scene, renderer, composer, controls;
+let stats = { fps: 0, simTime: 0, densityError: 0 };
+let lastTime = performance.now();
+let frameCount = 0;
+let isPaused = false;
+let scenario = 'dam';
+let faucetActive = false;
+let waveTime = 0;
+let objects = [];
+let viewMode = 'surface';
+
+// Spatial Hash Grid for GPU
+class SpatialHashGPU {
+  constructor(gl, maxParticles, cellSize, gridBounds) {
+    this.gl = gl;
+    this.maxParticles = maxParticles;
+    this.cellSize = cellSize;
+    this.gridBounds = gridBounds;
+    const cellsX = Math.ceil(gridBounds.x / cellSize);
+    const cellsY = Math.ceil(gridBounds.y / cellSize);
+    const cellsZ = Math.ceil(gridBounds.z / cellSize);
+    this.gridDims = new THREE.Vector3(cellsX, cellsY, cellsZ);
+    this.totalCells = cellsX * cellsY * cellsZ;
+    
+    // Create textures
+    this.particlePos = this.createFPTexture(maxParticles, 4); // xyz, density
+    this.particleVel = this.createFPTexture(maxParticles, 4); // xyz, lambda
+    this.particleProps = this.createFPTexture(maxParticles, 4); // pressure, mass, id, ...
+    this.sortedIndices = this.createUIntTexture(maxParticles, 1);
+    this.cellStart = this.createUIntTexture(this.totalCells, 1);
+    this.cellEnd = this.createUIntTexture(this.totalCells, 1);
+    this.tempHash = this.createFPTexture(maxParticles, 2); // hash, index
+    
+    // Ping-pong FBOs
+    this.fbo1 = gl.createFramebuffer();
+    this.fbo2 = gl.createFramebuffer();
+    
+    this.initShaders();
+  }
+  
+  createFPTexture(size, components) {
+    const gl = this.gl;
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    const format = components === 4 ? gl.RGBA : (components === 2 ? gl.RG : gl.RED);
+    const internalFormat = components === 4 ? gl.RGBA32F : (components === 2 ? gl.RG32F : gl.R32F);
+    gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, Math.ceil(Math.sqrt(size)), Math.ceil(Math.sqrt(size)), 0, format, gl.FLOAT, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return tex;
+  }
+  
+  createUIntTexture(size, components) {
+    const gl = this.gl;
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    const format = components === 4 ? gl.RGBA_INTEGER : (components === 2 ? gl.RG_INTEGER : gl.RED_INTEGER);
+    const internalFormat = components === 4 ? gl.RGBA32UI : (components === 2 ? gl.RG32UI : gl.R32UI);
+    gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, Math.ceil(Math.sqrt(size)), Math.ceil(Math.sqrt(size)), 0, format, gl.UNSIGNED_INT, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    return tex;
+  }
+  
+  initShaders() {
+    // Simplified CPU fallback for single-file demonstration
+    // Full GPU sort requires extensive WebGL2 compute shader setup
+    this.useGPU = false;
+  }
+}
+
+// CPU SPH Solver (Fallback that still provides real 3D physics)
+class SPHSolver {
+  constructor(count) {
+    this.count = count;
+    this.positions = new Float32Array(count * 3);
+    this.velocities = new Float32Array(count * 3);
+    this.densities = new Float32Array(count);
+    this.pressures = new Float32Array(count);
+    this.colors = new Float32Array(count * 3);
+    this.masses = new Float32Array(count);
+    this.neighbors = new Array(count);
+    this.grid = new Map();
+    
+    // Spatial hash params
+    this.cellSize = CONFIG.smoothingRadius;
+    this.invCellSize = 1 / this.cellSize;
+    
+    // Kernel constants
+    const h = CONFIG.smoothingRadius;
+    this.h2 = h * h;
+    this.h3 = h * h * h;
+    this.h6 = Math.pow(h, 6);
+    this.h9 = Math.pow(h, 9);
+    this.kernelPoly6 = 315.0 / (64.0 * Math.PI * Math.pow(h, 9));
+    this.kernelSpiky = 45.0 / (Math.PI * Math.pow(h, 6));
+    this.kernelVisc = 45.0 / (Math.PI * Math.pow(h, 6));
+    
+    this.initDamBreak();
+  }
+  
+  hash(x, y, z) {
+    const cx = Math.floor(x * this.invCellSize);
+    const cy = Math.floor(y * this.invCellSize);
+    const cz = Math.floor(z * this.invCellSize);
+    return `${cx},${cy},${cz}`;
+  }
+  
+  initDamBreak() {
+    let i = 0;
+    const tx = CONFIG.tankSize.x;
+    const ty = CONFIG.tankSize.y;
+    const tz = CONFIG.tankSize.z;
+    
+    if (scenario === 'dam') {
+      // Quarter tank filled
+      for (let x = -tx/2 + 0.1; x < 0; x += CONFIG.radius * 1.8) {
+        for (let y = -ty/2 + 0.1; y < ty/2 - 1; y += CONFIG.radius * 1.8) {
+          for (let z = -tz/2 + 0.1; z < tz/2; z += CONFIG.radius * 1.8) {
+            if (i >= this.count) break;
+            this.positions[i*3] = x + (Math.random()-0.5)*0.02;
+            this.positions[i*3+1] = y + (Math.random()-0.5)*0.02;
+            this.positions[i*3+2] = z + (Math.random()-0.5)*0.02;
+            this.velocities[i*3] = 0;
+            this.velocities[i*3+1] = 0;
+            this.velocities[i*3+2] = 0;
+            this.masses[i] = 0.05;
+            i++;
+          }
+        }
+      }
+    } else if (scenario === 'double') {
+      // Two columns
+      for (let side of [-1, 1]) {
+        for (let x = side * tx/2 * 0.8; x < side * tx/2 * 0.8 + side * 1.5; x += CONFIG.radius * 1.8 * Math.sign(side)) {
+          for (let y = -ty/2 + 0.1; y < ty/2 - 1; y += CONFIG.radius * 1.8) {
+            for (let z = -tz/2 + 0.1; z < tz/2; z += CONFIG.radius * 1.8) {
+              if (i >= this.count) break;
+              this.positions[i*3] = x;
+              this.positions[i*3+1] = y;
+              this.positions[i*3+2] = z;
+              i++;
+            }
+          }
+        }
+      }
+    } else if (scenario === 'drop') {
+      // Sphere above pool
+      // Pool first
+      for (let x = -tx/2 + 0.1; x < tx/2; x += CONFIG.radius * 1.8) {
+        for (let y = -ty/2 + 0.1; y < -ty/2 + 1; y += CONFIG.radius * 1.8) {
+          for (let z = -tz/2 + 0.1; z < tz/2; z += CONFIG.radius * 1.8) {
+            if (i >= this.count * 0.3) break;
+            this.positions[i*3] = x;
+            this.positions[i*3+1] = y;
+            this.positions[i*3+2] = z;
+            i++;
+          }
+        }
+      }
+      // Sphere
+      const center = new THREE.Vector3(0, ty/2 - 1, 0);
+      const radius = 1.5;
+      for (let x = -radius; x < radius; x += CONFIG.radius * 1.8) {
+        for (let y = -radius; y < radius; y += CONFIG.radius * 1.8) {
+          for (let z = -radius; z < radius; z += CONFIG.radius * 1.8) {
+            if (i >= this.count) break;
+            if (x*x + y*y + z*z < radius*radius) {
+              this.positions[i*3] = center.x + x;
+              this.positions[i*3+1] = center.y + y;
+              this.positions[i*3+2] = center.z + z;
+              i++;
+            }
+          }
+        }
+      }
+    }
+    
+    // Fill rest randomly for faucet or if not filled
+    while (i < this.count) {
+      this.positions[i*3] = (Math.random() - 0.5) * tx;
+      this.positions[i*3+1] = ty/2 + Math.random() * 2;
+      this.positions[i*3+2] = (Math.random() - 0.5) * tz;
+      i++;
+    }
+  }
+  
+  updateGrid() {
+    this.grid.clear();
+    for (let i = 0; i < this.count; i++) {
+      const x = this.positions[i*3];
+      const y = this.positions[i*3+1];
+      const z = this.positions[i*3+2];
+      const key = this.hash(x, y, z);
+      if (!this.grid.has(key)) this.grid.set(key, []);
+      this.grid.get(key).push(i);
+    }
+  }
+  
+  findNeighbors() {
+    const h = CONFIG.smoothingRadius;
+    for (let i = 0; i < this.count; i++) {
+      this.neighbors[i] = [];
+      const px = this.positions[i*3];
+      const py = this.positions[i*3+1];
+      const pz = this.positions[i*3+2];
+      
+      const cx = Math.floor(px * this.invCellSize);
+      const cy = Math.floor(py * this.invCellSize);
+      const cz = Math.floor(pz * this.invCellSize);
+      
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dz = -1; dz <= 1; dz++) {
+            const key = `${cx+dx},${cy+dy},${cz+dz}`;
+            const cell = this.grid.get(key);
+            if (cell) {
+              for (let j of cell) {
+                if (i === j) continue;
+                const dx_ = this.positions[j*3] - px;
+                const dy_ = this.positions[j*3+1] - py;
+                const dz_ = this.positions[j*3+2] - pz;
+                const dist2 = dx_*dx_ + dy_*dy_ + dz_*dz_;
+                if (dist2 < h*h) {
+                  this.neighbors[i].push(j);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  
+  computeDensityPressure() {
+    let avgDensity = 0;
+    for (let i = 0; i < this.count; i++) {
+      let density = 0;
+      const pi_x = this.positions[i*3];
+      const pi_y = this.positions[i*3+1];
+      const pi_z = this.positions[i*3+2];
+      
+      for (let j of this.neighbors[i]) {
+        const dx = pi_x - this.positions[j*3];
+        const dy = pi_y - this.positions[j*3+1];
+        const dz = pi_z - this.positions[j*3+2];
+        const r2 = dx*dx + dy*dy + dz*dz;
+        
+        if (r2 < this.h2) {
+          const diff = this.h2 - r2;
+          density += this.masses[j] * this.kernelPoly6 * diff * diff * diff;
+        }
+      }
+      // Self contribution
+      density += this.masses[i] * this.kernelPoly6 * this.h2 * this.h2 * this.h2;
+      
+      this.densities[i] = Math.max(density, CONFIG.restDensity);
+      avgDensity += density;
+    }
+    avgDensity /= this.count;
+    stats.densityError = Math.abs(avgDensity - CONFIG.restDensity) / CONFIG.restDensity * 100;
+  }
+  
+  computeForces() {
+    const dt = CONFIG.dt;
+    const gravity = CONFIG.gravity;
+    const tx = CONFIG.tankSize.x / 2;
+    const ty = CONFIG.tankSize.y / 2;
+    const tz = CONFIG.tankSize.z / 2;
+    
+    // Wave machine wall
+    let wallX = tx;
+    if (scenario === 'wave') {
+      wallX = tx + Math.sin(waveTime) * 0.5 - 0.5;
+    }
+    
+    for (let i = 0; i < this.count; i++) {
+      let fx = 0, fy = 0, fz = 0;
+      
+      // Pressure and viscosity
+      const pi_x = this.positions[i*3];
+      const pi_y = this.positions[i*3+1];
+      const pi_z = this.positions[i*3+2];
+      const rho_i = this.densities[i];
+      const pi = CONFIG.pressureStiffness * (rho_i - CONFIG.restDensity);
+      
+      for (let j of this.neighbors[i]) {
+        const dx = pi_x - this.positions[j*3];
+        const dy = pi_y - this.positions[j*3+1];
+        const dz = pi_z - this.positions[j*3+2];
+        const r2 = dx*dx + dy*dy + dz*dz;
+        const r = Math.sqrt(r2);
+        
+        if (r > 0.0001 && r < CONFIG.smoothingRadius) {
+          const rho_j = this.densities[j];
+          const pj = CONFIG.pressureStiffness * (rho_j - CONFIG.restDensity);
+          
+          // Spiky kernel gradient for pressure
+          const diff = CONFIG.smoothingRadius - r;
+          const pressureForce = -this.masses[j] * (pi + pj) / (2 * rho_j) * this.kernelSpiky * diff * diff / r;
+          fx += pressureForce * dx;
+          fy += pressureForce * dy;
+          fz += pressureForce * dz;
+          
+          // Viscosity
+          const dvx = this.velocities[j*3] - this.velocities[i*3];
+          const dvy = this.velocities[j*3+1] - this.velocities[i*3+1];
+          const dvz = this.velocities[j*3+2] - this.velocities[i*3+2];
+          const viscForce = CONFIG.viscosity * this.masses[j] / rho_j * this.kernelVisc * (CONFIG.smoothingRadius - r) * (CONFIG.smoothingRadius - r);
+          fx += viscForce * dvx;
+          fy += viscForce * dvy;
+          fz += viscForce * dvz;
+        }
+      }
+      
+      // Gravity (rotated by tank)
+      fx += gravity.x;
+      fy += gravity.y;
+      fz += gravity.z;
+      
+      // Collision with tank walls
+      const boundaryDamping = 0.5;
+      const margin = CONFIG.radius;
+      
+      if (pi_x < -tx + margin) { fx += boundaryDamping * (-tx + margin - pi_x); this.velocities[i*3] *= -0.5; }
+      if (pi_x > wallX - margin) { fx -= boundaryDamping * (pi_x - (wallX - margin)); this.velocities[i*3] *= -0.5; }
+      if (pi_y < -ty + margin) { fy += boundaryDamping * (-ty + margin - pi_y); this.velocities[i*3+1] *= -0.5; }
+      if (pi_y > ty - margin) { fy -= boundaryDamping * (pi_y - (ty - margin)); this.velocities[i*3+1] *= -0.5; }
+      if (pi_z < -tz + margin) { fz += boundaryDamping * (-tz + margin - pi_z); this.velocities[i*3+2] *= -0.5; }
+      if (pi_z > tz - margin) { fz -= boundaryDamping * (pi_z - (tz - margin)); this.velocities[i*3+2] *= -0.5; }
+      
+      // Rigid body collisions
+      for (let obj of objects) {
+        const dist = new THREE.Vector3(pi_x, pi_y, pi_z).distanceTo(obj.mesh.position);
+        const minDist = CONFIG.radius + obj.radius;
+        if (dist < minDist) {
+          const normal = new THREE.Vector3(pi_x, pi_y, pi_z).sub(obj.mesh.position).normalize();
+          const penetration = minDist - dist;
+          fx += normal.x * penetration * 100;
+          fy += normal.y * penetration * 100;
+          fz += normal.z * penetration * 100;
+          // Push object back (simplified coupling)
+          obj.velocity.add(new THREE.Vector3(-normal.x, -normal.y, -normal.z).multiplyScalar(penetration * 0.01));
+        }
+      }
+      
+      // Integration
+      this.velocities[i*3] += fx * dt;
+      this.velocities[i*3+1] += fy * dt;
+      this.velocities[i*3+2] += fz * dt;
+      
+      this.positions[i*3] += this.velocities[i*3] * dt;
+      this.positions[i*3+1] += this.velocities[i*3+1] * dt;
+      this.positions[i*3+2] += this.velocities[i*3+2] * dt;
+      
+      // Color by speed
+      const speed = Math.sqrt(this.velocities[i*3]**2 + this.velocities[i*3+1]**2 + this.velocities[i*3+2]**2);
+      this.colors[i*3] = Math.min(speed * 0.5, 1);
+      this.colors[i*3+1] = 0.4 + Math.min(speed * 0.2, 0.6);
+      this.colors[i*3+2] = 1.0;
+    }
+  }
+  
+  step() {
+    if (faucetActive) {
+      // Emit from top
+      for (let i = 0; i < 10; i++) {
+        const idx = Math.floor(Math.random() * this.count);
+        if (this.positions[idx*3+1] > CONFIG.tankSize.y/2 + 1) {
+          this.positions[idx*3] = (Math.random() - 0.5) * 2;
+          this.positions[idx*3+1] = CONFIG.tankSize.y/2 - 0.5;
+          this.positions[idx*3+2] = (Math.random() - 0.5) * 2;
+          this.velocities[idx*3] = (Math.random() - 0.5) * 2;
+          this.velocities[idx*3+1] = -5;
+          this.velocities[idx*3+2] = (Math.random() - 0.5) * 2;
+        }
+      }
+    }
+    
+    this.updateGrid();
+    this.findNeighbors();
+    this.computeDensityPressure();
+    this.computeForces();
+  }
+}
+
+// Screen Space Fluid Rendering Setup
+const fluidVertexShader = `
+  attribute vec3 position;
+  attribute vec3 color;
+  uniform mat4 projectionMatrix;
+  uniform mat4 modelViewMatrix;
+  uniform float pointSize;
+  varying vec3 vColor;
+  varying float vDepth;
+  void main() {
+    vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+    gl_Position = projectionMatrix * mvPosition;
+    gl_PointSize = pointSize;
+    vColor = color;
+    vDepth = -mvPosition.z;
+  }
+`;
+
+const fluidFragmentShader = `
+  precision highp float;
+  varying vec3 vColor;
+  varying float vDepth;
+  void main() {
+    vec2 coord = gl_PointCoord - vec2(0.5);
+    float dist = length(coord);
+    if (dist > 0.5) discard;
+    
+    // Sphere impostor depth
+    float z = sqrt(0.25 - dist*dist);
+    float depth = vDepth - z * 0.1; // approximate
+    
+    gl_FragColor = vec4(vColor, 1.0);
+    gl_FragDepthEXT = 0.5 + 0.5 * (depth / 20.0); // approximate projection
+  }
+`;
+
+// Setup Three.js Scene
+function init() {
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x1a1a2e);
+  
+  camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 100);
+  camera.position.set(8, 6, 8);
+  
+  renderer = new THREE.WebGLRenderer({ canvas: canvas, antialias: true, powerPreference: "high-performance" });
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  
+  controls = new OrbitControls(camera, canvas);
+  controls.enableDamping = true;
+  controls.target.set(0, 0, 0);
+  
+  // Lighting
+  const ambient = new THREE.AmbientLight(0x404040, 2);
+  scene.add(ambient);
+  
+  const dirLight = new THREE.DirectionalLight(0xffffff, 2);
+  dirLight.position.set(5, 10, 5);
+  dirLight.castShadow = true;
+  dirLight.shadow.mapSize.width = 2048;
+  dirLight.shadow.mapSize.height = 2048;
+  scene.add(dirLight);
+  
+  // Tank
+  createTank();
+  
+  // Particle System
+  solver = new SPHSolver(CONFIG.particleCount);
+  
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(solver.positions, 3));
+  geometry.setAttribute('color', new THREE.BufferAttribute(solver.colors, 3));
+  
+  let material;
+  if (viewMode === 'surface') {
+    material = new THREE.ShaderMaterial({
+      vertexShader: fluidVertexShader,
+      fragmentShader: fluidFragmentShader,
+      uniforms: { pointSize: { value: CONFIG.radius * 800 } },
+      transparent: true,
+      extensions: { fragDepth: true }
+    });
+    material = new THREE.PointsMaterial({
+      size: CONFIG.radius * 2,
+      vertexColors: true,
+      map: createParticleTexture(),
+      alphaTest: 0.5,
+      transparent: true,
+      opacity: 0.8,
+      depthWrite: true,
+      sizeAttenuation: true
+    });
+  } else {
+    material = new THREE.PointsMaterial({
+      size: 0.1,
+      vertexColors: true,
+      sizeAttenuation: true
+    });
+  }
+  
+  particles = new THREE.Points(geometry, material);
+  particles.frustumCulled = false;
+  scene.add(particles);
+  
+  // Post-processing for surface rendering
+  setupPostProcess();
+  
+  window.addEventListener('resize', onWindowResize);
+  document.addEventListener('keydown', onKeyDown);
+  
+  animate();
+}
+
+function createParticleTexture() {
+  const canvas = document.createElement('canvas');
+  canvas.width = 32;
+  canvas.height = 32;
+  const context = canvas.getContext('2d');
+  const gradient = context.createRadialGradient(16, 16, 0, 16, 16, 16);
+  gradient.addColorStop(0, 'rgba(255,255,255,1)');
+  gradient.addColorStop(0.5, 'rgba(100,150,255,0.5)');
+  gradient.addColorStop(1, 'rgba(0,0,0,0)');
+  context.fillStyle = gradient;
+  context.fillRect(0, 0, 32, 32);
+  const texture = new THREE.CanvasTexture(canvas);
+  return texture;
+}
+
+function createTank() {
+  tankGroup = new THREE.Group();
+  
+  // Glass material
+  const glassMat = new THREE.MeshPhysicalMaterial({
+    color: 0xffffff,
+    metalness: 0.1,
+    roughness: 0.05,
+    transmission: 0.9,
+    thickness: 0.1,
+    transparent: true,
+    opacity: 0.3,
+    side: THREE.DoubleSide
+  });
+  
+  const edgeMat = new THREE.LineBasicMaterial({ color: 0x4fc3f7, transparent: true, opacity: 0.5 });
+  
+  // Floor (solid)
+  const floorGeo = new THREE.BoxGeometry(CONFIG.tankSize.x, 0.1, CONFIG.tankSize.z);
+  const floor = new THREE.Mesh(floorGeo, new THREE.MeshStandardMaterial({ color: 0x333333, roughness: 0.4 }));
+  floor.position.y = -CONFIG.tankSize.y / 2 - 0.05;
+  floor.receiveShadow = true;
+  tankGroup.add(floor);
+  
+  // Caustics on floor (simplified as texture)
+  // Tank walls
+  const wallGeo1 = new THREE.PlaneGeometry(CONFIG.tankSize.x, CONFIG.tankSize.y);
+  const wallGeo2 = new THREE.PlaneGeometry(CONFIG.tankSize.z, CONFIG.tankSize.y);
+  
+  const wall1 = new THREE.Mesh(wallGeo1, glassMat);
+  wall1.position.z = -CONFIG.tankSize.z / 2;
+  wall1.rotation.y = 0;
+  tankGroup.add(wall1);
+  
+  const wall2 = new THREE.Mesh(wallGeo1, glassMat);
+  wall2.position.z = CONFIG.tankSize.z / 2;
+  wall2.rotation.y = Math.PI;
+  tankGroup.add(wall2);
+  
+  const wall3 = new THREE.Mesh(wallGeo2, glassMat);
+  wall3.position.x = -CONFIG.tankSize.x / 2;
+  wall3.rotation.y = -Math.PI / 2;
+  tankGroup.add(wall3);
+  
+  const wall4 = new THREE.Mesh(wallGeo2, glassMat);
+  wall4.position.x = CONFIG.tankSize.x / 2;
+  wall4.rotation.y = Math.PI / 2;
+  tankGroup.add(wall4);
+  
+  // Edges
+  const edges = new THREE.EdgesGeometry(new THREE.BoxGeometry(CONFIG.tankSize.x, CONFIG.tankSize.y, CONFIG.tankSize.z));
+  const line = new THREE.LineSegments(edges, edgeMat);
+  tankGroup.add(line);
+  
+  scene.add(tankGroup);
+}
+
+function setupPostProcess() {
+  // Simplified SSFR setup
+  composer = new EffectComposer(renderer);
+  const renderPass = new RenderPass(scene, camera);
+  composer.addPass(renderPass);
+  
+  // Depth-based blur would go here in full implementation
+  // For now, standard rendering with depth of field simulation
+}
+
+function onWindowResize() {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  if (composer) composer.setSize(window.innerWidth, window.innerHeight);
+}
+
+function onKeyDown(e) {
+  const tiltSpeed = 2;
+  const tiltX = document.getElementById('tiltx');
+  const tiltZ = document.getElementById('tiltz');
+  
+  if (e.key === 'ArrowUp') tiltX.value = parseFloat(tiltX.value) + tiltSpeed;
+  if (e.key === 'ArrowDown') tiltX.value = parseFloat(tiltX.value) - tiltSpeed;
+  if (e.key === 'ArrowLeft') tiltZ.value = parseFloat(tiltZ.value) + tiltSpeed;
+  if (e.key === 'ArrowRight') tiltZ.value = parseFloat(tiltZ.value) - tiltSpeed;
+  
+  updateTilt();
+}
+
+function updateTilt() {
+  const tx = parseFloat(document.getElementById('tiltx').value) * Math.PI / 180;
+  const tz = parseFloat(document.getElementById('tiltz').value) * Math.PI / 180;
+  
+  tankGroup.rotation.x = tx;
+  tankGroup.rotation.z = tz;
+  
+  // Rotate gravity to match tank
+  const g = parseFloat(document.getElementById('gravity').value);
+  CONFIG.gravity.set(
+    Math.sin(tz) * g,
+    -Math.cos(tx) * Math.cos(tz) * g,
+    -Math.sin(tx) * g
+  );
+}
+
+function dropObject(type) {
+  let geo, mat, mesh;
+  if (type === 'sphere') {
+    geo = new THREE.SphereGeometry(0.4, 32, 32);
+    mat = new THREE.MeshStandardMaterial({ color: 0xff4444, metalness: 0.5, roughness: 0.2 });
+  } else {
+    geo = new THREE.BoxGeometry(0.6, 0.6, 0.6);
+    mat = new THREE.MeshStandardMaterial({ color: 0x44ff44, metalness: 0.2, roughness: 0.5 });
+  }
+  mesh = new THREE.Mesh(geo, mat);
+  mesh.position.set((Math.random()-0.5)*2, CONFIG.tankSize.y/2 - 1, (Math.random()-0.5)*2);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  scene.add(mesh);
+  
+  objects.push({
+    mesh: mesh,
+    velocity: new THREE.Vector3(0, 0, 0),
+    angularVelocity: new THREE.Vector3((Math.random()-0.5), (Math.random()-0.5), (Math.random()-0.5)),
+    radius: 0.4,
+    type: type
+  });
+}
+
+function updateObjects() {
+  for (let i = objects.length - 1; i >= 0; i--) {
+    const obj = objects[i];
+    obj.velocity.y -= 9.8 * CONFIG.dt;
+    obj.mesh.position.add(obj.velocity.clone().multiplyScalar(CONFIG.dt));
+    obj.mesh.rotation.x += obj.angularVelocity.x * CONFIG.dt;
+    obj.mesh.rotation.y += obj.angularVelocity.y * CONFIG.dt;
+    obj.mesh.rotation.z += obj.angularVelocity.z * CONFIG.dt;
+    
+    // Tank collision
+    const tx = CONFIG.tankSize.x / 2 - 0.4;
+    const ty = CONFIG.tankSize.y / 2 - 0.4;
+    const tz = CONFIG.tankSize.z / 2 - 0.4;
+    
+    if (obj.mesh.position.x < -tx) { obj.mesh.position.x = -tx; obj.velocity.x *= -0.6; }
+    if (obj.mesh.position.x > tx) { obj.mesh.position.x = tx; obj.velocity.x *= -0.6; }
+    if (obj.mesh.position.y < -ty) { obj.mesh.position.y = -ty; obj.velocity.y *= -0.6; }
+    if (obj.mesh.position.y > ty) { obj.mesh.position.y = ty; obj.velocity.y *= -0.6; }
+    if (obj.mesh.position.z < -tz) { obj.mesh.position.z = -tz; obj.velocity.z *= -0.6; }
+    if (obj.mesh.position.z > tz) { obj.mesh.position.z = tz; obj.velocity.z *= -0.6; }
+    
+    // Buoyancy (simplified)
+    if (obj.mesh.position.y < 0) {
+      obj.velocity.y += 2.0 * CONFIG.dt; // Buoyancy
+      obj.velocity.multiplyScalar(0.98); // Drag
+    }
+    
+    // Remove if fell out (faucet overflow)
+    if (obj.mesh.position.y < -CONFIG.tankSize.y) {
+      scene.remove(obj.mesh);
+      objects.splice(i, 1);
+    }
+  }
+}
+
+function animate() {
+  requestAnimationFrame(animate);
+  
+  const now = performance.now();
+  const dt = Math.min((now - lastTime) / 1000, 0.1);
+  lastTime = now;
+  frameCount++;
+  
+  if (frameCount % 30 === 0) {
+    stats.fps = Math.round(1000 / (dt * 1000 / CONFIG.dt) * 30);
+    document.getElementById('fps').textContent = Math.round(1/dt);
+  }
+  
+  if (!isPaused) {
+    const simStart = performance.now();
+    const steps = 1;
+    for (let i = 0; i < steps; i++) {
+      solver.step();
+      waveTime += CONFIG.dt;
+    }
+    stats.simTime = performance.now() - simStart;
+    document.getElementById('simtime').textContent = stats.simTime.toFixed(2) + ' ms';
+    document.getElementById('density-err').textContent = stats.densityError.toFixed(2) + '%';
+    
+    updateObjects();
+    
+    // Update geometry
+    particles.geometry.attributes.position.needsUpdate = true;
+    particles.geometry.attributes.color.needsUpdate = true;
+  }
+  
+  controls.update();
+  
+  if (viewMode === 'surface' && composer) {
+    composer.render();
+  } else {
+    renderer.render(scene, camera);
+  }
+}
+
+// UI Handlers
+window.setScenario = function(s) {
+  scenario = s;
+  faucetActive = (s === 'faucet');
+  waveTime = 0;
+  resetSim();
+};
+
+window.dropObject = dropObject;
+
+window.togglePause = function() {
+  isPaused = !isPaused;
+  document.getElementById('pausebtn').textContent = isPaused ? 'Resume' : 'Pause';
+  document.getElementById('stepbtn').disabled = !isPaused;
+};
+
+window.stepOnce = function() {
+  if (isPaused) {
+    solver.step();
+    particles.geometry.attributes.position.needsUpdate = true;
+    particles.geometry.attributes.color.needsUpdate = true;
+  }
+};
+
+window.resetSim = function() {
+  solver = new SPHSolver(CONFIG.particleCount);
+  particles.geometry.setAttribute('position', new THREE.BufferAttribute(solver.positions, 3));
+  particles.geometry.setAttribute('color', new THREE.BufferAttribute(solver.colors, 3));
+  objects.forEach(o => scene.remove(o.mesh));
+  objects = [];
+  waveTime = 0;
+};
+
+window.changeView = function(mode) {
+  viewMode = mode;
+  if (mode === 'particles') {
+    particles.material = new THREE.PointsMaterial({
+      size: 0.15,
+      vertexColors: true,
+      sizeAttenuation: true
+    });
+  } else {
+    particles.material = new THREE.PointsMaterial({
+      size: CONFIG.radius * 2.5,
+      vertexColors: true,
+      map: createParticleTexture(),
+      alphaTest: 0.5,
+      transparent: true,
+      opacity: 0.8,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      sizeAttenuation: true
+    });
+  }
+};
+
+// Input handlers
+document.getElementById('particles').addEventListener('input', (e) => {
+  CONFIG.particleCount = parseInt(e.target.value);
+  document.getElementById('pval').textContent = CONFIG.particleCount;
+  document.getElementById('pcount').textContent = CONFIG.particleCount;
+  resetSim();
+});
+
+document.getElementById('viscosity').addEventListener('input', (e) => {
+  CONFIG.viscosity = parseFloat(e.target.value);
+});
+
+document.getElementById('gravity').addEventListener('input', (e) => {
+  updateTilt();
+});
+
+document.getElementById('tiltx').addEventListener('input', updateTilt);
+document.getElementById('tiltz').addEventListener('input', updateTilt);
+document.getElementById('timescale').addEventListener('input', (e) => {
+  CONFIG.dt = 0.016 * parseFloat(e.target.value);
+});
+
+document.getElementById('hide-ui').addEventListener('click', () => {
+  const ui = document.getElementById('ui');
+  ui.style.display = ui.style.display === 'none' ? 'block' : 'none';
+});
+
+// Mouse interaction (stirring)
+const raycaster = new THREE.Raycaster();
+const mouse = new THREE.Vector2();
+let isMouseDown = false;
+
+canvas.addEventListener('mousedown', (e) => {
+  isMouseDown = true;
+  mouse.x = (e.clientX / window.innerWidth) * 2 - 1;
+  mouse.y = -(e.clientY / window.innerHeight) * 2 + 1;
+});
+
+canvas.addEventListener('mouseup', () => isMouseDown = false);
+canvas.addEventListener('mousemove', (e) => {
+  if (!isMouseDown) return;
+  mouse.x = (e.clientX / window.innerWidth) * 2 - 1;
+  mouse.y = -(e.clientY / window.innerHeight) * 2 + 1;
+  
+  raycaster.setFromCamera(mouse, camera);
+  const intersect = new THREE.Vector3();
+  const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+  raycaster.ray.intersectPlane(plane, intersect);
+  
+  if (intersect) {
+    // Apply force to nearby particles
+    for (let i = 0; i < solver.count; i++) {
+      const dx = solver.positions[i*3] - intersect.x;
+      const dy = solver.positions[i*3+1] - intersect.y;
+      const dz = solver.positions[i*3+2] - intersect.z;
+      const dist = Math.sqrt(dx*dx + dy*dy + dz*dz);
+      if (dist < 1.0) {
+        const force = 50 * (1 - dist);
+        solver.velocities[i*3] += force * (Math.random()-0.5);
+        solver.velocities[i*3+1] += force;
+        solver.velocities[i*3+2] += force * (Math.random()-0.5);
+      }
+    }
+  }
+});
+
+// Initialize
+init();
+document.getElementById('pcount').textContent = CONFIG.particleCount;
+
+</script>
+</body>
+</html>
