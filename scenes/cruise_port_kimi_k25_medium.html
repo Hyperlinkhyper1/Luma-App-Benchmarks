@@ -1,0 +1,1019 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Lisbon Cruise Port Benchmark</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
+        #loading { 
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            color: white; font-size: 24px; letter-spacing: 2px; transition: opacity 0.5s;
+        }
+        #ui {
+            position: absolute; bottom: 20px; left: 20px; right: 20px;
+            background: rgba(0,0,0,0.7); backdrop-filter: blur(10px);
+            border-radius: 12px; padding: 15px; color: white;
+            display: flex; gap: 15px; align-items: center; flex-wrap: wrap;
+            font-size: 13px; pointer-events: auto; transition: transform 0.3s;
+        }
+        #ui.hidden-ui { transform: translateY(150%); }
+        .control-group { display: flex; gap: 8px; align-items: center; border-right: 1px solid rgba(255,255,255,0.2); padding-right: 15px; }
+        .control-group:last-child { border-right: none; }
+        button {
+            background: rgba(255,255,255,0.15); border: 1px solid rgba(255,255,255,0.3);
+            color: white; padding: 6px 12px; border-radius: 6px; cursor: pointer;
+            transition: all 0.2s; font-size: 12px; text-transform: uppercase; letter-spacing: 0.5px;
+        }
+        button:hover { background: rgba(255,255,255,0.25); }
+        button.primary { background: #d4a017; color: #000; border-color: #d4a017; font-weight: bold; }
+        button.primary:hover { background: #e5b028; }
+        input[type="range"] { width: 100px; }
+        select {
+            background: rgba(0,0,0,0.5); color: white; border: 1px solid rgba(255,255,255,0.3);
+            padding: 5px; border-radius: 4px;
+        }
+        .toggle { position: absolute; top: 20px; right: 20px; z-index: 10; }
+        #crosshair {
+            position: absolute; top: 50%; left: 50%; width: 4px; height: 4px;
+            background: rgba(255,255,255,0.8); border-radius: 50%; transform: translate(-50%, -50%);
+            pointer-events: none; display: none; mix-blend-mode: difference;
+        }
+    </style>
+</head>
+<body>
+    <div id="loading">GENERATING LISBON...</div>
+    <button class="toggle" onclick="toggleUI()">☰ UI</button>
+    <div id="crosshair"></div>
+    <div id="ui" class="hidden">
+        <div class="control-group">
+            <label>Camera:</label>
+            <select id="cameraSelect" onchange="setCamera(this.value)">
+                <option value="orbit">Orbit Free</option>
+                <option value="miradouro" selected>Miradouro</option>
+                <option value="waterfront">Waterfront</option>
+                <option value="aerial">Aerial</option>
+                <option value="river">From River</option>
+                <option value="deck">Ship Deck</option>
+                <option value="walk">Walk Mode (WASD)</option>
+            </select>
+        </div>
+        <div class="control-group">
+            <label>Time:</label>
+            <input type="range" id="timeSlider" min="0" max="24" step="0.1" value="16" oninput="updateTime(this.value)">
+            <button onclick="toggleTime()" id="playBtn">❚❚</button>
+        </div>
+        <div class="control-group">
+            <button class="primary" id="departBtn" onclick="toggleDeparture()">DEPARTURE</button>
+        </div>
+        <div class="control-group" style="margin-left:auto; opacity:0.7;">
+            <span>Lisbon Cruise Terminal • Three.js r160</span>
+        </div>
+    </div>
+
+    <script type="importmap">
+    {"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+        import { Sky } from 'three/addons/objects/Sky.js';
+        import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+
+        // --- Configuration ---
+        const CONFIG = {
+            shipLength: 300,
+            shipWidth: 38,
+            shipHeight: 60,
+            waterLevel: 0,
+            quayLevel: 8,
+            dockX: 0,
+            dockZ: 0
+        };
+
+        // --- Globals ---
+        let scene, camera, renderer, controls, clock;
+        let orbitControls, pointerControls;
+        let sunLight, ambientLight, hemisphereLight;
+        let shipGroup, cityGroup, waterMesh;
+        let timeOfDay = 16; // 16:00 default (golden hour)
+        let timePlaying = false;
+        let departureState = 'docked'; // docked, departing, away, returning
+        let departureTime = 0;
+        let audioCtx;
+        
+        // Instanced meshes for performance
+        let passengerMesh, seagullMesh, windowLights = [];
+
+        // --- Initialization ---
+        function init() {
+            try {
+                const canvas = document.createElement('canvas');
+                if (!window.WebGLRenderingContext) throw new Error('WebGL not supported');
+            } catch (e) {
+                document.getElementById('loading').textContent = 'WebGL required';
+                return;
+            }
+
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0xddeeff, 0.002);
+
+            camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 1, 5000);
+            
+            renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            renderer.shadowMap.enabled = true;
+            renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+            renderer.toneMapping = THREE.ACESFilmicToneMapping;
+            renderer.toneMappingExposure = 0.8;
+            document.body.appendChild(renderer.domElement);
+
+            clock = new THREE.Clock();
+
+            // Controls
+            orbitControls = new OrbitControls(camera, renderer.domElement);
+            orbitControls.enableDamping = true;
+            orbitControls.dampingFactor = 0.05;
+            orbitControls.maxPolarAngle = Math.PI / 2 - 0.02; // Don't go below water
+            
+            pointerControls = new PointerLockControls(camera, document.body);
+            pointerControls.addEventListener('unlock', () => {
+                document.getElementById('crosshair').style.display = 'none';
+                if (document.getElementById('cameraSelect').value === 'walk') {
+                    document.getElementById('cameraSelect').value = 'orbit';
+                    setCamera('orbit');
+                }
+            });
+
+            setupLighting();
+            createWater();
+            buildCity();
+            buildShip();
+            buildPortLife();
+            createEnvironment();
+
+            // Initial camera
+            setCamera('miradouro');
+
+            document.getElementById('loading').style.opacity = 0;
+            setTimeout(() => document.getElementById('loading').remove(), 500);
+            document.getElementById('ui').classList.remove('hidden');
+
+            animate();
+        }
+
+        function setupLighting() {
+            ambientLight = new THREE.AmbientLight(0x404060, 0.5);
+            scene.add(ambientLight);
+
+            hemisphereLight = new THREE.HemisphereLight(0xffffee, 0x081020, 0.6);
+            scene.add(hemisphereLight);
+
+            sunLight = new THREE.DirectionalLight(0xfffaed, 2);
+            sunLight.position.set(100, 100, 50);
+            sunLight.castShadow = true;
+            sunLight.shadow.mapSize.width = 2048;
+            sunLight.shadow.mapSize.height = 2048;
+            sunLight.shadow.camera.near = 1;
+            sunLight.shadow.camera.far = 1000;
+            sunLight.shadow.camera.left = -300;
+            sunLight.shadow.camera.right = 300;
+            sunLight.shadow.camera.top = 300;
+            sunLight.shadow.camera.bottom = -300;
+            sunLight.shadow.bias = -0.0005;
+            scene.add(sunLight);
+
+            updateTime(16);
+        }
+
+        // --- Texture Generators ---
+        function createAzulejoTexture() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 256; canvas.height = 256;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#e8f4f8';
+            ctx.fillRect(0,0,256,256);
+            ctx.strokeStyle = '#1a4480';
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            // Portuguese azulejo pattern (simplified geometric)
+            for(let i=0; i<=256; i+=64) {
+                ctx.moveTo(i,0); ctx.lineTo(i,256);
+                ctx.moveTo(0,i); ctx.lineTo(256,i);
+            }
+            ctx.stroke();
+            ctx.fillStyle = '#1a4480';
+            for(let x=0; x<4; x++) {
+                for(let y=0; y<4; y++) {
+                    if ((x+y)%2 === 0) {
+                        ctx.beginPath();
+                        ctx.arc(x*64+32, y*64+32, 15, 0, Math.PI*2);
+                        ctx.fill();
+                    } else {
+                        ctx.fillRect(x*64+16, y*64+16, 32, 32);
+                    }
+                }
+            }
+            const tex = new THREE.CanvasTexture(canvas);
+            tex.wrapS = THREE.RepeatWrapping;
+            tex.wrapT = THREE.RepeatWrapping;
+            return tex;
+        }
+
+        function createNoiseTexture() {
+            const size = 512;
+            const data = new Uint8Array(size*size*4);
+            for(let i=0; i<size*size; i++) {
+                const val = Math.random()*255;
+                data[i*4] = val; data[i*4+1] = val; data[i*4+2] = val; data[i*4+3] = 255;
+            }
+            const tex = new THREE.DataTexture(data, size, size);
+            tex.needsUpdate = true;
+            return tex;
+        }
+
+        function createShipNameTexture(name) {
+            const canvas = document.createElement('canvas');
+            canvas.width = 512; canvas.height = 128;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0,0,512,128);
+            ctx.fillStyle = '#1a1a1a';
+            ctx.font = 'bold 60px serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(name, 256, 64);
+            return new THREE.CanvasTexture(canvas);
+        }
+
+        // --- Builders ---
+
+        function createWater() {
+            // Procedural water using standard material with vertex animation in loop
+            const geometry = new THREE.PlaneGeometry(4000, 4000, 128, 128);
+            geometry.rotateX(-Math.PI / 2);
+            
+            const material = new THREE.MeshStandardMaterial({
+                color: 0x006994,
+                roughness: 0.1,
+                metalness: 0.8,
+                transparent: true,
+                opacity: 0.9
+            });
+            
+            waterMesh = new THREE.Mesh(geometry, material);
+            waterMesh.receiveShadow = true;
+            waterMesh.customDepthMaterial = new THREE.MeshDepthMaterial({
+                depthPacking: THREE.RGBADepthPacking
+            });
+            scene.add(waterMesh);
+        }
+
+        function buildCity() {
+            cityGroup = new THREE.Group();
+            scene.add(cityGroup);
+
+            // Materials
+            const wallMat = new THREE.MeshLambertMaterial({ color: 0xf5f5dc }); // Beige
+            const roofMat = new THREE.MeshLambertMaterial({ color: 0xc85a40 }); // Terracotta
+            const azulejoMat = new THREE.MeshLambertMaterial({ map: createAzulejoTexture() });
+            const stoneMat = new THREE.MeshLambertMaterial({ color: 0x888888 });
+
+            // Alfama Hillside (Instanced houses)
+            const houseGeo = new THREE.BoxGeometry(1,1,1);
+            const houseCount = 2000;
+            const houses = new THREE.InstancedMesh(houseGeo, wallMat, houseCount);
+            const roofs = new THREE.InstancedMesh(new THREE.ConeGeometry(0.8, 0.5, 4), roofMat, houseCount);
+            
+            const dummy = new THREE.Object3D();
+            let idx = 0;
+            
+            // Generate Alfama slope
+            for(let x=-200; x<200; x+=15) {
+                for(let z=-100; z<100; z+=15) {
+                    if (idx >= houseCount) break;
+                    // Height increases as we go north (negative z in this coord system? Let's say Z is North)
+                    const dist = Math.sqrt(x*x + z*z);
+                    const height = Math.max(0, (100 + z) * 0.4 + Math.sin(x*0.05)*5);
+                    if (height < 5) continue; // Only on hillside
+                    
+                    dummy.position.set(x + (Math.random()-0.5)*10, height*0.5 + 5, -150 - z);
+                    dummy.scale.set(12 + Math.random()*4, 8 + Math.random()*6, 12 + Math.random()*4);
+                    dummy.rotation.y = (Math.random()-0.5)*0.3;
+                    dummy.updateMatrix();
+                    houses.setMatrixAt(idx, dummy.matrix);
+                    
+                    // Roof
+                    dummy.position.y += dummy.scale.y/2 + 0.25;
+                    dummy.scale.set(1.2, 1, 1.2);
+                    dummy.updateMatrix();
+                    roofs.setMatrixAt(idx, dummy.matrix);
+                    idx++;
+                }
+            }
+            houses.castShadow = true; houses.receiveShadow = true;
+            cityGroup.add(houses);
+            cityGroup.add(roofs);
+
+            // São Jorge Castle
+            const castleGroup = new THREE.Group();
+            castleGroup.position.set(-50, 45, -220);
+            
+            // Walls
+            for(let angle=0; angle<Math.PI*2; angle+=Math.PI/8) {
+                const tower = new THREE.Mesh(
+                    new THREE.CylinderGeometry(3,3,8,8),
+                    stoneMat
+                );
+                tower.position.set(Math.cos(angle)*25, 4, Math.sin(angle)*15);
+                tower.castShadow = true;
+                castleGroup.add(tower);
+                
+                // Crenellations
+                for(let i=0; i<4; i++) {
+                    const cren = new THREE.Mesh(new THREE.BoxGeometry(1,1.5,1), stoneMat);
+                    cren.position.set(tower.position.x + (i-1.5)*1.5, 8.5, tower.position.z);
+                    castleGroup.add(cren);
+                }
+            }
+            // Keep
+            const keep = new THREE.Mesh(new THREE.BoxGeometry(10, 20, 10), stoneMat);
+            keep.position.set(0, 10, 0);
+            keep.castShadow = true;
+            castleGroup.add(keep);
+            cityGroup.add(castleGroup);
+
+            // National Pantheon (Santa Engrácia) - White Dome
+            const pantheonGroup = new THREE.Group();
+            pantheonGroup.position.set(-80, 8, -80);
+            const domeBase = new THREE.Mesh(new THREE.CylinderGeometry(15, 15, 20, 16), new THREE.MeshLambertMaterial({color:0xffffff}));
+            domeBase.position.y = 10;
+            pantheonGroup.add(domeBase);
+            const dome = new THREE.Mesh(new THREE.SphereGeometry(15, 16, 16, 0, Math.PI*2, 0, Math.PI/2), new THREE.MeshLambertMaterial({color:0xf0f0f0}));
+            dome.position.y = 20;
+            pantheonGroup.add(dome);
+            cityGroup.add(pantheonGroup);
+
+            // Sé Cathedral towers
+            const seGroup = new THREE.Group();
+            seGroup.position.set(20, 8, -60);
+            const towerGeo = new THREE.BoxGeometry(8, 30, 8);
+            const tower1 = new THREE.Mesh(towerGeo, wallMat);
+            tower1.position.set(-10, 15, 0);
+            const tower2 = new THREE.Mesh(towerGeo, wallMat);
+            tower2.position.set(10, 15, 0);
+            // Spires
+            const spire = new THREE.Mesh(new THREE.ConeGeometry(4, 10, 4), roofMat);
+            spire.position.set(0, 20, 0);
+            tower1.add(spire.clone());
+            tower2.add(spire.clone());
+            seGroup.add(tower1, tower2);
+            cityGroup.add(seGroup);
+
+            // Praça do Comércio (Simplified as yellow arcaded building)
+            const comercio = new THREE.Group();
+            comercio.position.set(100, CONFIG.quayLevel, -50);
+            const arcadeGeo = new THREE.BoxGeometry(150, 15, 20);
+            const arcadeMat = new THREE.MeshLambertMaterial({color: 0xf0c808}); // Yellow
+            const arcade = new THREE.Mesh(arcadeGeo, arcadeMat);
+            arcade.position.set(0, 7.5, 0);
+            comercio.add(arcade);
+            // Triumphal Arch
+            const arch = new THREE.Mesh(new THREE.BoxGeometry(30, 25, 10), arcadeMat);
+            arch.position.set(0, 12.5, 15);
+            comercio.add(arch);
+            cityGroup.add(comercio);
+
+            // 25 de Abril Bridge
+            const bridgeGroup = new THREE.Group();
+            bridgeGroup.position.set(0, 0, -400); // West of the scene
+            
+            // Towers (Red)
+            const towerMat = new THREE.MeshLambertMaterial({color: 0x8B0000});
+            const bt1 = new THREE.Mesh(new THREE.BoxGeometry(20, 190, 30), towerMat);
+            bt1.position.set(-150, 95, 0);
+            const bt2 = new THREE.Mesh(new THREE.BoxGeometry(20, 190, 30), towerMat);
+            bt2.position.set(150, 95, 0);
+            bridgeGroup.add(bt1, bt2);
+            
+            // Deck (70m above water)
+            const deck = new THREE.Mesh(new THREE.BoxGeometry(600, 5, 20), new THREE.MeshLambertMaterial({color:0x333333}));
+            deck.position.set(0, 70, 0);
+            bridgeGroup.add(deck);
+            
+            // Cables (Catenary curves using lines)
+            const curve = new THREE.CatmullRomCurve3([
+                new THREE.Vector3(-300, 70, 0),
+                new THREE.Vector3(-150, 110, 0),
+                new THREE.Vector3(0, 75, 0),
+                new THREE.Vector3(150, 110, 0),
+                new THREE.Vector3(300, 70, 0)
+            ]);
+            const cableGeo = new THREE.TubeGeometry(curve, 20, 1, 4, false);
+            const cableMat = new THREE.MeshBasicMaterial({color: 0x660000});
+            const mainCable = new THREE.Mesh(cableGeo, cableMat);
+            mainCable.position.z = 10;
+            const mainCable2 = mainCable.clone();
+            mainCable2.position.z = -10;
+            bridgeGroup.add(mainCable, mainCable2);
+            
+            bridgeGroup.rotation.y = -0.2;
+            cityGroup.add(bridgeGroup);
+
+            // Cristo Rei (South Bank)
+            const cristo = new THREE.Group();
+            cristo.position.set(50, 0, 300); // South side
+            const pedestal = new THREE.Mesh(new THREE.BoxGeometry(20, 80, 20), new THREE.MeshLambertMaterial({color:0xcccccc}));
+            pedestal.position.y = 40;
+            const statue = new THREE.Mesh(new THREE.BoxGeometry(8, 20, 4), new THREE.MeshLambertMaterial({color:0xdddddd}));
+            statue.position.y = 90;
+            statue.rotation.z = 0.1; // Arms out (simplified)
+            cristo.add(pedestal, statue);
+            cityGroup.add(cristo);
+
+            // Yellow Tram 28 (Animated later)
+            const tramGeo = new THREE.BoxGeometry(12, 8, 6);
+            const tramMat = new THREE.MeshLambertMaterial({color: 0xffcc00});
+            window.tram = new THREE.Mesh(tramGeo, tramMat);
+            window.tram.position.set(-30, 15, -120);
+            window.tram.rotation.y = 0.5;
+            cityGroup.add(window.tram);
+        }
+
+        function buildShip() {
+            shipGroup = new THREE.Group();
+            shipGroup.position.set(CONFIG.dockX, CONFIG.waterLevel, CONFIG.dockZ);
+            scene.add(shipGroup);
+
+            // Hull Shape (Extruded)
+            const hullShape = new THREE.Shape();
+            const L = CONFIG.shipLength/2;
+            const W = CONFIG.shipWidth/2;
+            
+            // Side profile with bulbous bow
+            hullShape.moveTo(-L, 0);
+            hullShape.lineTo(L-20, 0); // Stern flat
+            hullShape.bezierCurveTo(L, 0, L, 15, L-10, 20); // Stern curve up
+            hullShape.lineTo(-L+30, 35); // Main deck level
+            hullShape.lineTo(-L+5, 35); // Bow start curve
+            hullShape.bezierCurveTo(-L, 35, -L, 10, -L, 0); // Bow down
+            
+            const extrudeSettings = {
+                steps: 2,
+                depth: CONFIG.shipWidth,
+                bevelEnabled: true,
+                bevelThickness: 2,
+                bevelSize: 1,
+                bevelSegments: 3
+            };
+            
+            const hullGeo = new THREE.ExtrudeGeometry(hullShape, extrudeSettings);
+            hullGeo.center();
+            // Rotate to align properly
+            hullGeo.rotateX(Math.PI/2);
+            hullGeo.translate(0, 10, 0); // Draft
+            
+            const hullMat = new THREE.MeshStandardMaterial({
+                color: 0xffffff,
+                roughness: 0.3,
+                metalness: 0.2
+            });
+            const hull = new THREE.Mesh(hullGeo, hullMat);
+            hull.castShadow = true;
+            hull.receiveShadow = true;
+            shipGroup.add(hull);
+
+            // Waterline (Red boot-top)
+            const waterlineGeo = new THREE.BoxGeometry(CONFIG.shipLength, 2, CONFIG.shipWidth+2);
+            const waterline = new THREE.Mesh(waterlineGeo, new THREE.MeshStandardMaterial({color:0x8B0000}));
+            waterline.position.y = 8;
+            shipGroup.add(waterline);
+
+            // Bulbous bow (sphere at front bottom)
+            const bulb = new THREE.Mesh(
+                new THREE.SphereGeometry(8, 16, 16),
+                new THREE.MeshStandardMaterial({color:0xff0000})
+            );
+            bulb.scale.set(1, 0.8, 0.8);
+            bulb.position.set(-CONFIG.shipLength/2, 5, 0);
+            shipGroup.add(bulb);
+
+            // Superstructure (Decks)
+            const deckMat = new THREE.MeshStandardMaterial({color:0xffffff});
+            const glassMat = new THREE.MeshStandardMaterial({color:0x223344, roughness:0.1, metalness:0.9});
+            
+            for(let i=0; i<14; i++) {
+                const width = CONFIG.shipWidth - 4 - i*1.5;
+                const length = CONFIG.shipLength - 40 - i*3;
+                const deck = new THREE.Mesh(
+                    new THREE.BoxGeometry(length, 3, width),
+                    deckMat
+                );
+                deck.position.set(-10 + i*2, 25 + i*3.5, 0);
+                deck.castShadow = true;
+                deck.receiveShadow = true;
+                shipGroup.add(deck);
+                
+                // Bridge at front
+                if(i===10) {
+                    const bridge = new THREE.Mesh(new THREE.BoxGeometry(15, 8, 30), glassMat);
+                    bridge.position.set(-CONFIG.shipLength/2 + 40, 30, 0);
+                    shipGroup.add(bridge);
+                }
+            }
+
+            // Funnel
+            const funnelGeo = new THREE.CylinderGeometry(4, 3, 15, 16);
+            const funnelMat = new THREE.MeshStandardMaterial({color: 0xff6600}); // Orange accent
+            const funnel = new THREE.Mesh(funnelGeo, funnelMat);
+            funnel.position.set(-20, 65, 12);
+            funnel.rotation.z = -0.2;
+            shipGroup.add(funnel);
+            
+            const funnel2 = funnel.clone();
+            funnel2.position.set(-20, 65, -12);
+            shipGroup.add(funnel2);
+
+            // Name on bow
+            const nameTex = createShipNameTexture("SANTA LUZIA");
+            const namePlane = new THREE.Mesh(
+                new THREE.PlaneGeometry(20, 5),
+                new THREE.MeshBasicMaterial({map: nameTex})
+            );
+            namePlane.position.set(-CONFIG.shipLength/2 + 2, 20, 12);
+            namePlane.rotation.y = -Math.PI/2;
+            shipGroup.add(namePlane);
+            
+            const namePlane2 = namePlane.clone();
+            namePlane2.position.set(-CONFIG.shipLength/2 + 2, 20, -12);
+            namePlane2.rotation.y = Math.PI/2;
+            shipGroup.add(namePlane2);
+
+            // Balconies (Instanced)
+            const balcGeo = new THREE.PlaneGeometry(1.5, 1);
+            const balcMat = new THREE.MeshStandardMaterial({color:0x88ccff, transparent:true, opacity:0.6});
+            const balconyCount = 200;
+            const balconies = new THREE.InstancedMesh(balcGeo, balcMat, balconyCount);
+            const dummy = new THREE.Object3D();
+            let bidx = 0;
+            for(let deck=0; deck<10; deck++) {
+                for(let side=-1; side<=1; side+=2) {
+                    for(let x=-100; x<80; x+=8) {
+                        if(bidx >= balconyCount) break;
+                        dummy.position.set(x, 28 + deck*3.5, side*(CONFIG.shipWidth/2 - 2 - deck*0.8));
+                        dummy.rotation.y = side*Math.PI/2;
+                        dummy.updateMatrix();
+                        balconies.setMatrixAt(bidx++, dummy.matrix);
+                    }
+                }
+            }
+            shipGroup.add(balconies);
+
+            // Lifeboats
+            const boatGeo = new THREE.BoxGeometry(8, 3, 3);
+            const boatMat = new THREE.MeshStandardMaterial({color:0xff6600});
+            for(let side=-1; side<=1; side+=2) {
+                for(let i=0; i<8; i++) {
+                    const boat = new THREE.Mesh(boatGeo, boatMat);
+                    boat.position.set(-80 + i*20, 30, side*(CONFIG.shipWidth/2 + 2));
+                    shipGroup.add(boat);
+                }
+            }
+
+            // Pool deck
+            const pool = new THREE.Mesh(
+                new THREE.PlaneGeometry(30, 20),
+                new THREE.MeshStandardMaterial({color:0x0099cc})
+            );
+            pool.rotation.x = -Math.PI/2;
+            pool.position.set(20, 71, 0);
+            shipGroup.add(pool);
+
+            // Mooring Lines
+            window.mooringLines = [];
+            const bollardPos = [
+                [-120, CONFIG.quayLevel, 25], [-80, CONFIG.quayLevel, 25],
+                [100, CONFIG.quayLevel, 25], [140, CONFIG.quayLevel, 25]
+            ];
+            const shipAttach = [
+                [-130, 15, 15], [-90, 15, 15],
+                [110, 15, 15], [150, 15, 15]
+            ];
+            
+            const lineMat = new THREE.LineBasicMaterial({color:0x333333});
+            for(let i=0; i<4; i++) {
+                const geometry = new THREE.BufferGeometry().setFromPoints([
+                    new THREE.Vector3(...shipAttach[i]),
+                    new THREE.Vector3(...bollardPos[i])
+                ]);
+                const line = new THREE.Line(geometry, lineMat);
+                line.userData = {shipPoint: shipAttach[i], dockPoint: bollardPos[i]};
+                window.mooringLines.push(line);
+                scene.add(line);
+            }
+
+            // Gangways
+            window.gangways = [];
+            for(let side of [-1, 1]) {
+                const ramp = new THREE.Mesh(
+                    new THREE.BoxGeometry(20, 1, 4),
+                    new THREE.MeshStandardMaterial({color:0x888888})
+                );
+                // Position between ship and terminal (approximate)
+                ramp.position.set(50, CONFIG.quayLevel + 5, side*22);
+                ramp.rotation.z = side * 0.3;
+                ramp.rotation.y = side * 0.1;
+                window.gangways.push(ramp);
+                scene.add(ramp);
+            }
+        }
+
+        function buildPortLife() {
+            // Terminal Building
+            const terminal = new THREE.Mesh(
+                new THREE.BoxGeometry(100, 12, 40),
+                new THREE.MeshStandardMaterial({color:0xdddddd, transparent:true, opacity:0.9})
+            );
+            terminal.position.set(100, CONFIG.quayLevel + 6, 40);
+            terminal.castShadow = true;
+            scene.add(terminal);
+
+            // Vehicles (Trucks, Coaches)
+            const truckGeo = new THREE.BoxGeometry(8, 4, 3);
+            const truckMat = new THREE.MeshLambertMaterial({color:0xffffff});
+            for(let i=0; i<6; i++) {
+                const truck = new THREE.Mesh(truckGeo, truckMat);
+                truck.position.set(60 + i*15, CONFIG.quayLevel + 2, 60 + (Math.random()-0.5)*20);
+                truck.rotation.y = (Math.random()-0.5)*0.5;
+                scene.add(truck);
+            }
+
+            // Passengers (Instanced Capsules)
+            const capGeo = new THREE.CapsuleGeometry(0.4, 1.2, 4, 8);
+            const capMat = new THREE.MeshLambertMaterial({color:0xff0000});
+            passengerMesh = new THREE.InstancedMesh(capGeo, capMat, 100);
+            passengerMesh.castShadow = true;
+            scene.add(passengerMesh);
+
+            // Tugboat
+            window.tugGroup = new THREE.Group();
+            const tugHull = new THREE.Mesh(
+                new THREE.BoxGeometry(15, 6, 8),
+                new THREE.MeshStandardMaterial({color:0xffffff})
+            );
+            const tugCabin = new THREE.Mesh(
+                new THREE.BoxGeometry(6, 5, 6),
+                new THREE.MeshStandardMaterial({color:0xcc0000})
+            );
+            tugCabin.position.set(-2, 5, 0);
+            window.tugGroup.add(tugHull, tugCabin);
+            window.tugGroup.position.set(-180, 2, 50);
+            scene.add(window.tugGroup);
+
+            // Seagulls
+            const birdGeo = new THREE.ConeGeometry(0.2, 0.8, 4);
+            birdGeo.rotateX(Math.PI/2);
+            const birdMat = new THREE.MeshBasicMaterial({color:0xffffff});
+            seagullMesh = new THREE.InstancedMesh(birdGeo, birdMat, 30);
+            scene.add(seagullMesh);
+        }
+
+        function createEnvironment() {
+            // Sky
+            const sky = new Sky();
+            sky.scale.setScalar(1000);
+            scene.add(sky);
+            
+            const turbidity = 2;
+            const rayleigh = 1;
+            const mieCoefficient = 0.005;
+            const mieDirectionalG = 0.8;
+            
+            const skyUniforms = sky.material.uniforms;
+            skyUniforms['turbidity'].value = turbidity;
+            skyUniforms['rayleigh'].value = rayleigh;
+            skyUniforms['mieCoefficient'].value = mieCoefficient;
+            skyUniforms['mieDirectionalG'].value = mieDirectionalG;
+            
+            window.sky = sky;
+        }
+
+        // --- Animation & Interaction ---
+
+        function updateTime(val) {
+            timeOfDay = parseFloat(val);
+            const phi = (timeOfDay / 24) * Math.PI * 2 - Math.PI/2;
+            const theta = Math.PI/3; // 60 degrees latitude roughly
+            
+            // Sun position (simplified)
+            const x = Math.cos(phi) * 100;
+            const y = Math.sin(phi) * 100;
+            sunLight.position.set(x, Math.max(y, 0), 50);
+            
+            // Colors
+            if (timeOfDay > 6 && timeOfDay < 18) {
+                const noon = 12;
+                const dist = Math.abs(timeOfDay - noon);
+                const intensity = 1 - (dist / 6) * 0.6;
+                sunLight.intensity = Math.max(0.2, intensity * 2);
+                sunLight.color.setHSL(0.1 + (1-intensity)*0.1, 0.5 + (1-intensity)*0.3, 0.5 + intensity*0.5);
+                ambientLight.intensity = 0.3 + intensity*0.4;
+                scene.fog.color.setHSL(0.6, 0.3, Math.max(0.1, intensity*0.8));
+                renderer.toneMappingExposure = 0.8;
+                
+                // Window lights off
+                windowLights.forEach(l => l.intensity = 0);
+            } else {
+                sunLight.intensity = 0.1;
+                ambientLight.intensity = 0.1;
+                scene.fog.color.setHex(0x050510);
+                renderer.toneMappingExposure = 0.5;
+                
+                // Window lights on
+                windowLights.forEach(l => l.intensity = 1);
+            }
+            
+            document.getElementById('timeSlider').value = timeOfDay;
+        }
+
+        function toggleTime() {
+            timePlaying = !timePlaying;
+            document.getElementById('playBtn').textContent = timePlaying ? '▶' : '❚❚';
+        }
+
+        function playHorn() {
+            if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            const filter = audioCtx.createBiquadFilter();
+            
+            osc.type = 'sawtooth';
+            osc.frequency.value = 80; // Low frequency
+            
+            filter.type = 'lowpass';
+            filter.frequency.value = 400;
+            
+            gain.gain.setValueAtTime(0.3, audioCtx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 2);
+            
+            osc.connect(filter);
+            filter.connect(gain);
+            gain.connect(audioCtx.destination);
+            
+            osc.start();
+            osc.stop(audioCtx.currentTime + 2);
+            
+            // Second blast
+            setTimeout(() => {
+                const osc2 = audioCtx.createOscillator();
+                const gain2 = audioCtx.createGain();
+                osc2.type = 'sawtooth';
+                osc2.frequency.value = 75;
+                gain2.gain.setValueAtTime(0.3, audioCtx.currentTime);
+                gain2.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 3);
+                osc2.connect(filter);
+                filter.connect(gain2);
+                gain2.connect(audioCtx.destination);
+                osc2.start();
+                osc2.stop(audioCtx.currentTime + 3);
+            }, 2500);
+        }
+
+        function toggleDeparture() {
+            const btn = document.getElementById('departBtn');
+            if (departureState === 'docked') {
+                departureState = 'departing';
+                departureTime = 0;
+                btn.textContent = 'RETURN';
+                btn.classList.remove('primary');
+                playHorn();
+            } else if (departureState === 'away' || departureState === 'departing') {
+                departureState = 'returning';
+                departureTime = 0;
+                btn.textContent = 'DEPARTURE';
+                btn.classList.add('primary');
+            }
+        }
+
+        function updateDeparture(dt) {
+            departureTime += dt;
+            
+            if (departureState === 'departing') {
+                // Phase 1: Retract gangways (0-3s)
+                if (departureTime < 3) {
+                    const factor = Math.max(0, 1 - departureTime/3);
+                    window.gangways.forEach(g => {
+                        g.scale.y = factor;
+                        g.position.y = CONFIG.quayLevel + 5 * factor;
+                    });
+                } else if (departureTime >= 3 && departureTime < 4) {
+                    window.gangways.forEach(g => g.visible = false);
+                }
+                
+                // Phase 2: Release lines (3-5s)
+                if (departureTime > 3 && departureTime < 5) {
+                    window.mooringLines.forEach(l => l.visible = false);
+                }
+                
+                // Phase 3: Tug pushes bow (5-15s)
+                if (departureTime > 5 && departureTime < 15) {
+                    const t = (departureTime - 5) / 10;
+                    // Tug moves to bow
+                    window.tugGroup.position.x = THREE.MathUtils.lerp(-180, -160, t);
+                    window.tugGroup.position.z = THREE.MathUtils.lerp(50, 20, t);
+                    // Ship rotates
+                    shipGroup.rotation.y = -t * 0.3; // Rotate westward
+                    shipGroup.position.z = t * 10;
+                }
+                
+                // Phase 4: Sail away (15s+)
+                if (departureTime > 15) {
+                    const t = departureTime - 15;
+                    shipGroup.position.x = -t * 5;
+                    shipGroup.position.z = 10 + t * 2;
+                    shipGroup.rotation.y = -0.3;
+                    
+                    if (t > 50) departureState = 'away';
+                }
+            } else if (departureState === 'returning') {
+                // Reverse animation
+                if (departureTime < 10) {
+                    const t = 1 - (departureTime / 10);
+                    shipGroup.position.x = -t * 50;
+                    shipGroup.position.z = t * 20;
+                    shipGroup.rotation.y = -t * 0.3;
+                    
+                    window.tugGroup.position.set(-180 + (1-t)*20, 2, 50 - (1-t)*30);
+                } else {
+                    // Restore gangways and lines
+                    window.gangways.forEach(g => {
+                        g.visible = true;
+                        g.scale.y = 1;
+                        g.position.y = CONFIG.quayLevel + 5;
+                    });
+                    window.mooringLines.forEach(l => l.visible = true);
+                    departureState = 'docked';
+                    shipGroup.position.set(0,0,0);
+                    shipGroup.rotation.set(0,0,0);
+                }
+            }
+        }
+
+        function setCamera(type) {
+            const ui = document.getElementById('ui');
+            if (pointerControls.isLocked) pointerControls.unlock();
+            
+            switch(type) {
+                case 'miradouro':
+                    camera.position.set(-100, 60, 50);
+                    orbitControls.target.set(0, 20, 0);
+                    orbitControls.minDistance = 50;
+                    break;
+                case 'waterfront':
+                    camera.position.set(40, 10, 60);
+                    orbitControls.target.set(0, 30, 0);
+                    orbitControls.minDistance = 20;
+                    break;
+                case 'aerial':
+                    camera.position.set(0, 150, 200);
+                    orbitControls.target.set(0, 0, 0);
+                    break;
+                case 'river':
+                    camera.position.set(50, 10, 150);
+                    orbitControls.target.set(0, 30, 0);
+                    break;
+                case 'deck':
+                    camera.position.set(0, 75, 0);
+                    orbitControls.target.set(0, 75, -100);
+                    break;
+                case 'walk':
+                    camera.position.set(80, CONFIG.quayLevel + 2, 80);
+                    pointerControls.lock();
+                    document.getElementById('crosshair').style.display = 'block';
+                    break;
+            }
+            orbitControls.update();
+        }
+
+        window.toggleUI = () => {
+            document.getElementById('ui').classList.toggle('hidden-ui');
+        };
+
+        window.setCamera = setCamera;
+        window.updateTime = updateTime;
+        window.toggleTime = toggleTime;
+        window.toggleDeparture = toggleDeparture;
+
+        // --- Main Loop ---
+
+        function animate() {
+            requestAnimationFrame(animate);
+            const dt = clock.getDelta();
+            const time = clock.getElapsedTime();
+
+            if (timePlaying) {
+                timeOfDay = (timeOfDay + dt * 0.5) % 24;
+                updateTime(timeOfDay);
+            }
+
+            if (departureState !== 'docked') {
+                updateDeparture(dt);
+            }
+
+            // Animate water
+            if (waterMesh) {
+                const positions = waterMesh.geometry.attributes.position;
+                for(let i=0; i<positions.count; i++) {
+                    const x = positions.getX(i);
+                    const z = positions.getZ(i);
+                    const y = Math.sin(x * 0.05 + time) * 0.5 + Math.cos(z * 0.03 + time * 0.8) * 0.5;
+                    positions.setY(i, y);
+                }
+                positions.needsUpdate = true;
+            }
+
+            // Animate tram
+            if (window.tram) {
+                window.tram.position.x = -30 + Math.sin(time * 0.5) * 20;
+                window.tram.position.z = -120 + Math.cos(time * 0.5) * 10;
+            }
+
+            // Animate passengers (simple circular movement)
+            if (passengerMesh) {
+                const dummy = new THREE.Object3D();
+                for(let i=0; i<100; i++) {
+                    const t = time * 0.5 + i * 0.1;
+                    const x = 80 + Math.cos(t) * (20 + i*0.5);
+                    const z = 40 + Math.sin(t) * 10;
+                    const y = CONFIG.quayLevel + 0.8;
+                    dummy.position.set(x, y, z);
+                    dummy.rotation.y = -t;
+                    dummy.updateMatrix();
+                    passengerMesh.setMatrixAt(i, dummy.matrix);
+                }
+                passengerMesh.instanceMatrix.needsUpdate = true;
+            }
+
+            // Animate seagulls
+            if (seagullMesh) {
+                const dummy = new THREE.Object3D();
+                for(let i=0; i<30; i++) {
+                    const t = time + i;
+                    const x = Math.cos(t * 0.5) * 100 + i*5;
+                    const z = Math.sin(t * 0.3) * 50 + i*3;
+                    const y = 50 + Math.sin(t) * 10;
+                    dummy.position.set(x, y, z);
+                    dummy.lookAt(x + Math.cos(t*0.5), y, z + Math.sin(t*0.3));
+                    dummy.updateMatrix();
+                    seagullMesh.setMatrixAt(i, dummy.matrix);
+                }
+                seagullMesh.instanceMatrix.needsUpdate = true;
+            }
+
+            // Update controls
+            if (pointerControls.isLocked) {
+                pointerControls.moveRight(0);
+                pointerControls.moveForward(0);
+            } else {
+                orbitControls.update();
+            }
+
+            renderer.render(scene, camera);
+        }
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        // Keyboard for walk mode
+        const keys = {};
+        window.addEventListener('keydown', (e) => keys[e.code] = true);
+        window.addEventListener('keyup', (e) => keys[e.code] = false);
+        
+        const walkSpeed = 15;
+        setInterval(() => {
+            if (pointerControls.isLocked) {
+                const forward = (keys['KeyW'] ? 1 : 0) - (keys['KeyS'] ? 1 : 0);
+                const right = (keys['KeyD'] ? 1 : 0) - (keys['KeyA'] ? 1 : 0);
+                
+                const dir = new THREE.Vector3();
+                camera.getWorldDirection(dir);
+                dir.y = 0; dir.normalize();
+                
+                const rightDir = new THREE.Vector3().crossVectors(dir, new THREE.Vector3(0,1,0));
+                
+                camera.position.addScaledVector(dir, forward * walkSpeed * 0.02);
+                camera.position.addScaledVector(rightDir, right * walkSpeed * 0.02);
+                camera.position.y = Math.max(camera.position.y, CONFIG.quayLevel + 2);
+            }
+        }, 16);
+
+        init();
+    </script>
+</body>
+</html>
