@@ -184,6 +184,7 @@ function loft(sections,mat,parent=jet,xoff=0){
   const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(p,3));g.setIndex(idx);g.computeVertexNormals();return mesh(g,mat,parent);
 }
 loft([[-8.4,.02,.02,0],[-7.4,.28,.20,.05],[-5.8,.68,.48,.08],[-3.8,1.02,.73,.03],[-1.5,1.48,.73,-.02],[1.4,1.63,.66,-.06],[4.6,1.45,.48,-.10],[5.8,.85,.35,-.08]],skin);
+var controlElevons=[],rudders=[],exhausts=[],flames=[];
 for(const side of [-1,1]){
   const sx=s=>s*side;
   prism([[sx(.75),-2.5],[sx(3.25),-.55],[sx(6.25),2.35],[sx(6.15),3.35],[sx(3.35),3.12],[sx(1.0),4.65]],.18,-.13,skin);
@@ -210,14 +211,277 @@ for(const side of [-1,1]){
   const rudder=new THREE.Group();rudder.position.set(0,.95,1.2);tail.add(rudder);tailPrism([[-.08,-.75],[.05,1.6],[.58,1.43],[.75,-.65]],.12,rudder,skin);rudders.push(rudder);
   const nav=mesh(new THREE.SphereGeometry(.085,8,6),new THREE.MeshBasicMaterial({color:side<0?0xff3344:0x55ffbb}));nav.position.set(sx(6.15),.02,2.9);
 }
-var controlElevons=[],rudders=[],exhausts=[],flames=[];
-// tailPrism is hoisted; arrays are populated after their declarations above by deferred construction correction.
+ // tailPrism is a hoisted function declaration; the control arrays are declared above before the jet is built.
 function tailPrism(points,thick,parent,mat){
   const n=points.length,p=[],idx=[];for(const x of [-thick/2,thick/2])for(const a of points)p.push(x,a[1],a[0]);
   for(let i=1;i<n-1;i++)idx.push(0,i,i+1,n,n+i+1,n+i);
   for(let i=0;i<n;i++){const j=(i+1)%n;idx.push(i,n+i,j,j,n+i,n+j)}
   const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(p,3));g.setIndex(idx);g.computeVertexNormals();return mesh(g,mat,parent);
 }
+
+// Flight simulation, HUD, cameras and exercise logic for the controls described in the UI.
+const simKeys={};
+let simThrottle=0,simSpeedKt=0,simHeading=0,simPitch=0,simRoll=0,simPaused=false;
+let simGearDown=true,simBrake=true,simCameraMode=0,simTime=0,simPulseReadyAt=0,simNetReadyAt=0;
+let simScore=0,simTags=0,simMode='exercise',simTouchPitch=0,simTouchRoll=0,simYawHold=0,simBrakeHold=false,simCameraSnapped=false,simToastTimer=0,simPulseFx=0;
+const simDrones=[];
+jet.rotation.order='YXZ';
+
+const simDronePositions=[[-420,130,-1200],[320,190,-2050],[850,100,-850],[-900,230,-2650],[220,320,-3250]];
+for(const dp of simDronePositions){
+  const droneGroup=new THREE.Group();
+  const droneMat=new THREE.MeshStandardMaterial({color:0xffb36b,metalness:.6,roughness:.35,emissive:0x332200});
+  const droneBody=new THREE.Mesh(new THREE.SphereGeometry(1.6,12,8),droneMat);
+  droneBody.scale.z=2.2;droneBody.castShadow=true;droneGroup.add(droneBody);
+  const droneRing=new THREE.Mesh(new THREE.TorusGeometry(2.7,.18,8,24),edgeMat);
+  droneRing.rotation.x=Math.PI/2;droneGroup.add(droneRing);
+  droneGroup.position.set(dp[0],dp[1],dp[2]);
+  droneGroup.userData={mat:droneMat,base:new THREE.Vector3(dp[0],dp[1],dp[2]),phase:Math.random()*6,tagged:false};
+  scene.add(droneGroup);simDrones.push(droneGroup);
+}
+
+const simPulseRing=new THREE.Mesh(new THREE.RingGeometry(.88,1,48),new THREE.MeshBasicMaterial({color:0x8df9ff,transparent:true,opacity:0,side:THREE.DoubleSide,depthWrite:false}));
+scene.add(simPulseRing);
+
+function simToast(main,sub=''){
+  const toastEl=$('toast');
+  toastEl.innerHTML=main+(sub?'<small>'+sub+'</small>':'');
+  toastEl.classList.add('show');
+  clearTimeout(simToastTimer);
+  simToastTimer=setTimeout(()=>toastEl.classList.remove('show'),2300);
+}
+function simResetGround(){
+  jet.position.set(0,1.15,250);
+  simHeading=0;simPitch=0;simRoll=0;simSpeedKt=0;simThrottle=0;
+  simGearDown=true;simBrake=true;simCameraSnapped=false;
+}
+function simAirStart(){
+  jet.position.set(0,350,1200);
+  simHeading=0;simPitch=0;simRoll=0;simSpeedKt=260;simThrottle=.65;
+  simGearDown=false;simBrake=false;simCameraSnapped=false;
+  simToast('AIRBORNE START','260 KT · GEAR UP');
+}
+function simToggleCamera(){
+  simCameraMode=(simCameraMode+1)%2;
+  $('cameraLabel').textContent=simCameraMode?'COCKPIT':'EXTERIOR / CHASE';
+  simCameraSnapped=false;
+}
+function simTogglePause(){
+  simPaused=!simPaused;
+  $('pause').style.display=simPaused?'grid':'none';
+  $('pauseBtn').textContent=simPaused?'RESUME':'PAUSE';
+}
+function simRestartExercise(){
+  simTags=0;simScore=0;simMode='exercise';simPulseReadyAt=0;simNetReadyAt=0;
+  for(const droneGroup of simDrones){droneGroup.userData.tagged=false;droneGroup.userData.mat.color.setHex(0xffb36b);}
+  $('modeTitle').textContent='Kestrel Range // Live Exercise';
+  $('objective').textContent='Tag 5 uncrewed drones. Non-destructive telemetry only.';
+  simToast('EXERCISE RESTARTED','5 DRONES ON RANGE');
+}
+function simToggleMode(){
+  if(simMode==='exercise'){
+    simMode='free';
+    $('modeTitle').textContent='Free Flight // Kestrel Range';
+    $('objective').textContent='Free flight. Press V to resume the exercise.';
+    simToast('FREE FLIGHT');
+  }else{
+    simMode='exercise';
+    $('modeTitle').textContent='Kestrel Range // Live Exercise';
+    $('objective').textContent=simTags>=5?'Exercise complete. Press X to restart.':'Tag 5 uncrewed drones. Non-destructive telemetry only.';
+    simToast('EXERCISE RESUMED');
+  }
+}
+function simTryTag(kind){
+  if(simPaused)return;
+  const isPulse=kind==='pulse';
+  const readyAt=isPulse?simPulseReadyAt:simNetReadyAt;
+  if(simTime<readyAt)return;
+  if(isPulse)simPulseReadyAt=simTime+6;else simNetReadyAt=simTime+10;
+  const range=isPulse?750:140;
+  let best=null,bestDist=Infinity;
+  for(const droneGroup of simDrones){
+    if(droneGroup.userData.tagged)continue;
+    const dist=jet.position.distanceTo(droneGroup.position);
+    if(dist<bestDist){bestDist=dist;best=droneGroup;}
+  }
+  simPulseRing.position.copy(best&&bestDist<=range?best.position:jet.position);
+  simPulseFx=1;
+  if(best&&bestDist<=range){
+    best.userData.tagged=true;
+    best.userData.mat.color.setHex(0x7dff9a);
+    simScore+=100;simTags++;
+    if(simTags>=5)$('objective').textContent='Exercise complete. Press X to restart or V for free flight.';
+    simToast('DRONE TAGGED',simTags+' / 5 · TELEMETRY LINKED');
+  }else{
+    simToast(isPulse?'LUMEN PULSE':'ECHO NET','NO DRONE IN RANGE');
+  }
+}
+function simUpdateHud(pulseLeft,netLeft){
+  $('spd').textContent=String(Math.round(simSpeedKt)).padStart(3,'0')+' KT';
+  $('alt').textContent=String(Math.round(Math.max(0,(jet.position.y-1.15)*3.281))).padStart(5,'0')+' FT';
+  $('eng').textContent=(simThrottle>.85?'AFTERBURNER':simThrottle>.02?'MIL':'IDLE')+' '+String(Math.round(simThrottle*100)).padStart(2,'0')+'%';
+  $('config').textContent=(simGearDown?'GEAR DOWN':'GEAR UP')+(simBrake||simBrakeHold?' · BRK':'');
+  $('aoa').textContent=(simPitch*DEG).toFixed(1)+'° / '+(1+Math.abs(simPitch)*1.8).toFixed(1)+' G';
+  const pulseEl=$('pulseCd'),netEl=$('netCd');
+  pulseEl.textContent=pulseLeft<=0?'READY':pulseLeft.toFixed(0)+'S';
+  pulseEl.className=pulseLeft<=0?'ready':'';
+  netEl.textContent=netLeft<=0?'READY':netLeft.toFixed(0)+'S';
+  netEl.className=netLeft<=0?'ready':'';
+  $('score').textContent=String(simScore).padStart(4,'0')+' / '+simTags+'·5';
+  document.querySelector('#progress i').style.width=(simTags/5*100)+'%';
+}
+
+addEventListener('keydown',e=>{
+  simKeys[e.code]=true;
+  if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space'].includes(e.code))e.preventDefault();
+  if(e.repeat)return;
+  if(e.code==='KeyG'){simGearDown=!simGearDown;simToast(simGearDown?'GEAR DOWN':'GEAR UP');}
+  else if(e.code==='KeyB'){simBrake=!simBrake;simToast(simBrake?'BRAKES ON':'BRAKES RELEASED');}
+  else if(e.code==='KeyC')simToggleCamera();
+  else if(e.code==='Space')simTryTag('pulse');
+  else if(e.code==='KeyN')simTryTag('net');
+  else if(e.code==='KeyV')simToggleMode();
+  else if(e.code==='KeyX')simRestartExercise();
+  else if(e.code==='KeyT')simAirStart();
+  else if(e.code==='KeyP')simTogglePause();
+  else if(e.code==='KeyR'){simResetGround();simToast('RUNWAY RESET','3250 FT TO DEPARTURE END');}
+});
+addEventListener('keyup',e=>{simKeys[e.code]=false;});
+addEventListener('resize',()=>{
+  camera.aspect=innerWidth/innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth,innerHeight);
+});
+
+$('airBtn').addEventListener('click',simAirStart);
+$('camBtn').addEventListener('click',simToggleCamera);
+$('pauseBtn').addEventListener('click',simTogglePause);
+$('resetBtn').addEventListener('click',()=>{simResetGround();simToast('RUNWAY RESET');});
+
+const simThrottleEl=$('throttle');
+simThrottleEl.addEventListener('input',()=>{simThrottle=simThrottleEl.value/100;});
+
+const simStickBase=$('stickBase'),simStickKnob=$('stickKnob');
+let simStickActive=false;
+function simStickMove(e){
+  const r=simStickBase.getBoundingClientRect();
+  let dx=e.clientX-(r.left+r.width/2),dy=e.clientY-(r.top+r.height/2);
+  const len=Math.hypot(dx,dy);
+  if(len>40){dx*=40/len;dy*=40/len;}
+  simTouchRoll=-dx/40;simTouchPitch=-dy/40;
+  simStickKnob.style.transform='translate('+dx+'px,'+dy+'px)';
+}
+function simStickRelease(){simStickActive=false;simTouchRoll=0;simTouchPitch=0;simStickKnob.style.transform='';}
+simStickBase.addEventListener('pointerdown',e=>{simStickActive=true;simStickBase.setPointerCapture(e.pointerId);simStickMove(e);});
+simStickBase.addEventListener('pointermove',e=>{if(simStickActive)simStickMove(e);});
+simStickBase.addEventListener('pointerup',simStickRelease);
+simStickBase.addEventListener('pointercancel',simStickRelease);
+
+for(const btn of document.querySelectorAll('#touchButtons button')){
+  btn.addEventListener('pointerdown',()=>{
+    const hold=btn.dataset.hold;
+    if(hold==='yawL')simYawHold=1;
+    else if(hold==='yawR')simYawHold=-1;
+    else if(hold==='brake')simBrakeHold=true;
+  });
+  const clearHold=()=>{
+    if(btn.dataset.hold==='yawL'||btn.dataset.hold==='yawR')simYawHold=0;
+    if(btn.dataset.hold==='brake')simBrakeHold=false;
+  };
+  btn.addEventListener('pointerup',clearHold);
+  btn.addEventListener('pointerleave',clearHold);
+  btn.addEventListener('pointercancel',clearHold);
+  btn.addEventListener('click',()=>{
+    const action=btn.dataset.action;
+    if(action==='gear'){simGearDown=!simGearDown;simToast(simGearDown?'GEAR DOWN':'GEAR UP');}
+    else if(action==='pulse')simTryTag('pulse');
+    else if(action==='net')simTryTag('net');
+    else if(action==='camera')simToggleCamera();
+  });
+}
+
+const simClock=new THREE.Clock();
+const simCamOffset=new THREE.Vector3(),simCamTarget=new THREE.Vector3(),simForward=new THREE.Vector3(),simUpAxis=new THREE.Vector3(0,1,0);
+function simAnimate(){
+  requestAnimationFrame(simAnimate);
+  const dt=Math.min(simClock.getDelta(),.05);
+  let pitchIn=0,rollIn=0,yawIn=0;
+  if(!simPaused){
+    simTime+=dt;
+    if(simKeys.KeyW)simThrottle=clamp(simThrottle+dt*.55,0,1);
+    if(simKeys.KeyS)simThrottle=clamp(simThrottle-dt*.55,0,1);
+    simThrottleEl.value=Math.round(simThrottle*100);
+    pitchIn=clamp((simKeys.ArrowUp?1:0)-(simKeys.ArrowDown?1:0)+simTouchPitch,-1,1);
+    rollIn=clamp((simKeys.ArrowLeft?1:0)-(simKeys.ArrowRight?1:0)+simTouchRoll,-1,1);
+    yawIn=clamp((simKeys.KeyQ?1:0)-(simKeys.KeyE?1:0)+simYawHold,-1,1);
+    const brakeEff=(simBrake||simBrakeHold)&&jet.position.y<=1.2;
+    const targetKt=brakeEff?0:simThrottle*320;
+    simSpeedKt+= (targetKt-simSpeedKt)*dt*(brakeEff?2.5:.22);
+    if(simSpeedKt<.05&&targetKt===0)simSpeedKt=0;
+    simPitch+=(pitchIn*.5-simPitch)*Math.min(1,dt*3.2);
+    simRoll+=(rollIn*.95-simRoll)*Math.min(1,dt*3.5);
+    simHeading+=yawIn*dt*(jet.position.y<=1.2&&simSpeedKt<30?.25:.5)+simRoll*dt*.35;
+    jet.rotation.y=simHeading;
+    jet.rotation.z=simRoll;
+    jet.rotation.x=simPitch;
+    simForward.set(0,Math.sin(simPitch),-1).normalize().applyAxisAngle(simUpAxis,simHeading);
+    const speedMs=simSpeedKt*.514444;
+    const vy=simForward.y*speedMs;
+    jet.position.addScaledVector(simForward,speedMs*dt);
+    jet.position.x=clamp(jet.position.x,-9500,9500);
+    jet.position.z=clamp(jet.position.z,-9500,9500);
+    if(jet.position.y<1.15){
+      if(vy<-7&&simSpeedKt>40){
+        $('damage').style.borderWidth='6px';
+        setTimeout(()=>{$('damage').style.borderWidth='0';},350);
+        simToast('HARD ARRIVAL','REDUCE SINK RATE BELOW 1100 FPM');
+      }
+      jet.position.y=1.15;
+      if(simSpeedKt<120)simPitch+=(0-simPitch)*Math.min(1,dt*4);
+      simRoll+=(0-simRoll)*Math.min(1,dt*5);
+      jet.rotation.x=simPitch;jet.rotation.z=simRoll;
+    }
+    if(jet.position.y>3000){jet.position.y=3000;simPitch=Math.min(simPitch,0);jet.rotation.x=simPitch;}
+    for(const droneGroup of simDrones){
+      const u=droneGroup.userData;
+      droneGroup.position.set(
+        u.base.x+Math.sin(simTime*.18+u.phase)*70,
+        u.base.y+Math.sin(simTime*.5+u.phase)*7,
+        u.base.z+Math.cos(simTime*.13+u.phase)*70
+      );
+      droneGroup.rotation.y+=dt*(u.tagged?.2:1.2);
+      droneGroup.rotation.z=Math.sin(simTime*.7+u.phase)*.15;
+    }
+    for(const elevon of controlElevons)elevon.rotation.x=-pitchIn*.35+rollIn*(elevon.userData.side||1)*.18;
+    for(const rudder of rudders)rudder.rotation.y=-yawIn*.4;
+    for(const exhaust of exhausts)exhaust.material.opacity=.18+simThrottle*.5;
+    for(const flame of flames){flame.material.opacity=simThrottle*.55;flame.scale.set(1,.4+simThrottle*1.1,1);}
+  }
+  jet.rotation.y=simHeading;jet.rotation.x=simPitch;jet.rotation.z=simRoll;
+  if(simCameraMode===1){
+    jet.updateMatrixWorld();
+    camera.position.copy(jet.localToWorld(new THREE.Vector3(0,.95,-1.8)));
+    camera.lookAt(jet.localToWorld(new THREE.Vector3(0,.65,-40)));
+  }else{
+    simCamOffset.set(10,4.2,-15).applyAxisAngle(simUpAxis,simHeading);
+    simCamTarget.copy(jet.position).add(simCamOffset);
+    if(!simCameraSnapped){camera.position.copy(simCamTarget);simCameraSnapped=true;}
+    else camera.position.lerp(simCamTarget,1-Math.exp(-Math.max(dt,.001)*5));
+    camera.lookAt(jet.position.x,jet.position.y+.5,jet.position.z);
+  }
+  if(simPulseFx>0){
+    simPulseFx=Math.max(0,simPulseFx-dt*.65);
+    const s=12+(1-simPulseFx)*650;
+    simPulseRing.scale.set(s,s,s);
+    simPulseRing.material.opacity=simPulseFx*.8;
+    simPulseRing.lookAt(camera.position);
+  }else simPulseRing.material.opacity=0;
+  simUpdateHud(Math.max(0,simPulseReadyAt-simTime),Math.max(0,simNetReadyAt-simTime));
+  renderer.render(scene,camera);
+}
+simResetGround();
+simUpdateHud(0,0);
+simAnimate();
 </script>
 </body>
 </html>
