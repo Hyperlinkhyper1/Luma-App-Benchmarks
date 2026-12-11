@@ -1,0 +1,834 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Atmosphere — Weather Simulation Benchmark</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{height:100%;overflow:hidden;background:#000;font-family:system-ui,-apple-system,sans-serif;color:#fff}
+  #canvas-container{position:absolute;inset:0}
+  canvas{display:block;width:100%;height:100%}
+  .panel{position:absolute;background:rgba(0,0,0,0.55);backdrop-filter:blur(8px);border-radius:10px;padding:10px;font-size:12px;pointer-events:auto;border:1px solid rgba(255,255,255,0.1)}
+  #readings{top:10px;left:10px;min-width:140px;line-height:1.6}
+  #readings h1{font-size:13px;margin-bottom:6px;opacity:.9}
+  #controls{top:10px;right:10px;min-width:180px;display:flex;flex-direction:column;gap:6px}
+  #radarCanvas{position:absolute;top:10px;right:10px;width:220px;height:220px;border-radius:10px;background:#000;border:2px solid rgba(255,255,255,0.15);display:none}
+  #timeline{bottom:10px;left:50%;transform:translateX(-50%);width:min(800px,96vw);display:flex;align-items:center;gap:8px;padding:10px 14px}
+  #timeline input[type=range]{flex:1;cursor:pointer}
+  #timeline button{background:rgba(255,255,255,0.15);border:none;color:#fff;border-radius:6px;padding:6px 10px;cursor:pointer;font-size:12px}
+  #timeline button:hover{background:rgba(255,255,255,0.25)}
+  #presetList{position:absolute;right:10px;top:140px;max-height:calc(100vh - 160px);overflow:auto;display:flex;flex-direction:column;gap:4px}
+  .btn{background:rgba(255,255,255,0.12);border:1px solid rgba(255,255,255,0.08);color:#fff;padding:7px 10px;border-radius:6px;cursor:pointer;font-size:12px;text-align:left}
+  .btn:hover,.btn.on{background:rgba(255,255,255,0.28)}
+  .row{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+  label{opacity:.8}
+  select,input{background:rgba(0,0,0,0.6);color:#fff;border:1px solid rgba(255,255,255,0.2);border-radius:4px;padding:3px 5px;font-size:12px}
+  #toast{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);padding:10px 18px;background:rgba(0,0,0,0.7);border-radius:8px;pointer-events:none;opacity:0;transition:opacity .3s}
+</style>
+</head>
+<body>
+<div id="canvas-container"></div>
+<canvas id="radarCanvas" width="256" height="256"></canvas>
+
+<div id="readings" class="panel">
+  <h1>Surface Conditions</h1>
+  <div id="stats">Initializing…</div>
+</div>
+
+<div id="controls" class="panel">
+  <div class="row"><label>Camera</label><select id="camSel"><option>Aerial</option><option>Ground</option></select></div>
+  <div class="row"><label>Time of Day</label><input id="tod" type="range" min="0" max="1" step="0.01" value="0.35"></div>
+  <div class="row"><label>Sim Speed</label><input id="simSpeed" type="range" min="0" max="5" step="0.1" value="1"></div>
+  <div class="row"><button id="playBtn">Pause</button><button id="replayBtn">Replay</button></div>
+  <div class="row"><label><input type="checkbox" id="radarToggle"> Radar</label><label style="margin-left:8px"><input type="checkbox" id="flashToggle"> Reduced flash</label></div>
+</div>
+
+<div id="presetList" class="panel" style="background:transparent;border:none;backdrop-filter:none;padding:0;">
+  <div class="row" style="font-weight:700;opacity:.9;padding:0 4px 4px">Presets</div>
+</div>
+
+<div id="timeline" class="panel">
+  <button id="phase0">Wall Cloud</button>
+  <button id="phase1">Funnel</button>
+  <button id="phase2">Mature</button>
+  <button id="phase3">Rope Out</button>
+  <button id="phase4">Dissipate</button>
+  <input id="seek" type="range" min="0" max="180" value="60">
+</div>
+
+<div id="toast"></div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+/* ============================================
+   UTILITIES
+   ============================================ */
+const rng=(()=>{let s=12345678;return ()=>{s^=s<<13;s^=s>>>17;s^=s<<5;return (s>>>0)/4294967296}})();
+const lerp=(a,b,t)=>a+(b-a)*t;
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const hash2=(x,y)=>{let s=Math.sin(x*12.9898+y*78.233)*43758.5453;return s-Math.floor(s)};
+const noise2=(x,y)=>{let i=Math.floor(x),j=Math.floor(y),f=x-i,g=y-j;let u=f*f*(3-2*f),v=g*g*(3-2*g);let A=hash2(i,j),B=hash2(i+1,j),C=hash2(i,j+1),D=hash2(i+1,j+1);return lerp(lerp(A,B,u),lerp(C,D,u),v)};
+function fbm(x,y,oct=4){let v=0,a=0.5;for(let k=0;k<oct;k++){v+=a*noise2(x,y);x*=2;y*=2;a*=0.5}return v}
+
+function makeRadialTexture(){
+  const c=document.createElement('canvas');c.width=c.height=128;
+  const x=c.getContext('2d');
+  const g=x.createRadialGradient(64,64,0,64,64,64);
+  g.addColorStop(0,'rgba(255,255,255,1)');
+  g.addColorStop(.5,'rgba(240,248,255,.6)');
+  g.addColorStop(1,'rgba(255,255,255,0)');
+  x.fillStyle=g;x.fillRect(0,0,128,128);
+  return new THREE.CanvasTexture(c);
+}
+function makeRainbowTexture(){
+  const c=document.createElement('canvas');c.width=256;c.height=1;
+  const x=c.getContext('2d'),g=x.createLinearGradient(0,0,256,0);
+  ['#f00','#ff0','#0f0','#0ff','#00f','#f0f'].forEach((col,i)=>g.addColorStop(i/5,col));
+  x.fillStyle=g;x.fillRect(0,0,256,1);
+  return new THREE.CanvasTexture(c);
+}
+function toast(t){const el=document.getElementById('toast');el.textContent=t;el.style.opacity=1;setTimeout(()=>el.style.opacity=0,1200)}
+
+/* ============================================
+   STATE
+   ============================================ */
+const S={
+  time:0, speed:1, paused:false,
+  preset:'Tornadic Supercell',
+  phase:'Mature',
+  temp:22, dewp:14, press:1012, humid:0.62,
+  windV:new THREE.Vector3(4,0,2), windSpeed:5,
+  cloudCover:0.8, visibility:12,
+  precipRate:0, precipType:'none',
+  tornado:0, tornadoW:1, tornadoH:1,
+  tornadoType:'wedge',
+  hail:0, lightning:0, flood:0,
+  snowAccum:0, wetness:0, iceGlaze:0,
+  dust:0, waterLevel:-10,
+  redFlash:false, showRadar:false,
+  sunPos:new THREE.Vector3(100,150,50),
+  env:'day'
+};
+
+/* ============================================
+   BUILD CLOUD GEOMETRY (displaceable)
+   ============================================ */
+function buildCloudMesh(geo, opts={}){
+  const mat=new THREE.MeshStandardMaterial({
+    color:opts.color||0xffffff,
+    roughness:0.9, metalness:0.1,
+    transparent:true, opacity:opts.opacity||0.85,
+    depthWrite:false, side:THREE.DoubleSide,
+    alphaMap:makeRadialTexture(), alphaTest:0.02
+  });
+  const mesh=new THREE.Mesh(geo,mat);
+  mesh.userData.base=geo.attributes.position.array.slice();
+  mesh.userData.norm=geo.attributes.normal.array.slice();
+  mesh.userData.freq=opts.freq||0.08; mesh.userData.amp=opts.amp||2.5;
+  return mesh;
+}
+function displaceCloud(mesh,time){
+  const p=mesh.geometry.attributes.position.array;
+  const b=mesh.userData.base, n=mesh.userData.norm;
+  const f=mesh.userData.freq, a=mesh.userData.amp;
+  for(let i=0;i<p.length;i+=3){
+    let x=b[i], y=b[i+1], z=b[i+2];
+    let d=noise2(x*f+time*0.2,y*f+time*0.1)*a;
+    p[i]=x+n[i]*d; p[i+1]=y+n[i+1]*d; p[i+2]=z+n[i+2]*d;
+  }
+  mesh.geometry.attributes.position.needsUpdate=true;
+  mesh.geometry.computeVertexNormals();
+}
+
+/* ============================================
+   MAIN APP
+   ============================================ */
+class App{
+constructor(){
+  this.container=document.getElementById('canvas-container');
+  this.renderer=new THREE.WebGLRenderer({antialias:true});
+  this.renderer.setSize(window.innerWidth,window.innerHeight);
+  this.renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
+  this.renderer.toneMapping=THREE.ACESFilmicToneMapping;
+  this.container.appendChild(this.renderer.domElement);
+
+  this.scene=new THREE.Scene();
+  this.scene.fog=new THREE.FogExp2(0xcce0ff,0.0015);
+
+  const aspect=window.innerWidth/window.innerHeight;
+  this.airCam=new THREE.PerspectiveCamera(45,aspect,0.1,8000);
+  this.airCam.position.set(-120,60,120);
+
+  this.groundCam=new THREE.PerspectiveCamera(60,aspect,0.1,8000);
+  this.groundCam.position.set(90,2.2,90);
+
+  this.activeCam=this.airCam;
+
+  this.controls=new OrbitControls(this.activeCam,this.renderer.domElement);
+  this.controls.enableDamping=true; this.controls.maxPolarAngle=Math.PI/2+0.2;
+
+  this.buildLights();
+  this.buildTerrain();
+  this.buildVegetation();
+  this.buildWater();
+  this.buildClouds();
+  this.buildPrecip();
+  this.buildFunnel();
+  this.buildRainbow();
+  this.buildRadarCanvas();
+
+  this.setupUI();
+  this.setPreset('Tornadic Supercell');
+
+  window.addEventListener('resize',()=>this.onResize());
+  this.clock=new THREE.Clock();
+
+  // start at mature supercell / early tornado per prompt
+  S.time=72;
+  this.animate();
+}
+
+buildLights(){
+  this.amb=new THREE.HemisphereLight(0x87ceeb,0x332211,0.6);
+  this.scene.add(this.amb);
+
+  this.sun=new THREE.DirectionalLight(0xfff5e6,1.8);
+  this.sun.position.copy(S.sunPos);
+  this.sun.castShadow=true;
+  this.sun.shadow.camera.top=200;this.sun.shadow.camera.bottom=-200;
+  this.sun.shadow.camera.left=-200;this.sun.shadow.camera.right=200;
+  this.scene.add(this.sun);
+
+  this.flash=new THREE.PointLight(0xaabbff,0,1200);
+  this.flash.position.set(0,60,0);
+  this.scene.add(this.flash);
+}
+
+buildTerrain(){
+  const seg=128;
+  const geo=new THREE.PlaneGeometry(3000,3000,seg,seg);
+  const pos=geo.attributes.position.array;
+  for(let i=0;i<pos.length;i+=3){
+    let x=pos[i], y=pos[i+1]; // plane created flat, y is up after rotation
+    // before rotateX, local z will become world y
+    // local x/z
+    let h=(fbm(x*0.003,y*0.003,6)*80)+(fbm(x*0.015,y*0.015,4)*8);
+    h-=10; pos[i+2]=h; // local z
+  }
+  geo.computeVertexNormals();
+  geo.rotateX(-Math.PI/2);
+
+  this.terrainMat=new THREE.MeshStandardMaterial({color:0x5a7a3a,roughness:0.95,flatShading:false});
+  // inject snow/wet/ice uniforms
+  this.terrainMat.onBeforeCompile=(shader)=>{
+    shader.uniforms.uSnow={value:0};
+    shader.uniforms.uWet={value:0};
+    shader.uniforms.uIce={value:0};
+    this.terrainMat.userData.shader=shader;
+    shader.fragmentShader=`uniform float uSnow; uniform float uWet; uniform float uIce;\n`+shader.fragmentShader;
+    shader.fragmentShader=shader.fragmentShader.replace('#include <dithering_fragment>',
+      `#include <dithering_fragment>
+       vec3 col=gl_FragColor.rgb;
+       col=mix(col,col*0.55,uWet);
+       col=mix(col,vec3(0.95,0.95,1.0),uSnow);
+       col=mix(col,vec3(0.8,0.9,1.0),uIce*0.8);
+       gl_FragColor.rgb=col;`);
+  };
+  this.terrain=new THREE.Mesh(geo,this.terrainMat);
+  this.terrain.receiveShadow=true;
+  this.scene.add(this.terrain);
+}
+
+buildVegetation(){
+  const dummy=new THREE.Object3D();
+  // trees: trunks + canopies
+  const trunkGeo=new THREE.CylinderGeometry(0.3,0.6,2.5,6);
+  trunkGeo.translate(0,1.25,0);
+  const trunkMat=new THREE.MeshStandardMaterial({color:0x5a3a22});
+  this.trunks=new THREE.InstancedMesh(trunkGeo,trunkMat,350);
+  this.trunks.castShadow=true;this.trunks.receiveShadow=true;
+  const canopyGeo=new THREE.ConeGeometry(2.2,5,6);
+  canopyGeo.translate(0,4,0);
+  const canopyMat=new THREE.MeshStandardMaterial({color:0x2d6a2a,roughness:0.8});
+  // wind sway injection
+  canopyMat.onBeforeCompile=(shader)=>{
+    shader.uniforms.uWind={value:new THREE.Vector2(0,0)};
+    this.canopyShader=shader;
+    shader.vertexShader=`uniform vec2 uWind;\n`+shader.vertexShader;
+    shader.vertexShader=shader.vertexShader.replace('#include <begin_vertex>',
+      `#include <begin_vertex>
+       float bend=max(0.0,position.y-1.0)*0.08;
+       transformed.x+=uWind.x*bend;
+       transformed.z+=uWind.y*bend;`);
+  };
+  this.canopies=new THREE.InstancedMesh(canopyGeo,canopyMat,350);
+  this.canopies.castShadow=true;
+
+  const grassGeo=new THREE.PlaneGeometry(0.8,1.2);
+  grassGeo.translate(0,0.6,0);
+  const grassMat=new THREE.MeshStandardMaterial({color:0x4a8a3a,side:THREE.DoubleSide});
+  this.grass=new THREE.InstancedMesh(grassGeo,grassMat,1200);
+  this.scene.add(this.trunks,this.canopies,this.grass);
+
+  const pos=this.terrain.geometry.attributes.position.array;
+  const stride=128;
+  let ti=0,ci=0,gi=0;
+  for(let i=0;i<pos.length;i+=3){
+    if(Math.random()>0.018) continue; // sparse placement
+    const x=pos[i], y=pos[i+1], z=pos[i+2];
+    // only place where not too steep (use normal approximation rough)
+    if(y<1) continue; // near water skip
+    if(ti<350){
+      dummy.position.set(x,y,z);
+      dummy.scale.setScalar(0.8+Math.random()*0.6);
+      dummy.rotation.y=Math.random()*Math.PI*2;
+      dummy.updateMatrix();
+      this.trunks.setMatrixAt(ti,dummy.matrix);
+      this.canopies.setMatrixAt(ti,dummy.matrix);
+      ti++;
+    }
+  }
+  // grass
+  for(let k=0;k<1200;k++){
+    const x=(Math.random()-0.5)*2000;
+    const z=(Math.random()-0.5)*2000;
+    const y=this.sampleHeight(x,z);
+    if(y<0.5){k--;continue}
+    dummy.position.set(x,y,z);
+    dummy.scale.setScalar(0.6+Math.random()*0.8);
+    dummy.rotation.y=Math.random()*Math.PI;
+    dummy.updateMatrix();
+    this.grass.setMatrixAt(gi++,dummy.matrix);
+  }
+  this.trunks.count=ti;this.canopies.count=ti;this.grass.count=gi;
+}
+sampleHeight(x,z){
+  // approximate since we used fbm above; recompute same formula
+  return (fbm(x*0.003,z*0.003,6)*80)+(fbm(x*0.015,z*0.015,4)*8)-10;
+}
+
+buildWater(){
+  const geo=new THREE.PlaneGeometry(3000,3000);
+  geo.rotateX(-Math.PI/2);
+  this.waterMat=new THREE.MeshStandardMaterial({color:0x224466,roughness:0.1,metalness:0.5,transparent:true,opacity:0.75});
+  this.water=new THREE.Mesh(geo,this.waterMat);
+  this.water.position.y=-7;
+  this.scene.add(this.water);
+}
+
+buildClouds(){
+  // Anvil
+  this.anvil=buildCloudMesh(new THREE.SphereGeometry(40,32,16),{freq:0.05,amp:3});
+  this.anvil.scale.set(1,0.18,0.7);
+  this.anvil.position.set(0,38,0);
+  this.scene.add(this.anvil);
+  // Updraft tower
+  this.tower=buildCloudMesh(new THREE.IcosahedronGeometry(1,3),{freq:0.2,amp:2});
+  this.tower.scale.set(12,35,12);
+  this.tower.position.set(0,22,0);
+  this.scene.add(this.tower);
+  // Wall cloud
+  this.wall=buildCloudMesh(new THREE.TorusGeometry(10,3,16,32),{freq:0.15,amp:1.2});
+  this.wall.scale.set(1,0.35,1);
+  this.wall.position.set(0,4,0);
+  this.scene.add(this.wall);
+  // Ambient field clouds (multiple small puffs)
+  this.fieldClouds=[];
+  for(let i=0;i<8;i++){
+    const m=buildCloudMesh(new THREE.IcosahedronGeometry(1,2),{freq:0.3,amp:1.5});
+    m.scale.setScalar(8+Math.random()*12);
+    m.position.set((Math.random()-0.5)*300,18+Math.random()*12,(Math.random()-0.5)*300);
+    this.scene.add(m);
+    this.fieldClouds.push(m);
+  }
+}
+
+buildPrecip(){
+  const n=12000;
+  const geo=new THREE.BufferGeometry();
+  const pos=new Float32Array(n*3);
+  for(let i=0;i<n;i++){pos[i*3]=(Math.random()-0.5)*400;pos[i*3+1]=Math.random()*60;pos[i*3+2]=(Math.random()-0.5)*400}
+  geo.setAttribute('position',new THREE.BufferAttribute(pos,3));
+  this.rainMat=new THREE.PointsMaterial({color:0xaaccff,size:0.6,transparent:true,opacity:0.6,depthWrite:false});
+  this.rain=new THREE.Points(geo,this.rainMat);
+  this.scene.add(this.rain);
+
+  const g2=new THREE.BufferGeometry();
+  const p2=new Float32Array(n*3);
+  for(let i=0;i<n;i++){p2[i*3]=(Math.random()-0.5)*400;p2[i*3+1]=Math.random()*60;p2[i*3+2]=(Math.random()-0.5)*400;}
+  g2.setAttribute('position',new THREE.BufferAttribute(p2,3));
+  this.snowMat=new THREE.PointsMaterial({color:0xffffff,size:0.7,transparent:true,opacity:0.7,depthWrite:false});
+  this.snow=new THREE.Points(g2,this.snowMat);
+  this.scene.add(this.snow);
+  const nd=3000,pd=new Float32Array(nd*3),gd=new THREE.BufferGeometry();
+  for(let i=0;i<nd;i++){pd[i*3]=(Math.random()-0.5)*200;pd[i*3+1]=Math.random()*10;pd[i*3+2]=(Math.random()-0.5)*200;}
+  gd.setAttribute('position',new THREE.BufferAttribute(pd,3));
+  this.dustMat=new THREE.PointsMaterial({color:0xccbbaa,size:1.2,transparent:true,opacity:0.5,depthWrite:false});
+  this.dust=new THREE.Points(gd,this.dustMat);
+  this.scene.add(this.dust);
+  const nl=1500,pl=new Float32Array(nl*3),gl=new THREE.BufferGeometry();
+  for(let i=0;i<nl;i++){pl[i*3]=(Math.random()-0.5)*50;pl[i*3+1]=Math.random()*20;pl[i*3+2]=(Math.random()-0.5)*50;}
+  gl.setAttribute('position',new THREE.BufferAttribute(pl,3));
+  this.leafMat=new THREE.PointsMaterial({color:0x8a5a2a,size:0.8,transparent:true,opacity:0.8,depthWrite:false});
+  this.leaves=new THREE.Points(gl,this.leafMat);
+  this.scene.add(this.leaves);
+}
+
+buildFunnel(){
+  const geo=new THREE.CylinderGeometry(2,0.1,1,16,1,true);
+  geo.translate(0,-0.5,0);
+  this.funnelMat=new THREE.MeshStandardMaterial({
+    color:0xdddddd,roughness:0.4,metalness:0.1,
+    transparent:true,opacity:0.4,depthWrite:false,side:THREE.DoubleSide
+  });
+  this.funnel=new THREE.Mesh(geo,this.funnelMat);
+  this.funnel.position.set(0,8,0);
+  this.funnel.visible=false;
+  this.scene.add(this.funnel);
+
+  this.subVortices=[];
+  for(let i=0;i<3;i++){
+    const sg=new THREE.CylinderGeometry(0.6,0.05,1,8,1,true);
+    sg.translate(0,-0.5,0);
+    const sm=new THREE.MeshStandardMaterial({
+      color:0xcccccc,transparent:true,opacity:0.3,depthWrite:false,side:THREE.DoubleSide
+    });
+    const sv=new THREE.Mesh(sg,sm);
+    sv.position.set(0,3+Math.random()*2,0);
+    sv.visible=false;
+    this.scene.add(sv);
+    this.subVortices.push({mesh:sv,angle:Math.random()*Math.PI*2,radius:2+Math.random()*3,speed:2+Math.random()*2});
+  }
+}
+
+buildRainbow(){
+  const tex=makeRainbowTexture();
+  const geo=new THREE.TorusGeometry(140,3,16,100,Math.PI);
+  this.rainbowMat=new THREE.MeshBasicMaterial({
+    map:tex,transparent:true,opacity:0,side:THREE.DoubleSide,depthWrite:false
+  });
+  this.rainbow=new THREE.Mesh(geo,this.rainbowMat);
+  this.rainbow.position.set(0,20,-100);
+  this.rainbow.rotation.set(Math.PI/2,0,-Math.PI/4);
+  this.scene.add(this.rainbow);
+}
+
+buildRadarCanvas(){
+  this.radarCanvas=document.getElementById('radarCanvas');
+  this.radarCtx=this.radarCanvas.getContext('2d');
+}
+
+setupUI(){
+  const playBtn=document.getElementById('playBtn');
+  const replayBtn=document.getElementById('replayBtn');
+  const radarToggle=document.getElementById('radarToggle');
+  const flashToggle=document.getElementById('flashToggle');
+  const seek=document.getElementById('seek');
+  const tod=document.getElementById('tod');
+  const simSpeed=document.getElementById('simSpeed');
+  const camSel=document.getElementById('camSel');
+
+  playBtn.textContent='Pause';
+  playBtn.addEventListener('click',()=>{
+    S.paused=!S.paused;
+    playBtn.textContent=S.paused?'Play':'Pause';
+  });
+  replayBtn.addEventListener('click',()=>{
+    S.time=0;
+    this.setPreset(S.preset);
+  });
+  radarToggle.addEventListener('click',()=>{
+    S.showRadar=!S.showRadar;
+    this.radarCanvas.style.display=S.showRadar?'block':'none';
+    radarToggle.classList.toggle('active',S.showRadar);
+  });
+  flashToggle.addEventListener('change',(e)=>{
+    S.redFlash=e.target.checked;
+  });
+  seek.addEventListener('input',(e)=>{
+    S.time=parseFloat(e.target.value);
+    if(S.preset.includes('Tornadic')) this.updateTornadicPhase();
+  });
+  tod.addEventListener('input',(e)=>{
+    const t=parseFloat(e.target.value);
+    const ang=(t/24)*Math.PI*2-Math.PI/2;
+    S.sunPos.set(Math.cos(ang)*200,Math.sin(ang)*200,50);
+  });
+  simSpeed.addEventListener('input',(e)=>{
+    S.speed=parseFloat(e.target.value);
+  });
+  camSel.addEventListener('change',(e)=>{
+    this.activeCam=e.target.value==='aerial'?this.airCam:this.groundCam;
+    this.controls.object=this.activeCam;
+    this.controls.update();
+  });
+  const phaseTimes=[0,25,50,85,130];
+  ['phase0','phase1','phase2','phase3','phase4'].forEach((id,idx)=>{
+    document.getElementById(id).addEventListener('click',()=>{
+      S.time=phaseTimes[idx];
+      if(S.preset.includes('Tornadic')) this.updateTornadicPhase();
+    });
+  });
+
+  const presets=['Tornadic Supercell','Non-Tornadic Supercell','Fair Weather','Cool / Damp','Convective','Tropical Cyclone','Winter','Dry / Windy','Rainbow'];
+  const list=document.getElementById('presetList');
+  presets.forEach(name=>{
+    const b=document.createElement('button');
+    b.textContent=name;
+    b.addEventListener('click',()=>this.setPreset(name));
+    list.appendChild(b);
+  });
+}
+
+setPreset(name){
+  S.preset=name;
+  S.time=0;
+  S.tornado=0;S.tornadoW=1;S.tornadoH=1;S.tornadoType='wedge';
+  S.hail=0;S.lightning=0;S.flood=0;S.dust=0;
+  S.snowAccum=0;S.wetness=0;S.iceGlaze=0;
+  S.precipRate=0;S.precipType='none';
+  S.visibility=12;S.cloudCover=0.2;S.windSpeed=5;
+  S.windV.set(4,0,2);
+
+  if(name==='Tornadic Supercell'){
+    S.time=72;S.cloudCover=0.9;S.precipRate=0.6;S.precipType='rain';
+    S.temp=22;S.dewp=14;S.press=998;S.humid=0.75;
+    S.windSpeed=18;S.windV.set(12,0,4);S.hail=0.3;
+    S.lightning=0.8;S.visibility=4;
+    this.updateTornadicPhase();
+  }else if(name==='Non-Tornadic Supercell'){
+    S.time=40;S.cloudCover=0.85;S.precipRate=0.5;S.precipType='rain';
+    S.temp=20;S.dewp=13;S.press=1002;S.humid=0.7;
+    S.windSpeed=16;S.windV.set(10,0,3);S.hail=0.7;
+    S.lightning=0.5;S.visibility=5;
+    S.tornado=0;
+  }else if(name==='Fair Weather'){
+    S.cloudCover=0.15;S.temp=25;S.dewp=10;S.press=1015;
+    S.humid=0.4;S.windSpeed=3;S.windV.set(2,0,1);
+    S.visibility=24;
+  }else if(name==='Cool / Damp'){
+    S.cloudCover=0.7;S.temp=8;S.dewp=7;S.press=1008;
+    S.humid=0.9;S.windSpeed=5;S.windV.set(3,0,0);
+    S.precipRate=0.15;S.precipType='drizzle';
+    S.visibility=6;S.wetness=0.6;
+  }else if(name==='Convective'){
+    S.cloudCover=0.6;S.temp=28;S.dewp=20;S.press=1005;
+    S.humid=0.8;S.windSpeed=8;S.windV.set(6,0,2);
+    S.precipRate=0.4;S.precipType='rain';
+    S.lightning=0.6;S.hail=0.2;S.visibility=8;
+  }else if(name==='Tropical Cyclone'){
+    S.cloudCover=0.95;S.temp=29;S.dewp=26;S.press=980;
+    S.humid=0.9;S.windSpeed=35;S.windV.set(20,0,10);
+    S.precipRate=0.9;S.precipType='rain';S.visibility=2;
+    S.waterLevel=-4;
+  }else if(name==='Winter'){
+    S.cloudCover=0.8;S.temp=-4;S.dewp=-6;S.press=1020;
+    S.humid=0.8;S.windSpeed=12;S.windV.set(8,0,2);
+    S.precipRate=0.3;S.precipType='snow';S.visibility=3;
+    S.snowAccum=0.6;
+  }else if(name==='Dry / Windy'){
+    S.cloudCover=0.1;S.temp=38;S.dewp=-5;S.press=1002;
+    S.humid=0.1;S.windSpeed=22;S.windV.set(15,0,5);
+    S.dust=0.8;S.visibility=5;
+  }else if(name==='Rainbow'){
+    S.cloudCover=0.3;S.temp=22;S.dewp=12;S.press=1010;
+    S.humid=0.6;S.windSpeed=5;S.windV.set(3,0,1);
+    S.precipRate=0.1;S.precipType='rain';S.visibility=14;
+    S.wetness=0.4;
+  }
+  toast('Preset: '+name);
+}
+
+updateTornadicPhase(){
+  const t=S.time;
+  let ph='Developing';
+  if(t<20){ph='Developing';S.tornado=0;}
+  else if(t<40){ph='Wall Cloud';S.tornado=lerp(0,0.2,(t-20)/20);}
+  else if(t<65){ph='Funnel Formation';S.tornado=lerp(0.2,0.5,(t-40)/25);S.tornadoW=1.2;S.tornadoH=lerp(0.3,1,(t-40)/25);S.tornadoType='wedge';}
+  else if(t<95){ph='Mature Tornado';S.tornado=lerp(0.5,1,(t-65)/30);S.tornadoW=lerp(1.2,1.8,(t-65)/30);S.tornadoH=1;if(t>80)S.tornadoType='multi-vortex';}
+  else if(t<120){ph='Rain-wrapped';S.tornado=lerp(1,0.7,(t-95)/25);S.tornadoW=2.2;S.tornadoH=0.8;S.tornadoType='rain-wrapped';}
+  else if(t<150){ph='Roping Out';S.tornado=lerp(0.7,0.2,(t-120)/30);S.tornadoW=lerp(2.2,0.4,(t-120)/30);S.tornadoH=lerp(0.8,0.2,(t-120)/30);S.tornadoType='rope';}
+  else{ph='Dissipating';S.tornado=lerp(0.2,0,Math.min(1,(t-150)/30));S.tornadoW=0.2;S.tornadoH=0.1;}
+  S.phase=ph;
+  S.precipRate=(t>40&&t<120)?0.7:0.4;
+}
+
+updateEnvironment(dt){
+  const fcolor=new THREE.Color();
+  if(S.preset==='Winter') fcolor.set(0xddeeff);
+  else if(S.preset==='Dry / Windy') fcolor.set(0xeaddcc);
+  else if(this.sun.position.y<0) fcolor.set(0x0a0a1a);
+  else fcolor.set(0xcce0ff);
+  this.scene.fog.color.lerp(fcolor,0.05);
+
+  const targetD=S.visibility<2?0.008:S.visibility<5?0.004:0.0015;
+  this.scene.fog.density=lerp(this.scene.fog.density,targetD,0.05);
+
+  this.sun.position.lerp(S.sunPos,0.05);
+  const isNight=this.sun.position.y<0;
+  this.sun.intensity=isNight?0:lerp(this.sun.intensity,Math.max(0.2,1.8*(1-S.cloudCover*0.7)),0.05);
+  this.amb.intensity=isNight?0.15:lerp(this.amb.intensity,0.6*(1-S.cloudCover*0.5),0.05);
+  this.amb.groundColor.setHex(isNight?0x111122:0x332211);
+
+  if(this.terrainMat.userData.shader){
+    const sh=this.terrainMat.userData.shader;
+    sh.uniforms.uSnow.value=lerp(sh.uniforms.uSnow.value,S.snowAccum,0.02);
+    sh.uniforms.uWet.value=lerp(sh.uniforms.uWet.value,S.wetness,0.02);
+    sh.uniforms.uIce.value=lerp(sh.uniforms.uIce.value,S.iceGlaze,0.02);
+  }
+
+  this.water.position.y=lerp(this.water.position.y,S.waterLevel,0.02);
+
+  if(this.canopyShader){
+    const wx=S.windV.x*0.3,wz=S.windV.z*0.3;
+    this.canopyShader.uniforms.uWind.value.lerp(new THREE.Vector2(wx,wz),0.05);
+  }
+
+  if(Math.random()<S.lightning*dt*0.5){
+    this.flash.intensity=200+Math.random()*400;
+    this.flash.color.setHex(S.redFlash?0xffaaaa:0xaabbff);
+  }else{
+    this.flash.intensity=lerp(this.flash.intensity,0,0.15);
+  }
+}
+
+updateParticles(dt){
+  const w=S.windV;
+  const rv=20*dt*S.speed;
+  const sv=3*dt*S.speed;
+  const pf=S.precipRate;
+  this.rain.visible=pf>0&&S.precipType!=='snow';
+  this.snow.visible=pf>0&&S.precipType==='snow';
+
+  const rpos=this.rain.geometry.attributes.position.array;
+  for(let i=0;i<12000;i++){
+    if(Math.random()>pf){rpos[i*3+1]=200;continue;}
+    rpos[i*3]+=w.x*dt*S.speed*0.5;
+    rpos[i*3+1]-=rv;
+    rpos[i*3+2]+=w.z*dt*S.speed*0.5;
+    if(rpos[i*3+1]<-20){
+      rpos[i*3]=(Math.random()-0.5)*400;
+      rpos[i*3+1]=60+Math.random()*40;
+      rpos[i*3+2]=(Math.random()-0.5)*400;
+    }
+  }
+  this.rain.geometry.attributes.position.needsUpdate=true;
+
+  const spos=this.snow.geometry.attributes.position.array;
+  for(let i=0;i<12000;i++){
+    if(Math.random()>pf){spos[i*3+1]=200;continue;}
+    spos[i*3]+=(w.x+Math.sin(S.time+i)*2)*dt*S.speed*0.3;
+    spos[i*3+1]-=sv;
+    spos[i*3+2]+=(w.z+Math.cos(S.time+i)*2)*dt*S.speed*0.3;
+    if(spos[i*3+1]<-20){
+      spos[i*3]=(Math.random()-0.5)*400;
+      spos[i*3+1]=60+Math.random()*40;
+      spos[i*3+2]=(Math.random()-0.5)*400;
+    }
+  }
+  this.snow.geometry.attributes.position.needsUpdate=true;
+
+  const dpos=this.dust.geometry.attributes.position.array;
+  this.dust.visible=S.dust>0;
+  for(let i=0;i<3000;i++){
+    dpos[i*3]+=(w.x*1.5+Math.random()-0.5)*dt*S.speed;
+    dpos[i*3+1]+=(Math.random()-0.5)*dt*S.speed*2;
+    dpos[i*3+2]+=(w.z*1.5+Math.random()-0.5)*dt*S.speed;
+    if(Math.abs(dpos[i*3])>200) dpos[i*3]-=Math.sign(dpos[i*3])*400;
+    if(Math.abs(dpos[i*3+2])>200) dpos[i*3+2]-=Math.sign(dpos[i*3+2])*400;
+    if(dpos[i*3+1]<0) dpos[i*3+1]=Math.random()*10;
+    if(dpos[i*3+1]>12) dpos[i*3+1]=0;
+  }
+  this.dust.geometry.attributes.position.needsUpdate=true;
+  this.dustMat.opacity=S.dust*0.6;
+
+  const lpos=this.leaves.geometry.attributes.position.array;
+  const hasTornado=S.tornado>0.1 && S.preset.includes('Tornadic');
+  if(hasTornado){
+    const angSpeed=5*dt*S.speed*S.tornado;
+    for(let i=0;i<1500;i++){
+      let lx=lpos[i*3],lz=lpos[i*3+2];
+      let dist=Math.sqrt(lx*lx+lz*lz);
+      if(dist<2||dist>60){
+        const a=Math.random()*Math.PI*2;
+        const r=15+Math.random()*25;
+        lx=Math.cos(a)*r;
+        lz=Math.sin(a)*r;
+        lpos[i*3]=lx;
+        lpos[i*3+2]=lz;
+        lpos[i*3+1]=Math.random()*8;
+      } else {
+        const angle=Math.atan2(lz,lx)+angSpeed*dt*2/(dist+2);
+        const nd=dist-2*dt*S.speed*S.tornado;
+        lpos[i*3]=Math.cos(angle)*nd;
+        lpos[i*3+2]=Math.sin(angle)*nd;
+        lpos[i*3+1]+=(Math.random()-0.5)*dt*S.speed*4;
+        if(lpos[i*3+1]<0) lpos[i*3+1]=Math.random()*4;
+      }
+    }
+  } else {
+    for(let i=0;i<1500;i++){
+      lpos[i*3+1]=-1000;
+    }
+  }
+  this.leaves.geometry.attributes.position.needsUpdate=true;
+}
+
+updateClouds(dt){
+  if(this.cloudField && this.cloudField.geometry){
+    const cpos=this.cloudField.geometry.attributes.position.array;
+    const w=S.windV;
+    const spd=dt*S.speed*0.15;
+    for(let i=0;i<cpos.length/3;i++){
+      cpos[i*3]+=w.x*spd;
+      cpos[i*3+2]+=w.z*spd;
+      if(cpos[i*3]>400) cpos[i*3]-=800;
+      if(cpos[i*3]<-400) cpos[i*3]+=800;
+      if(cpos[i*3+2]>400) cpos[i*3+2]-=800;
+      if(cpos[i*3+2]<-400) cpos[i*3+2]+=800;
+    }
+    this.cloudField.geometry.attributes.position.needsUpdate=true;
+  }
+  const hasWall=S.tornado>0.05 || (S.preset.includes('Supercell') && S.time>20);
+  if(this.wallCloud){
+    this.wallCloud.visible=hasWall;
+    if(hasWall){
+      const s=1+S.tornado*2.5;
+      this.wallCloud.scale.set(s,s,s);
+      this.wallCloud.rotation.y+=dt*S.speed*0.6*Math.max(S.tornado,0.3);
+    }
+  }
+  const showFunnel=S.tornado>0.15 && S.preset.includes('Tornadic');
+  if(this.funnel){
+    this.funnel.visible=showFunnel;
+    if(showFunnel){
+      const topR=1+S.tornadoW*4;
+      const botR=0.1+S.tornadoW*0.4;
+      const hh=8+S.tornadoH*35;
+      this.funnel.scale.set(topR,hh,botR);
+      this.funnel.rotation.z=Math.sin(S.time*0.8)*0.08*S.tornado;
+      this.funnel.position.y=6+hh*0.5;
+      this.funnelMat.opacity=0.15+S.tornado*0.45;
+    }
+  }
+  if(this.subVortices){
+    this.subVortices.forEach((sv,i)=>{
+      const show=showFunnel && S.tornadoType==='multi-vortex' && S.tornado>0.35;
+      sv.mesh.visible=show;
+      if(show){
+        sv.angle+=sv.speed*dt*S.speed*S.tornado;
+        const r=sv.radius*(0.8+Math.sin(S.time*2.5+i)*0.3);
+        sv.mesh.position.x=Math.cos(sv.angle)*r;
+        sv.mesh.position.z=Math.sin(sv.angle)*r;
+        const sh=2+S.tornado*6;
+        sv.mesh.scale.set(0.5+S.tornadoW*0.5,sh,0.5+S.tornadoW*0.5);
+      }
+    });
+  }
+  if(this.rainbowMat){
+    const targetOp=S.preset==='Rainbow'?0.55:0;
+    this.rainbowMat.opacity+=(targetOp-this.rainbowMat.opacity)*0.01;
+  }
+}
+
+updateRadar(){
+  if(!S.showRadar || !this.radarCtx) return;
+  const ctx=this.radarCtx;
+  const w=this.radarCanvas.width;
+  const h=this.radarCanvas.height;
+  ctx.fillStyle='#020202';
+  ctx.fillRect(0,0,w,h);
+  ctx.strokeStyle='#112211';
+  ctx.lineWidth=1;
+  for(let i=1;i<=4;i++){
+    ctx.beginPath();
+    ctx.arc(w/2,h/2,i*(w/2-6)/4,0,Math.PI*2);
+    ctx.stroke();
+  }
+  ctx.strokeStyle='#223322';
+  ctx.beginPath();
+  ctx.moveTo(w/2,4);ctx.lineTo(w/2,h-4);
+  ctx.moveTo(4,h/2);ctx.lineTo(w-4,h/2);
+  ctx.stroke();
+  const cx=w/2;
+  const cy=h/2;
+  if(S.precipRate>0){
+    const g=ctx.createRadialGradient(cx+10,cy-10,8,cx+10,cy-10,70);
+    g.addColorStop(0,'rgba(0,240,0,0.85)');
+    g.addColorStop(0.4,'rgba(240,220,0,0.6)');
+    g.addColorStop(0.7,'rgba(240,0,0,0.4)');
+    g.addColorStop(1,'rgba(160,0,200,0.1)');
+    ctx.fillStyle=g;
+    ctx.beginPath();
+    ctx.arc(cx+10,cy-10,70,0,Math.PI*2);
+    ctx.fill();
+    if(S.preset.includes('Supercell')){
+      ctx.fillStyle='rgba(200,0,200,0.5)';
+      ctx.beginPath();
+      ctx.arc(cx-25,cy+15,20,0,Math.PI*1.7,true);
+      ctx.lineTo(cx-35,cy+5);
+      ctx.fill();
+    }
+  }
+  if(S.tornado>0.2 || (S.preset.includes('Supercell') && S.time>30)){
+    ctx.fillStyle='rgba(0,60,255,0.55)';
+    ctx.beginPath();
+    ctx.arc(cx-18,cy,10,0,Math.PI*2);
+    ctx.fill();
+    ctx.fillStyle='rgba(255,30,0,0.55)';
+    ctx.beginPath();
+    ctx.arc(cx+18,cy,10,0,Math.PI*2);
+    ctx.fill();
+  }
+}
+
+animate(){
+  requestAnimationFrame(()=>this.animate());
+  if(!S.paused){
+    const dt=Math.min(0.016*S.speed,0.1);
+    S.time+=dt;
+    if(S.preset.includes('Tornadic')) this.updateTornadicPhase();
+    this.updateEnvironment(dt);
+    this.updateParticles(dt);
+    this.updateClouds(dt);
+    this.updateRadar();
+    const el=document.getElementById('readings');
+    const wind=Math.hypot(S.windV.x,S.windV.z).toFixed(1);
+    const pType=S.precipType==='none'?'None':S.precipType;
+    el.innerHTML=`<div><b>${S.preset}</b> ${S.phase?'| '+S.phase:''}</div>
+    <div>Temp ${S.temp.toFixed(1)}°C  Dewp ${S.dewp.toFixed(1)}°C  Press ${S.press.toFixed(0)} hPa</div>
+    <div>Wind ${wind} m/s  Vis ${S.visibility.toFixed(1)} km  Precip ${pType}</div>`;
+    document.getElementById('stats').textContent=`Tornado ${(S.tornado*100).toFixed(0)}% | Hail ${(S.hail*100).toFixed(0)}% | Lightning ${(S.lightning*100).toFixed(0)}%`;
+    document.getElementById('seek').value=Math.min(S.time,180);
+  }
+  this.controls.update();
+  this.renderer.render(this.scene,this.activeCam);
+}
+
+onResize(){
+  const aspect=window.innerWidth/window.innerHeight;
+  this.groundCam.aspect=aspect;
+  this.groundCam.updateProjectionMatrix();
+  this.airCam.aspect=aspect;
+  this.airCam.updateProjectionMatrix();
+  this.renderer.setSize(window.innerWidth,window.innerHeight);
+}
+}
+
+const app=new App();
+window.addEventListener('resize',()=>app.onResize());
+</script>
+</body>
+</html>
