@@ -1,0 +1,637 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>3D PC Benchmark</title>
+<style>
+  body, html { margin:0; padding:0; width:100%; height:100%; overflow:hidden; background:#000; font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif; }
+  #canvas-container { position:absolute; top:0; left:0; width:100%; height:100%; }
+  #ui-overlay {
+    position:absolute; bottom:20px; right:20px;
+    width:260px; max-height:80vh; overflow-y:auto;
+    background:rgba(20,20,20,0.85);
+    border:1px solid #444; border-radius:10px; padding:12px;
+    color:#e0e0e0; box-shadow:0 4px 15px rgba(0,0,0,0.6);
+    z-index:10; pointer-events:auto;
+  }
+  #power-btn {
+    width:60px; height:60px; border-radius:50%; border:none;
+    background:linear-gradient(135deg,#333,#111); cursor:pointer;
+    position:relative; margin-bottom:12px;
+  }
+  #power-led {
+    position:absolute; top:50%; left:50%;
+    width:20px; height:20px; border-radius:50%;
+    background:#0f0; transform:translate(-50%,-50%);
+    opacity:0.2; transition:opacity 0.3s;
+  }
+  #power-btn:hover { background:linear-gradient(135deg,#555,#222); }
+  #rgb-picker { width:100%; margin-bottom:12px; cursor:pointer; }
+  .control-row { display:flex; align-items:center; justify-content:space-between; margin-bottom:8px; }
+  .control-row label { flex:1; font-size:0.9em; }
+  .control-row input[type=range] { flex:2; margin-left:8px; }
+  .small-btn {
+    background:#333; border:1px solid #555; color:#ccc;
+    padding:4px 8px; border-radius:4px; cursor:pointer; font-size:0.85em;
+  }
+  .small-btn:hover { background:#555; }
+  #status { margin-top:12px; font-size:0.85em; line-height:1.4; }
+  #boot-msgs {
+    margin-top:8px; font-size:0.8em; color:#0f0; text-align:center;
+    opacity:0; transition:opacity 0.5s;
+  }
+</style>
+</head>
+<body>
+<div id="canvas-container"></div>
+<div id="ui-overlay">
+  <button id="power-btn" title="Power"><div id="power-led"></div></button>
+  <div>RGB: <input type="color" id="rgb-picker" value="#00ff00"></div>
+  <div class="control-row"><label>Fan Speed:</label><input type="range" id="fan-speed" min="0" max="100" value="50"></div>
+  <div class="control-row"><label>CPU Load:</label><input type="range" id="cpu-load" min="0" max="100" value="0"></div>
+  <div class="control-row"><label>RGB Mode:</label><button id="rgb-mode" class="small-btn">Static</button></div>
+  <div class="control-row"><button id="sleep-mode" class="small-btn">Sleep</button><button id="benchmark" class="small-btn">Benchmark</button></div>
+  <div id="status">
+    CPU Temp: <span id="cpu-temp">--°C</span><br>
+    System: <span id="sys-status">OFF</span>
+  </div>
+  <div id="boot-msgs"></div>
+</div>
+
+<script src="https://unpkg.com/three@0.154.0/build/three.min.js"></script>
+<script src="https://unpkg.com/three@0.154.0/examples/jsm/controls/OrbitControls.js"></script>
+<script>
+  // ==================== THREE.JS SETUP ====================
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 10000);
+  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+  renderer.setPixelRatio(window.devicePixelRatio);
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  document.getElementById('canvas-container').appendChild(renderer.domElement);
+
+  const controls = new THREE.OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.05;
+  controls.minDistance = 200;
+  controls.maxDistance = 2000;
+  controls.target.set(0, 0, 0);
+  camera.position.set(800, 500, 800);
+  controls.update();
+
+  // Lighting
+  const ambientLight = new THREE.AmbientLight(0x404040, 0.2);
+  scene.add(ambientLight);
+
+  const pointLight = new THREE.PointLight(0x00ff00, 1.5, 1500);
+  pointLight.position.set(0, 200, 0);
+  scene.add(pointLight);
+
+  // ==================== GLOBAL STATE ====================
+  const components = {
+    case: null, motherboard: null, cpu: null, cpuCooler: null, cpuFan: null,
+    gpu: null, gpuFans: [], caseFans: [], ramSticks: [], ledStrip: null, powerSupply: null
+  };
+
+  let isPowered = false;
+  let powerSequenceActive = false;
+  let currentRGB = new THREE.Color(0x00ff00);
+  const FAN_BASE_SPEED = 0.02;
+  const COOLER_BASE_SPEED = 0.01;
+  const GPU_FAN_BASE_SPEED = 0.03;
+  const LED_PULSE_SPEED = 0.02;
+  const BOOT_SEQUENCE_DURATION = 3000;
+
+  // ==================== UI REFERENCES ====================
+  const powerBtn = document.getElementById('power-btn');
+  const powerLed = document.getElementById('power-led');
+  const rgbPicker = document.getElementById('rgb-picker');
+  const fanSpeedSlider = document.getElementById('fan-speed');
+  const cpuLoadSlider = document.getElementById('cpu-load');
+  const rgbModeBtn = document.getElementById('rgb-mode');
+  const sleepModeBtn = document.getElementById('sleep-mode');
+  const benchmarkBtn = document.getElementById('benchmark');
+  const cpuTempSpan = document.getElementById('cpu-temp');
+  const sysStatusSpan = document.getElementById('sys-status');
+  const bootMsgsDiv = document.getElementById('boot-msgs');
+
+  // ==================== HELPERS ====================
+  function createGroup(name) {
+    const g = new THREE.Group();
+    g.name = name;
+    scene.add(g);
+    return g;
+  }
+
+  // Generic fan (vertical axis)
+  function createFanGroup(position, axis = new THREE.Vector3(0,1,0)) {
+    const group = new THREE.Group();
+    // Hub
+    const hubGeo = new THREE.CylinderGeometry(8, 8, 3, 16);
+    const hubMat = new THREE.MeshStandardMaterial({
+      color: 0x333333, metalness: 0.8, roughness: 0.3,
+      emissive: 0x00ff00, emissiveIntensity: 0
+    });
+    const hub = new THREE.Mesh(hubGeo, hubMat);
+    group.add(hub);
+    // Blades
+    const bladeMat = new THREE.MeshStandardMaterial({
+      color: 0x222222, metalness: 0.7, roughness: 0.4,
+      emissive: 0x00ff00, emissiveIntensity: 0
+    });
+    const bladeCount = 4;
+    const bladeLength = 30; // radial reach
+    const bladeWidth = 2;   // thickness
+    const bladeDepth = 20;  // axial length
+    for (let i = 0; i < bladeCount; i++) {
+      const angle = (i / bladeCount) * Math.PI * 2;
+      const bladeGeo = new THREE.BoxGeometry(bladeLength, bladeWidth, bladeDepth);
+      const blade = new THREE.Mesh(bladeGeo, bladeMat);
+      blade.position.set(bladeLength / 2, 0, 0);
+      blade.rotation.y = angle;
+      group.add(blade);
+    }
+    group.position.copy(position);
+    group.rotation.copy(axis);
+    return group;
+  }
+
+  // ==================== COMPONENTS CREATION ====================
+  // Case
+  function createCase() {
+    const caseGroup = createGroup('case');
+    const caseGeo = new THREE.BoxGeometry(300, 500, 200);
+    const caseMat = new THREE.MeshStandardMaterial({
+      color: 0x2a2a2a, metalness: 0.9, roughness: 0.2,
+      emissive: 0x000000, emissiveIntensity: 0
+    });
+    const caseMesh = new THREE.Mesh(caseGeo, caseMat);
+    caseMesh.receiveShadow = true;
+    caseMesh.castShadow = true;
+    caseGroup.add(caseMesh);
+
+    // Front panel (thin)
+    const frontPanelGeo = new THREE.BoxGeometry(298, 498, 5);
+    const frontPanel = new THREE.Mesh(frontPanelGeo, caseMat);
+    frontPanel.position.set(0, 0, -95);
+    caseGroup.add(frontPanel);
+
+    // Bolts
+    const boltMat = new THREE.MeshStandardMaterial({
+      color: 0x555555, metalness: 0.8, roughness: 0.3
+    });
+    for (let y = -240; y <= 240; y += 80) {
+      for (let z = -80; z <= 80; z += 60) {
+        const boltGeo = new THREE.CylinderGeometry(4, 4, 8, 8);
+        const bolt = new THREE.Mesh(boltGeo, boltMat);
+        bolt.position.set(120, y, z);
+        bolt.rotation.y = Math.PI / 2;
+        caseGroup.add(bolt);
+      }
+    }
+
+    // Power supply
+    const psuGeo = new THREE.BoxGeometry(80, 120, 200);
+    const psuMat = new THREE.MeshStandardMaterial({
+      color: 0x444444, metalness: 0.85, roughness: 0.2,
+      emissive: 0x111111, emissiveIntensity: 0
+    });
+    const psu = new THREE.Mesh(psuGeo, psuMat);
+    psu.position.set(-130, -250, 0);
+    psu.castShadow = true;
+    caseGroup.add(psu);
+    components.powerSupply = psu;
+
+    // Case fans (intake/exhaust)
+    const fanTop = createFanGroup(new THREE.Vector3(0, 250, 100), new THREE.Vector3(0,1,0));
+    components.caseFans.push(fanTop);
+    caseGroup.add(fanTop);
+
+    const fanBottom = createFanGroup(new THREE.Vector3(0, -250, -100), new THREE.Vector3(0,1,0));
+    components.caseFans.push(fanBottom);
+    caseGroup.add(fanBottom);
+
+    components.case = caseGroup;
+    return caseGroup;
+  }
+
+  // Motherboard
+  function createMotherboard() {
+    const mbGroup = createGroup('motherboard');
+    const mbGeo = new THREE.BoxGeometry(260, 130, 4);
+    const mbMat = new THREE.MeshStandardMaterial({
+      color: 0x006400, metalness: 0.1, roughness: 0.5,
+      emissive: 0x004400, emissiveIntensity: 0
+    });
+    const mb = new THREE.Mesh(mbGeo, mbMat);
+    mb.position.set(0, -250, -90);
+    mbGroup.add(mb);
+
+    // CPU socket
+    const cpuSocketGeo = new THREE.CylinderGeometry(30, 30, 2, 32);
+    const cpuSocketMat = new THREE.MeshStandardMaterial({
+      color: 0x333333, metalness: 0.8, roughness: 0.2
+    });
+    const cpuSocket = new THREE.Mesh(cpuSocketGeo, cpuSocketMat);
+    cpuSocket.position.set(-80, 0, 2);
+    mbGroup.add(cpuSocket);
+
+    // CPU
+    const cpuGeo = new THREE.BoxGeometry(60, 60, 4);
+    const cpuMat = new THREE.MeshStandardMaterial({
+      color: 0x555555, metalness: 0.9, roughness: 0.1,
+      emissive: 0x00ff00, emissiveIntensity: 0
+    });
+    const cpu = new THREE.Mesh(cpuGeo, cpuMat);
+    cpu.position.set(-80, 0, 6);
+    mbGroup.add(cpu);
+    components.cpu = cpu;
+
+    // RAM sticks
+    for (let i = 0; i < 2; i++) {
+      const ramGeo = new THREE.BoxGeometry(30, 120, 3);
+      const ramMat = new THREE.MeshStandardMaterial({
+        color: 0x004d00, metalness: 0.1, roughness: 0.5,
+        emissive: 0x00ff00, emissiveIntensity: 0
+      });
+      const ram = new THREE.Mesh(ramGeo, ramMat);
+      ram.position.set(-110 + i * 40, 30, 6);
+      mbGroup.add(ram);
+      components.ramSticks.push(ram);
+    }
+
+    components.motherboard = mbGroup;
+    return mbGroup;
+  }
+
+  // CPU Cooler
+  function createCPUCOoler() {
+    const coolerGroup = createGroup('cpuCooler');
+    // Central column
+    const columnGeo = new THREE.CylinderGeometry(20, 20, 80, 32);
+    const columnMat = new THREE.MeshStandardMaterial({
+      color: 0x888888, metalness: 0.9, roughness: 0.1,
+      emissive: 0x00ff00, emissiveIntensity: 0
+    });
+    const column = new THREE.Mesh(columnGeo, columnMat);
+    column.position.set(80, -250, -70);
+    coolerGroup.add(column);
+
+    // Fins
+    const finMat = new THREE.MeshStandardMaterial({
+      color: 0xbbbbbb, metalness: 0.8, roughness: 0.2,
+      emissive: 0x00ff00, emissiveIntensity: 0
+    });
+    const finCount = 8;
+    const finRadius = 55;
+    const finThickness = 2;
+    for (let i = 0; i < finCount; i++) {
+      const angle = (i / finCount) * Math.PI * 2;
+      const finGeo = new THREE.BoxGeometry(finThickness, 60, finThickness);
+      const fin = new THREE.Mesh(finGeo, finMat);
+      fin.position.set(Math.cos(angle) * finRadius, 0, Math.sin(angle) * finRadius);
+      fin.rotation.y = angle + Math.PI/2;
+      coolerGroup.add(fin);
+    }
+
+    // Fan on top
+    const cpuFan = createFanGroup(new THREE.Vector3(80, -250 + 80, -70), new THREE.Vector3(0,1,0));
+    coolerGroup.add(cpuFan);
+    components.cpuFan = cpuFan;
+
+    components.cpuCooler = coolerGroup;
+    return coolerGroup;
+  }
+
+  // GPU
+  function createGPU() {
+    const gpuGroup = createGroup('gpu');
+    const gpuGeo = new THREE.BoxGeometry(300, 70, 250);
+    const gpuMat = new THREE.MeshStandardMaterial({
+      color: 0x404040, metalness: 0.95, roughness: 0.1,
+      emissive: 0x00ff00, emissiveIntensity: 0
+    });
+    const gpu = new THREE.Mesh(gpuGeo, gpuMat);
+    gpu.position.set(150, -120, 0);
+    gpu.castShadow = true;
+    gpu.receiveShadow = true;
+    gpuGroup.add(gpu);
+    components.gpu = gpu;
+
+    // Side fans
+    const fanLeft = createFanGroup(new THREE.Vector3(150, -120, -120), new THREE.Vector3(0,1,0));
+    gpuGroup.add(fanLeft);
+    components.gpuFans.push(fanLeft);
+
+    const fanRight = createFanGroup(new THREE.Vector3(150, -120, 120), new THREE.Vector3(0,1,0));
+    gpuGroup.add(fanRight);
+    components.gpuFans.push(fanRight);
+
+    return gpuGroup;
+  }
+
+  // LED Strip
+  function createLEDStrip() {
+    const stripGroup = createGroup('ledStrip');
+    const stripGeo = new THREE.BoxGeometry(10, 200, 5);
+    const stripMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff, metalness: 0.1, roughness: 0.8,
+      emissive: 0x00ff00, emissiveIntensity: 0.5,
+      transparent: true, opacity: 0.8
+    });
+    const strip = new THREE.Mesh(stripGeo, stripMat);
+    strip.position.set(-150, 0, -95);
+    stripGroup.add(strip);
+    components.ledStrip = strip;
+    return stripGroup;
+  }
+
+  // ==================== POWER & UI LOGIC ====================
+  function showBootMessage(msg) {
+    bootMsgsDiv.style.opacity = 1;
+    bootMsgsDiv.textContent = msg;
+    setTimeout(() => {
+      bootMsgsDiv.style.opacity = 0;
+      setTimeout(() => (bootMsgsDiv.textContent = ''), 500);
+    }, 1500);
+  }
+
+  function togglePower() {
+    if (powerSequenceActive) return;
+    if (!isPowered) {
+      // Power ON sequence
+      isPowered = true;
+      sysStatusSpan.textContent = 'ON';
+      powerLed.style.opacity = 0.8;
+      // Boot messages
+      bootMsgsDiv.style.opacity = 1;
+      showBootMessage('Booting system...');
+      setTimeout(() => showBootMessage('Loading kernel...'), 800);
+      setTimeout(() => showBootMessage('Initializing hardware...'), 1600);
+      powerSequenceActive = true;
+
+      setTimeout(() => {
+        powerSequenceActive = false;
+        setComponentEmissive(currentRGB);
+        bootMsgsDiv.style.opacity = 0;
+        setTimeout(() => (bootMsgsDiv.textContent = ''), 500);
+      }, BOOT_SEQUENCE_DURATION);
+    } else {
+      // Power OFF sequence
+      isPowered = false;
+      sysStatusSpan.textContent = 'OFF';
+      powerLed.style.opacity = 0.2;
+      bootMsgsDiv.style.opacity = 1;
+      showBootMessage('Shutting down...');
+      fadeEmissiveTo(new THREE.Color(0x000000), 800, () => {
+        pointLight.color.setHex(0x000000);
+        pointLight.intensity = 0;
+        setComponentEmissive(currentRGB); // all emissive reset (now black)
+      });
+      setTimeout(() => {
+        bootMsgsDiv.style.opacity = 0;
+        setTimeout(() => (bootMsgsDiv.textContent = ''), 500);
+      }, 1000);
+    }
+  }
+
+  function setComponentEmissive(color) {
+    if (components.cpu) {
+      components.cpu.material.emissive.set(color);
+      components.cpu.material.emissiveIntensity = 0.5;
+    }
+    if (components.cpuCooler) {
+      components.cpuCooler.children.forEach(child => {
+        if (child.material) {
+          child.material.emissive.set(color);
+          child.material.emissiveIntensity = 0.3;
+        }
+      });
+    }
+    if (components.gpu) {
+      components.gpu.material.emissive.set(color);
+      components.gpu.material.emissiveIntensity = 0.4;
+    }
+    components.gpuFans.forEach(fan => {
+      fan.children.forEach(child => {
+        if (child.material) {
+          child.material.emissive.set(color);
+          child.material.emissiveIntensity = 0.5;
+        }
+      });
+    });
+    components.caseFans.forEach(fan => {
+      fan.children.forEach(child => {
+        if (child.material) {
+          child.material.emissive.set(color);
+          child.material.emissiveIntensity = 0.5;
+        }
+      });
+    });
+    components.ramSticks.forEach(ram => {
+      if (ram.material) {
+        ram.material.emissive.set(color);
+        ram.material.emissiveIntensity = 0.2;
+      }
+    });
+    if (components.ledStrip) {
+      components.ledStrip.material.emissive.set(color);
+      components.ledStrip.material.emissiveIntensity = 0.6;
+    }
+    if (components.powerSupply) {
+      components.powerSupply.material.emissive.set(color);
+      components.powerSupply.material.emissiveIntensity = 0.2;
+    }
+    // Update point light
+    pointLight.color.copy(color);
+    pointLight.intensity = 1.5;
+  }
+
+  function fadeEmissiveTo(targetColor, duration, callback) {
+    const startTime = Date.now();
+    const startColor = new THREE.Color();
+    const emissiveMeshes = [];
+    function collect(obj) {
+      if (obj.material && obj.material.emissive) emissiveMeshes.push(obj);
+      obj.children.forEach(c => collect(c));
+    }
+    collect(scene);
+    function fade() {
+      const elapsed = Date.now() - startTime;
+      const t = Math.min(elapsed / duration, 1);
+      const cur = new THREE.Color().lerpColors(new THREE.Color(0x000000), targetColor, t);
+      emissiveMeshes.forEach(m => {
+        if (m.material && m.material.emissive) m.material.emissive.copy(cur);
+      });
+      if (t < 1) {
+        requestAnimationFrame(fade);
+      } else {
+        if (callback) callback();
+      }
+    }
+    fade();
+  }
+
+  // ==================== UI EVENT LISTENERS ====================
+  powerBtn.addEventListener('click', togglePower);
+
+  rgbPicker.addEventListener('input', (e) => {
+    const hex = e.target.value;
+    currentRGB.setHex(hex.replace('#', '0x'));
+    if (isPowered) setComponentEmissive(currentRGB);
+  });
+
+  fanSpeedSlider.addEventListener('input', () => {});
+  cpuLoadSlider.addEventListener('input', (e) => {
+    const load = parseFloat(e.target.value);
+    const temp = 30 + load * 1.2;
+    cpuTempSpan.textContent = temp.toFixed(0) + '°C';
+    if (components.cpu) {
+      components.cpu.material.emissiveIntensity = 0.2 + (load / 100) * 1.5;
+    }
+  });
+
+  let rgbMode = 'static';
+  rgbModeBtn.addEventListener('click', () => {
+    if (rgbMode === 'static') { rgbMode = 'breath'; rgbModeBtn.textContent = 'Breath'; }
+    else if (rgbMode === 'breath') { rgbMode = 'rainbow'; rgbModeBtn.textContent = 'Rainbow'; }
+    else { rgbMode = 'static'; rgbModeBtn.textContent = 'Static'; }
+  });
+
+  let isSleep = false;
+  sleepModeBtn.addEventListener('click', () => {
+    isSleep = !isSleep;
+    if (isSleep) {
+      sleepModeBtn.textContent = 'Wake';
+      pointLight.intensity = 0.2;
+      components.caseFans.concat(components.gpuFans).forEach(fan => {
+        fan.children.forEach(child => {
+          if (child.material && child.material.emissive) child.material.emissiveIntensity = 0.1;
+        });
+      });
+    } else {
+      sleepModeBtn.textContent = 'Sleep';
+      pointLight.intensity = 1.5;
+      setComponentEmissive(currentRGB);
+    }
+  });
+
+  let benchmarkActive = false;
+  benchmarkBtn.addEventListener('click', () => {
+    if (benchmarkActive) {
+      benchmarkActive = false;
+      benchmarkBtn.textContent = 'Benchmark';
+      fanSpeedSlider.value = 50;
+      fanSpeedSlider.dispatchEvent(new Event('input'));
+      cpuLoadSlider.value = 0;
+      cpuLoadSlider.dispatchEvent(new Event('input'));
+    } else {
+      benchmarkActive = true;
+      benchmarkBtn.textContent = 'Exit Benchmark';
+      bootMsgsDiv.style.opacity = 1;
+      bootMsgsDiv.textContent = 'Running benchmark...';
+      let load = 0;
+      const step = () => {
+        if (!benchmarkActive) return;
+        load = Math.min(100, load + 2);
+        cpuLoadSlider.value = load;
+        cpuLoadSlider.dispatchEvent(new Event('input'));
+        fanSpeedSlider.value = Math.min(100, parseFloat(fanSpeedSlider.value) + 10);
+        fanSpeedSlider.dispatchEvent(new Event('input'));
+        // Flash point light
+        const orig = pointLight.color.clone();
+        pointLight.color.setHex(0xff0000);
+        setTimeout(() => pointLight.color.copy(orig), 100);
+      };
+      const interval = setInterval(step, 500);
+      setTimeout(() => {
+        if (benchmarkActive) {
+          benchmarkActive = false;
+          benchmarkBtn.textContent = 'Benchmark';
+          clearInterval(interval);
+          cpuLoadSlider.value = 0;
+          cpuLoadSlider.dispatchEvent(new Event('input'));
+          fanSpeedSlider.value = 50;
+          fanSpeedSlider.dispatchEvent(new Event('input'));
+          bootMsgsDiv.style.opacity = 0;
+          setTimeout(() => (bootMsgsDiv.textContent = ''), 500);
+        }
+      }, 5000);
+    }
+  });
+
+  // ==================== ANIMATION LOOP ====================
+  const clock = new THREE.Clock();
+
+  function animate() {
+    requestAnimationFrame(animate);
+    const delta = clock.getDelta();
+    controls.update();
+
+    const fanSpeedFactor = parseFloat(fanSpeedSlider.value) / 100;
+
+    if (isPowered) {
+      // Fan rotations
+      if (components.cpuFan) components.cpuFan.rotation.y += FAN_BASE_SPEED * fanSpeedFactor;
+      components.gpuFans.forEach(f => f.rotation.y += FAN_BASE_SPEED * fanSpeedFactor * 0.8);
+      components.caseFans.forEach(f => f.rotation.y += FAN_BASE_SPEED * fanSpeedFactor);
+
+      // Cooler fins rotate (whole group)
+      if (components.cpuCooler) components.cpuCooler.rotation.y += COOLER_BASE_SPEED * fanSpeedFactor;
+
+      // LED strip effects
+      if (components.ledStrip && components.ledStrip.material) {
+        if (rgbMode === 'breath') {
+          const time = Date.now() * LED_PULSE_SPEED;
+          const pulse = (Math.sin(time) + 1) / 2;
+          components.ledStrip.material.emissiveIntensity = 0.3 + 0.3 * pulse;
+        } else if (rgbMode === 'rainbow') {
+          const hue = (Date.now() * 0.001) % 1;
+          components.ledStrip.material.emissive.setHSL(hue, 1, 0.5);
+        }
+      }
+
+      // Point light effects
+      if (rgbMode === 'breath') {
+        const time = Date.now() * 0.001;
+        const pulse = (Math.sin(time * 2) + 1) / 2;
+        pointLight.intensity = 0.5 + 1.0 * pulse;
+      } else if (rgbMode === 'rainbow') {
+        const hue = (Date.now() * 0.0005) % 1;
+        pointLight.color.setHSL(hue, 1, 0.5);
+      } else {
+        pointLight.intensity = 1.5;
+      }
+    }
+
+    renderer.render(scene, camera);
+  }
+
+  // ==================== COMPONENT ASSEMBLY ====================
+  const caseObj = createCase();
+  const motherboardObj = createMotherboard();
+  const cpuCoolerObj = createCPUCOoler();
+  const gpuObj = createGPU();
+  const ledStripObj = createLEDStrip();
+
+  caseObj.position.set(0, 0, 0);
+  motherboardObj.position.set(0, -250, -90);
+  cpuCoolerObj.position.set(80, -250, -70);
+  gpuObj.position.set(150, -120, 0);
+  ledStripObj.position.set(-150, 0, -95);
+
+  scene.add(caseObj, motherboardObj, cpuCoolerObj, gpuObj, ledStripObj);
+
+  // ==================== RESIZE HANDLER ====================
+  window.addEventListener('resize', () => {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  });
+
+  // Start loop
+  animate();
+</script>
+</body>
+</html>
