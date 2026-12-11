@@ -73,7 +73,255 @@ body { margin:0; overflow:hidden; font-family: monospace; }
   <div id="loading">Loading...</div>
 </div>
 <script type="module">
-// All JavaScript code here...
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+const $ = id => document.getElementById(id);
+const canvas = $('canvas2d');
+const ctx = canvas.getContext('2d');
+const loading = $('loading');
+const hoverInfo = $('hover-info');
+const legendEl = $('legend');
+const threeContainer = $('three-container');
+threeContainer.style.cssText = 'position:absolute;top:0;left:0;width:100%;height:100%;display:none;';
+
+const ZONE = [
+  {id:'cpu', label:'CPU Socket LGA1700', type:'CPU', x:0.38,y:0.18,w:0.20,h:0.26, power:125, base:38},
+  {id:'vrm', label:'VRM 16-Phase', type:'VRM', x:0.31,y:0.18,w:0.07,h:0.26, power:45, base:34},
+  {id:'dimm', label:'DDR5 DIMM A/B', type:'Memory', x:0.62,y:0.14,w:0.045,h:0.42, power:12, base:8},
+  {id:'dimm2', label:'DDR5 DIMM C/D', type:'Memory', x:0.685,y:0.14,w:0.045,h:0.42, power:12, base:8},
+  {id:'chipset', label:'PCH Chipset', type:'Chipset', x:0.42,y:0.68,w:0.16,h:0.16, power:18, base:14},
+  {id:'pcie1', label:'PCIe 5.0 x16', type:'Expansion', x:0.18,y:0.58,w:0.42,h:0.045, power:10, base:5},
+  {id:'pcie2', label:'PCIe 4.0 x4', type:'Expansion', x:0.18,y:0.68,w:0.42,h:0.04, power:6, base:4},
+  {id:'m2', label:'M.2 NVMe Slot', type:'Storage', x:0.20,y:0.48,w:0.28,h:0.055, power:8, base:6},
+  {id:'io', label:'Rear I/O Cluster', type:'I/O', x:0.03,y:0.10,w:0.12,h:0.36, power:9, base:6},
+  {id:'audio', label:'HD Audio Codec', type:'Audio', x:0.08,y:0.80,w:0.16,h:0.12, power:3, base:3},
+  {id:'lan', label:'2.5GbE LAN', type:'Network', x:0.34,y:0.86,w:0.14,h:0.09, power:4, base:4},
+  {id:'pwrcap', label:'Power Capacitors', type:'Power', x:0.31,y:0.48,w:0.07,h:0.18, power:8, base:7},
+];
+const CAPS = [];
+for(let i=0;i<14;i++) CAPS.push({x:0.285+(i%2)*0.035, y:0.20+Math.floor(i/2)*0.035, r:0.012});
+for(let i=0;i<6;i++) CAPS.push({x:0.52+i*0.028, y:0.88, r:0.011});
+
+const state = { powered:true, fault:false, hover:null, temps:{}, results:null, map:'schematic' };
+const WORKLOADS = { idle:{label:'Idle',mult:0.25}, office:{label:'Office / Browsing',mult:0.55}, gaming:{label:'Gaming',mult:0.85}, stress:{label:'CPU Stress (AVX)',mult:1.0}, ai:{label:'AI Workload',mult:1.15} };
+const COOLING = { air:{label:'Tower Air Cooler',factor:0.55}, liquid:{label:'360mm AIO Liquid',factor:0.32}, passive:{label:'Passive / Low-Profile',factor:0.95}, stock:{label:'Stock Cooler',factor:0.75} };
+
+function fillSelect(id, options, value){
+  const s=$(id); s.innerHTML='';
+  Object.entries(options).forEach(([v,o])=>{ const op=document.createElement('option'); op.value=v; op.textContent=(o.label||o); s.appendChild(op); });
+  if(value) s.value=value;
+}
+fillSelect('mapSelect', {schematic:'Schematic', thermal:'Thermal Map', power:'Power Map', signal:'Signal Routing'}, 'schematic');
+fillSelect('workloadSelect', WORKLOADS, 'gaming');
+fillSelect('coolingSelect', COOLING, 'air');
+
+function computeTemps(){
+  const amb = parseFloat($('ambient').value)||25;
+  const w = WORKLOADS[$('workloadSelect').value]||WORKLOADS.gaming;
+  const c = COOLING[$('coolingSelect').value]||COOLING.air;
+  state.temps={};
+  ZONE.forEach(z=>{
+    const rise = state.powered ? z.base*w.mult*(z.id==='cpu'?c.factor+0.35:1) : 0;
+    let t = amb + rise;
+    if(state.fault && z.id==='vrm') t += 48;
+    if(state.fault && z.id==='cpu') t += 9;
+    state.temps[z.id]=Math.round(t*10)/10;
+  });
+  const totalPower = state.powered ? Math.round(ZONE.reduce((a,z)=>a+z.power,0)*w.mult) : 2;
+  state.results={amb,w,c,totalPower,cpuTemp:state.temps.cpu,vrmTemp:state.temps.vrm};
+  return state.results;
+}
+
+function esc(s){ return String(s).replace(/[<>&]/g,''); }
+
+function renderPanels(){
+  const r = computeTemps();
+  $('tab-brief').innerHTML = `<h3>Motherboard PCB — Engineering Brief</h3>
+    <p>ATX motherboard, LGA1700 CPU, DDR5, PCIe 5.0, dual M.2, 2.5GbE LAN. 6-layer PCB, 12oz outer copper zones, controlled-impedance differential routing for PCIe / USB / DDR5.</p>
+    <p><b>Workload:</b> ${esc(r.w.label)} &nbsp; <b>Cooling:</b> ${esc(r.c.label)} &nbsp; <b>Ambient:</b> ${r.amb}°C</p>
+    <p><b>Estimated board power:</b> ${r.totalPower} W &nbsp; <b>CPU die (est.):</b> ${r.cpuTemp}°C &nbsp; <b>VRM:</b> ${r.vrmTemp}°C</p>
+    <p>Use the toolbar to change map, workload, cooling and ambient, then <b>Run</b>. Hover any component for details. Tick <b>3D</b> for the three-dimensional view (drag to orbit).</p>`;
+  $('tab-datasheets').innerHTML = `<h3>Datasheets</h3><table border="1" cellpadding="5" cellspacing="0">
+    <tr><th>Part</th><th>Key specification</th><th>Ref</th></tr>
+    <tr><td>CPU (LGA1700)</td><td>125W PL1 / 253W PL2, 16-core hybrid</td><td>Intel 1700</td></tr>
+    <tr><td>PCH Chipset</td><td>PCIe lanes, USB 3.2, SATA III</td><td>Z790 PCH</td></tr>
+    <tr><td>DDR5 DIMM</td><td>2× DDR5-5600, 1.1V, 64-bit bus</td><td>JEDEC DDR5</td></tr>
+    <tr><td>VRM Controller</td><td>16-phase, 90A stages, 1.35V core</td><td>PB?</td></tr>
+    <tr><td>2.5GbE PHY</td><td>100/1000/2500 Mbps, PCIe 3.0 x1</td><td>RTL8125</td></tr>
+    <tr><td>Audio Codec</td><td>HD Audio, 7.1-channel DAC</td><td>ALC897</td></tr></table>`;
+  $('tab-calculations').innerHTML = `<h3>Calculations</h3>
+    <p>Ambient: ${r.amb}°C &nbsp; Workload factor: ${r.w.mult} &nbsp; Cooling factor: ${r.c.factor}</p>
+    <p>Total estimated power: <b>${r.totalPower} W</b></p>
+    <p>CPU temperature ≈ ambient + 38 × workload × (cooling + 0.35) = <b>${r.cpuTemp}°C</b></p>
+    <p>VRM temperature ≈ <b>${r.vrmTemp}°C</b> ${r.vrmTemp>95?'— <b style="color:#f66">over 95°C, improve airflow / heatsink</b>':'— within 105°C rating'}</p>
+    <p>12V main input current ≈ ${(r.totalPower/12).toFixed(1)} A &nbsp;|&nbsp; 5V rail ≈ ${(r.totalPower*0.18/5).toFixed(1)} A</p>
+    <p>Trace heating checked with ΔT = P·θJA approximation per IPC-2152 for the 12V pour.</p>`;
+  $('tab-maps').innerHTML = `<h3>Maps</h3><p>Active map: <b>${esc($('mapSelect').selectedOptions[0]?.textContent||'')}</b></p>
+    <ul><li><b>Schematic</b> — placement, slots, silkscreen.</li><li><b>Thermal</b> — temperature overlay by component.</li><li><b>Power</b> — power draw overlay.</li><li><b>Signal</b> — PCIe / DDR / USB routing highlighted.</li></ul>
+    <p>${ZONE.map(z=>`<div>${esc(z.label)}: ${z.power}W, ~${state.temps[z.id]}°C</div>`).join('')}</p>`;
+  $('tab-heat').innerHTML = `<h3>Heat</h3>` + ZONE.map(z=>{
+      const t=state.temps[z.id], pct=Math.max(4,Math.min(100,t));
+      const col=t>90?'#e33':t>70?'#e80':t>50?'#ec3':'#3a3';
+      return `<div style="margin:4px 0">${esc(z.label)} — ${t}°C<div style="background:#222;height:10px"><div style="background:${col};height:10px;width:${pct}%"></div></div></div>`;
+    }).join('') + (state.fault?'<p style="color:#f66"><b>Fault injected:</b> VRM phase overheating — investigate.</p>':'<p style="color:#8f8">No faults detected.</p>');
+  $('tab-verification').innerHTML = `<h3>Verification</h3><ul>
+    <li>${r.cpuTemp<95?'✔':'✘'} CPU temperature &lt; 95°C (${r.cpuTemp}°C)</li>
+    <li>${r.vrmTemp<105?'✔':'✘'} VRM temperature &lt; 105°C (${r.vrmTemp}°C)</li>
+    <li>✔ DDR5 training at 5600 MT/s</li>
+    <li>✔ PCIe 5.0 x16 link width negotiated</li>
+    <li>✔ 12V input continuity, no short to GND</li>
+    <li>${state.fault?'✘ Please clear injected fault':'✔ No injected faults'}</li></ul>`;
+  $('tab-review').innerHTML = `<h3>Review</h3><p>Board layout reviewed for power delivery, signal integrity and thermals. VRM heatsink coverage and DIMM keep-out from CPU tower cooler are the main constraints. Recommend 360mm-class cooling for sustained AVX / AI workloads, or retest with corrected datasheet values before sign-off.</p>`;
+  legendEl.innerHTML = state.map==='thermal' ? 'Legend: <span style="color:#3f3">■ cool</span> <span style="color:#ec3">■ warm</span> <span style="color:#e33">■ hot</span>' :
+    state.map==='power' ? 'Legend: brightness ∝ power draw (W)' :
+    state.map==='signal' ? 'Legend: gold = high-speed differential pairs' :
+    'ATX PCB — hover a component • scroll panel on right';
+}
+
+function boardRect(){
+  const W=canvas.clientWidth||innerWidth, H=canvas.clientHeight||innerHeight;
+  const bw=Math.min(W*0.94, H*1.45), bh=bw/1.45;
+  return {x:(W-bw)/2, y:Math.max(70,(H-bh)/2), w:bw, h:bh};
+}
+function rr(x,y,w,h,r){ ctx.beginPath(); ctx.roundRect(x,y,w,h,r); }
+
+function draw(){
+  computeTemps();
+  const W=canvas.clientWidth||innerWidth, H=canvas.clientHeight||innerHeight;
+  if(canvas.width!==W||canvas.height!==H){ canvas.width=W; canvas.height=H; }
+  ctx.fillStyle='#14171a'; ctx.fillRect(0,0,W,H);
+  const b=boardRect();
+  const X=u=>b.x+u*b.w, Y=v=>b.y+v*b.h;
+  // mounting holes + board
+  ctx.fillStyle='#075e2a'; rr(b.x,b.y,b.w,b.h,14); ctx.fill();
+  ctx.strokeStyle='#d8d8c8'; ctx.lineWidth=2; ctx.stroke();
+  ctx.fillStyle='#e8e8d8';
+  [[0.02,0.03],[0.98,0.03],[0.02,0.97],[0.98,0.97],[0.5,0.03],[0.5,0.97]].forEach(p=>{ ctx.beginPath(); ctx.arc(X(p[0]),Y(p[1]),6,0,7); ctx.fill(); });
+  // traces (deterministic)
+  ctx.lineWidth=Math.max(1,b.w/900);
+  for(let i=0;i<90;i++){
+    const z=ZONE[i%ZONE.length], a=(i*137)%100/100, c=(i*89)%100/100;
+    ctx.strokeStyle = state.map==='signal' && i%3===0 ? 'rgba(255,205,60,0.85)' : 'rgba(90,200,120,0.38)';
+    ctx.beginPath(); ctx.moveTo(X(a),Y(c));
+    ctx.lineTo(X(z.x+z.w/2),Y(c)); ctx.lineTo(X(z.x+z.w/2),Y(z.y+z.h/2)); ctx.stroke();
+  }
+  ctx.fillStyle='rgba(255,230,150,0.9)';
+  for(let i=0;i<260;i++){ const x=X((i*37)%100/100), y=Y((i*53)%100/100); ctx.fillRect(x,y,3,3); }
+  // silkscreen title
+  ctx.fillStyle='#fff'; ctx.font=`bold ${Math.max(12,b.w/38)}px monospace`; ctx.textAlign='left';
+  ctx.fillText('MB-Z790  ATX  REV 1.2', X(0.03), Y(0.06));
+  ctx.font=`${Math.max(10,b.w/60)}px monospace`;
+  ctx.fillText(state.powered?'● POWER GOOD':'○ STANDBY', X(0.03), Y(0.965));
+  // components
+  ZONE.forEach(z=>{
+    const x=X(z.x),y=Y(z.y),w=z.w*b.w,h=z.h*b.h;
+    const isHot = state.fault && z.id==='vrm';
+    let fill='#22262a';
+    if(z.type==='CPU') fill='#8a8f96'; else if(z.type==='Expansion'||z.type==='Memory') fill='#111';
+    else if(z.type==='Chipset') fill='#2a2f36'; else if(z.type==='I/O') fill='#6b7280';
+    if(state.map==='thermal'){ const t=state.temps[z.id]; fill = t>90?'rgba(220,40,30,0.92)':t>70?'rgba(230,130,20,0.92)':t>50?'rgba(220,190,30,0.9)':'rgba(40,160,60,0.9)'; }
+    if(state.map==='power'){ const a=0.25+z.power/140; fill=`rgba(255,${Math.max(90,220-z.power)} ,40,${a})`; }
+    if(isHot) fill='#c00';
+    ctx.fillStyle=fill; rr(x,y,w,h,4); ctx.fill();
+    ctx.strokeStyle = state.hover===z.id ? '#fff' : '#cfd3d8'; ctx.lineWidth = state.hover===z.id?3:1.5; ctx.stroke();
+    if(z.id==='cpu'){ ctx.strokeStyle='#333'; ctx.strokeRect(x+8,y+8,w-16,h-16); ctx.fillStyle='#333'; ctx.fillRect(x+w/2-14,y+h/2-14,28,28); }
+    if(z.id==='chipset'){ ctx.beginPath(); ctx.arc(x+w/2,y+h/2,Math.min(w,h)*0.32,0,7); ctx.fillStyle='#444b53'; ctx.fill(); ctx.stroke(); }
+    ctx.fillStyle='#fff'; ctx.textAlign='center';
+    const fs=Math.max(9, Math.min(18, b.w*z.w/ Math.max(6,z.label.length*0.55)));
+    ctx.font=`${fs}px monospace`;
+    const short=z.label.split(' ').slice(0,2).join(' ');
+    if(w>52 && h>22) ctx.fillText(short, x+w/2, y+h/2+3);
+    ctx.font=`${Math.max(9,fs-2)}px monospace`; ctx.fillStyle='#ffd76a';
+    if(w>52 && h>34) ctx.fillText(state.temps[z.id]+'°C', x+w/2, y+h/2+fs+4);
+    ctx.textAlign='left';
+  });
+  // capacitors
+  CAPS.forEach(c=>{ ctx.beginPath(); ctx.arc(X(c.x),Y(c.y),c.r*b.w,0,7); ctx.fillStyle='#1c4f8a'; ctx.fill(); ctx.strokeStyle='#cfe3ff'; ctx.stroke(); ctx.beginPath(); ctx.arc(X(c.x),Y(c.y),c.r*b.w*0.45,0,7); ctx.fillStyle='#c9d4e2'; ctx.fill(); });
+  if(state.fault){ ctx.fillStyle='#f33'; ctx.font=`bold ${Math.max(14,b.w/36)}px monospace`; ctx.fillText('⚠ FAULT: VRM OVERHEAT', X(0.36), Y(0.52)); }
+  ctx.fillStyle='#fff'; ctx.font=`${Math.max(11,b.w/55)}px monospace`;
+  ctx.fillText(`${WORKLOADS[$('workloadSelect').value].label} • ${COOLING[$('coolingSelect').value].label} • ${state.results.totalPower}W • CPU ${state.results.cpuTemp}°C`, b.x+8, 34);
+}
+
+// ---------- 3D (lazy) ----------
+let three=null;
+function initThree(){
+  if(three) return;
+  const renderer=new THREE.WebGLRenderer({antialias:true});
+  renderer.setSize(innerWidth,innerHeight); renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+  threeContainer.appendChild(renderer.domElement);
+  const scene=new THREE.Scene(); scene.background=new THREE.Color(0x14171a);
+  const camera=new THREE.PerspectiveCamera(50,innerWidth/innerHeight,0.1,100); camera.position.set(7,7,9);
+  const controls=new OrbitControls(camera,renderer.domElement); controls.enableDamping=true;
+  scene.add(new THREE.AmbientLight(0xffffff,0.85));
+  const key=new THREE.DirectionalLight(0xffffff,1.6); key.position.set(5,10,6); scene.add(key);
+  const fill=new THREE.DirectionalLight(0x88aaff,0.5); fill.position.set(-6,4,-5); scene.add(fill);
+  const board=new THREE.Mesh(new THREE.BoxGeometry(10,0.18,7), new THREE.MeshStandardMaterial({color:0x075e2a,roughness:0.7}));
+  scene.add(board);
+  const cols={CPU:0xb8bec6,Chipset:0x2a2f36,Memory:0x111111,Expansion:0x111111,'I/O':0x9aa0a8,Power:0x1c4f8a,VRM:0x333333,Storage:0x222222,Audio:0x222222,Network:0x222222};
+  ZONE.forEach(z=>{
+    const h = z.type==='CPU'?0.5:z.type==='I/O'?0.9:0.35;
+    const m=new THREE.Mesh(new THREE.BoxGeometry(Math.max(0.3,z.w*10),h,Math.max(0.3,z.h*7)), new THREE.MeshStandardMaterial({color:isHotFault(z)?0xcc0000:(cols[z.type]||0x222222),roughness:0.55,metalness:0.25}));
+    m.position.set((z.x+z.w/2-0.5)*10, 0.09+h/2, (z.y+z.h/2-0.5)*7); scene.add(m);
+  });
+  function isHotFault(z){ return state.fault && z.id==='vrm'; }
+  CAPS.slice(0,14).forEach(c=>{
+    const m=new THREE.Mesh(new THREE.CylinderGeometry(0.14,0.14,0.5,18), new THREE.MeshStandardMaterial({color:0x1c4f8a}));
+    m.position.set((c.x-0.5)*10,0.34,(c.y-0.5)*7); scene.add(m);
+    const top=new THREE.Mesh(new THREE.CylinderGeometry(0.145,0.145,0.04,18), new THREE.MeshStandardMaterial({color:0xc9d4e2}));
+    top.position.copy(m.position); top.position.y=0.6; scene.add(top);
+  });
+  three={renderer,scene,camera,controls};
+  (function loop(){ requestAnimationFrame(loop); if($('view3d').checked && three){ three.controls.update(); three.renderer.render(three.scene,three.camera); } })();
+}
+
+// ---------- UI wiring ----------
+document.querySelectorAll('#panel .tab').forEach(tab=>{
+  tab.addEventListener('click',()=>{
+    document.querySelectorAll('#panel .tab').forEach(t=>t.classList.remove('active')); tab.classList.add('active');
+    document.querySelectorAll('.tab-content').forEach(c=>c.style.display='none');
+    const el=$('tab-'+tab.dataset.tab); if(el) el.style.display='block';
+    renderPanels();
+  });
+});
+document.querySelector('#panel .tab').classList.add('active');
+document.querySelectorAll('.tab-content').forEach((c,i)=>c.style.display=i===0?'block':'none');
+
+$('togglePanel').addEventListener('click',()=>$('panel').classList.toggle('closed'));
+['mapSelect','workloadSelect','coolingSelect','ambient'].forEach(id=>{
+  $(id).addEventListener('change',e=>{ if(id==='mapSelect') state.map=e.target.value; renderPanels(); draw(); });
+  $(id).addEventListener('input',()=>{ renderPanels(); draw(); });
+});
+$('runSolver').addEventListener('click',()=>{ renderPanels(); draw(); hoverInfo.textContent=`Solver: ${state.results.totalPower}W, CPU ${state.results.cpuTemp}°C, VRM ${state.results.vrmTemp}°C @ ${$('ambient').value}°C ambient`; });
+$('powerOn').addEventListener('click',e=>{ state.powered=!state.powered; e.target.textContent=state.powered?'Power Off':'Power On'; renderPanels(); draw(); });
+$('faultsBtn').addEventListener('click',()=>{ state.fault=!state.fault; renderPanels(); draw(); hoverInfo.textContent=state.fault?'Fault injected: VRM phase overheating':'Fault cleared'; });
+$('view3d').addEventListener('change',e=>{
+  const on=e.target.checked;
+  try{ if(on) initThree(); }catch(err){ console.error(err); e.target.checked=false; return; }
+  threeContainer.style.display=on?'block':'none';
+  canvas.style.display=on?'none':'block';
+  if(on && three){ three.renderer.setSize(innerWidth,innerHeight); three.camera.aspect=innerWidth/innerHeight; three.camera.updateProjectionMatrix(); }
+  if(!on) draw();
+});
+
+canvas.addEventListener('mousemove',e=>{
+  const rect=canvas.getBoundingClientRect(), b=boardRect();
+  const u=(e.clientX-rect.left-b.x)/b.w, v=(e.clientY-rect.top-b.y)/b.h;
+  const hit=ZONE.find(z=>u>=z.x&&u<=z.x+z.w&&v>=z.y&&v<=z.y+z.h);
+  state.hover=hit?hit.id:null;
+  hoverInfo.textContent=hit?`${hit.label} — ${hit.power}W — ${state.temps[hit.id]}°C (${hit.type})`:'';
+  draw();
+});
+canvas.addEventListener('mouseleave',()=>{ state.hover=null; hoverInfo.textContent=''; draw(); });
+
+addEventListener('resize',()=>{ draw(); if(three){ three.renderer.setSize(innerWidth,innerHeight); three.camera.aspect=innerWidth/innerHeight; three.camera.updateProjectionMatrix(); } });
+
+try{
+  $('powerOn').textContent='Power Off'; // powered=true initially
+  renderPanels();
+  draw();
+}catch(err){ console.error(err); }
+finally{ loading.style.display='none'; }
 </script>
 </body>
 </html>
