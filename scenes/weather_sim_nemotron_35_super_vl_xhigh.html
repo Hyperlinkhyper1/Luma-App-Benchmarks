@@ -1,0 +1,756 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Weather Simulation Benchmark — Supercells, Tornadoes and Beyond</title>
+<style>
+html,body{margin:0;overflow:hidden;background:#05070a;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;height:100%}
+#glcanvas{position:absolute;top:0;left:0;width:100%;height:100%;z-index:1;display:block}
+#ui{position:absolute;top:12px;left:12px;z-index:20;width:300px;color:#fff;background:rgba(0,0,0,0.55);backdrop-filter:blur(5px);padding:12px;border-radius:8px;border:1px solid rgba(255,255,255,0.22);user-select:none;pointer-events:auto;box-shadow:0 8px 32px rgba(0,0,0,0.35)}
+#ui h1{margin:0 0 8px 0;font-size:12px;letter-spacing:1.6px;text-transform:uppercase;color:#7fc9e0}
+label{display:block;font-size:10.5px;margin:6px 0 2px;color:#b9c6cc}
+select,input,button{font-size:12px;width:100%;margin-bottom:5px;padding:5px 8px;background:rgba(255,255,255,0.07);border:1px solid rgba(255,255,255,0.2);color:#fff;border-radius:4px}
+button{cursor:pointer;background:rgba(255,255,255,0.12)}
+button.active{background:#1f7a94;color:#fff}
+button.secondary{background:rgba(255,255,255,0.06)}
+.row{display:flex;gap:6px;margin:4px 0}
+.row button{flex:1}
+.readings{margin-top:10px;font-size:11px;color:#c6d2d9;border-top:1px solid rgba(255,255,255,0.2);padding-top:8px}
+.readings div{margin:2px 0;line-height:1.4}
+.readings b{color:#7fc9e0}
+#radar{position:absolute;bottom:12px;left:12px;width:210px;height:210px;z-index:20;background:rgba(0,0,0,0.45);border:1px solid rgba(255,255,255,0.18);border-radius:6px;pointer-events:none;display:none}
+#radar canvas{width:100%;height:100%;display:block}
+#help{position:absolute;bottom:12px;right:12px;z-index:20;color:#6b7a84;font-size:11px;pointer-events:none}
+</style>
+</head>
+<body>
+<canvas id="glcanvas"></canvas>
+<div id="radar"><canvas id="radarCanvas"></canvas></div>
+<div id="ui">
+<h1>WEATHER BENCHMARK</h1>
+<label>Preset</label>
+<select id="selPreset"></select>
+<div class="row"><button id="btnPlay">Pause</button><button id="btnReplay">Replay</button></div>
+<label>Speed</label>
+<select id="selSpeed"><option>0.25×</option><option>0.5×</option><option selected>1×</option><option>2×</option><option>4×</option></select>
+<label>Time of Day</label>
+<input type="range" id="selTOD" min="0" max="24" step="0.5" value="14">
+<label class="secondary">Radar View</label>
+<div class="row"><button id="btnRadarRef">Reflectivity</button><button id="btnRadarVel">Velocity</button><button id="btnRadarOff">Off</button></div>
+<label class="secondary">Camera</label>
+<div class="row"><button id="btnCamGround">Ground</button><button id="btnCamAir">Aerial</button></div>
+<label class="secondary">Supercell Timeline</label>
+<div class="row" id="timeline"></div>
+<label class="secondary"><input type="checkbox" id="chkFlash"> Reduced Flash</label>
+<div class="readings" id="readings">
+<div>Temperature <b id="rTemp">--</b> °C</div>
+<div>Wind <b id="rWind">--</b> km/h</div>
+<div>Pressure <b id="rPres">--</b> hPa</div>
+<div>Visibility <b id="rVis">--</b> km</div>
+<div>Precip <b id="rPrecip">--</b> mm/h</div>
+</div>
+</div>
+<div id="help">Drag • Pinch • Tap</div>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+</script>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+import { OrbitControls } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/controls/OrbitControls.js';
+
+/* ================= UTILS ================= */
+const PI2 = Math.PI*2;
+function clamp(v,a,b){return v<a?a:v>b?b:v;}
+function lerp(a,b,t){return a+(b-a)*t;}
+function smoothstep(e,l,x){x=clamp((x-e)/(l-e),0,1);return x*x*(3-2*x);}
+function rand(){return Math.random();}
+function randB(){return Math.random()*2-1;}
+
+// seeded simple pseudo noise for clouds
+function noise3(x,y,z){
+  return Math.sin(x*0.07+y*0.05+z*0.03)*0.5 +
+         Math.sin(x*0.21-y*0.13+z*0.17)*0.3 +
+         Math.cos(x*0.09+z*0.25)*0.2;
+}
+
+/* ================= PRESETS ================= */
+const PRESETS = {
+  'fair-weather':{id:'fair-weather',name:'Fair Weather',family:'fair',tod:11,
+    env:{temp:22,dew:8,u0:3,shear:0.001,cape:0,lcl:2200,cloudCover:0.25,precip:'none',wind:8,vis:25},
+    systems:[{type:'fair',x:0,z:0,radius:6000,life:99999,cloudWater:0.08,rain:0,hail:0,updraft:0.2,rotation:0,cloudTop:2200}],
+    surface:{precip:'none',snow:false,ice:false,flood:false,dust:false},light:{fogColor:0x8fb3d4,skyColor:0x4a7ba6,cloudTint:0xffffff}},
+
+  'overcast':{id:'overcast',name:'Overcast Stratus',family:'cool',tod:10,
+    env:{temp:12,dew:11,u0:8,shear:0.003,cape:50,lcl:500,cloudCover:0.9,precip:'drizzle',wind:15,vis:6},
+    systems:[{type:'stratus',x:0,z:0,radius:20000,life:99999,cloudWater:0.35,rain:0.15,hail:0,updraft:0.1,rotation:0,cloudTop:900}],
+    surface:{precip:'drizzle',snow:false,ice:false,flood:false,dust:false},light:{fogColor:0x6b7a8a,skyColor:0x55606a,cloudTint:0xb9c1c8}},
+
+  'ground-fog':{id:'ground-fog',name:'Ground Fog',family:'cool',tod:6,
+    env:{temp:6,dew:5.5,u0:2,shear:0.001,cape:10,lcl:30,cloudCover:0.6,precip:'none',wind:5,vis:0.8},
+    systems:[{type:'fog',x:0,z:0,radius:30000,life:99999,cloudWater:0.6,rain:0,hail:0,updraft:0.05,rotation:0,cloudTop:120}],
+    surface:{precip:'none',snow:false,ice:false,flood:false,dust:false},light:{fogColor:0x9aa3aa,skyColor:0x8a93a0,cloudTint:0xd8dde2}},
+
+  'drizzle':{id:'drizzle',name:'Steady Drizzle',family:'cool',tod:9,
+    env:{temp:10,dew:9.5,u0:6,shear:0.002,cape:20,lcl:250,cloudCover:0.85,precip:'drizzle',wind:12,vis:3},
+    systems:[{type:'stratus',x:0,z:0,radius:25000,life:99999,cloudWater:0.45,rain:0.5,hail:0,updraft:0.15,rotation:0,cloudTop:700}],
+    surface:{precip:'drizzle',snow:false,ice:false,flood:false,dust:false},light:{fogColor:0x5f6b78,skyColor:0x6b7a86,cloudTint:0xc1c7ce}},
+
+  'frontal-rain':{id:'frontal-rain',name:'Frontal Rain',family:'cool',tod:12,
+    env:{temp:14,dew:12,u0:12,shear:0.004,cape:100,lcl:700,cloudCover:0.8,precip:'rain',wind:22,vis:5},
+    systems:[{type:'front',x:-12000,z:0,radius:9000,life:99999,cloudWater:0.5,rain:2.5,hail:0,updraft:0.6,rotation:0,cloudTop:3500,vx:8,vz:0}],
+    surface:{precip:'rain',snow:false,ice:false,flood:false,dust:false},light:{fogColor:0x55606a,skyColor:0x4a545e,cloudTint:0x9aa5ad}},
+
+  'pulse-storm':{id:'pulse-storm',name:'Pulse Thunderstorm',family:'convective',tod:15,
+    env:{temp:29,dew:20,u0:5,shear:0.004,cape:1500,lcl:1100,cloudCover:0.4,precip:'rain',wind:18,vis:12},
+    systems:[{type:'pulse',x:-3000,z:-3000,radius:4000,life:900,cloudWater:0.55,rain:4,hail:0.5,updraft:8,rotation:0,cloudTop:10000,vx:6,vz:4}],
+    surface:{precip:'rain',snow:false,ice:false,flood:false,dust:false},light:{fogColor:0x6b7a86,skyColor:0x2d4558,cloudTint:0xe3e8ee}},
+
+  'squall-line':{id:'squall-line',name:'Squall Line',family:'convective',tod:16,
+    env:{temp:27,dew:19,u0:10,shear:0.008,cape:2200,lcl:1000,cloudCover:0.5,precip:'rain',wind:35,vis:8},
+    systems:[{type:'squall',x:-15000,z:0,radius:7000,life:99999,cloudWater:0.6,rain:5,hail:1.5,updraft:10,rotation:0.5,cloudTop:11000,vx:14,vz:0,shelf:true}],
+    surface:{precip:'rain',snow:false,ice:false,flood:false,dust:false},light:{fogColor:0x4a5a68,skyColor:0x223340,cloudTint:0xb7c2cc}},
+
+  'downburst':{id:'downburst',name:'Downburst / Microburst',family:'convective',tod:15,
+    env:{temp:30,dew:15,u0:4,shear:0.003,cape:1800,lcl:1300,cloudCover:0.35,precip:'rain',wind:12,vis:15},
+    systems:[{type:'downburst',x:0,z:0,radius:3000,life:600,cloudWater:0.4,rain:12,hail:1,updraft:-14,rotation:0,cloudTop:8000,vx:0,vz:0}],
+    surface:{precip:'rain',snow:false,ice:false,flood:false,dust:false},light:{fogColor:0x72828e,skyColor:0x344a5b,cloudTint:0xd3dade}},
+
+  'supercell-hail':{id:'supercell-hail',name:'Supercell — Hail & Wind (No Tornado)',family:'convective',tod:15,
+    env:{temp:26,dew:20,u0:8,shear:0.012,cape:3200,lcl:900,cloudCover:0.45,precip:'hail',wind:45,vis:10},
+    systems:[{type:'supercell',x:-4000,z:-4000,radius:5000,life:99999,cloudWater:0.7,rain:3,hail:6,updraft:22,rotation:12,cloudTop:13500,vx:10,vz:2,tornadic:false,variant:'hail'}],
+    surface:{precip:'hail',snow:false,ice:false,flood:false,dust:false},light:{fogColor:0x586570,skyColor:0x263846,cloudTint:0xced6dd},tod:15,
+    timeline:['Developing Cumulus','Mature Supercell','Hail Core','Dissipation']},
+
+  'supercell-tornadic':{id:'supercell-tornadic',name:'Tornadic Supercell',family:'convective',tod:15,
+    env:{temp:27,dew:22,u0:10,shear:0.016,cape:3800,lcl:800,cloudCover:0.4,precip:'rain',wind:55,vis:9},
+    systems:[{type:'supercell',x:-4000,z:-4000,radius:6000,life:99999,cloudWater:0.75,rain:5,hail:4,updraft:30,rotation:18,cloudTop:14000,vx:9,vz:1,tornadic:true,variant:'wedge'}],
+    surface:{precip:'rain',snow:false,ice:false,flood:false,dust:false},light:{fogColor:0x4e5a66,skyColor:0x1f303d,cloudTint:0xb9c4cc},tod:15,
+    timeline:['Cumulus Tower','Rotating Wall Cloud','Funnel Forms','Ground Contact','Mature Tornado','Rope Out','Dissipation']},
+
+  'tropical-cyclone':{id:'tropical-cyclone',name:'Coastal Cyclone',family:'tropical',tod:13,
+    env:{temp:30,dew:26,u0:12,shear:0.002,cape:1500,lcl:400,cloudCover:0.7,precip:'rain',wind:95,vis:6},
+    systems:[{type:'cyclone',x:0,z:12000,radius:25000,life:99999,cloudWater:0.65,rain:12,hail:0,updraft:18,rotation:30,cloudTop:15000,vx:-2,vz:-5,eye:true}],
+    surface:{precip:'rain',snow:false,ice:false,flood:true,dust:false},light:{fogColor:0x5f6e7c,skyColor:0x345260,cloudTint:0xc9d4dc}},
+
+  'steady-snow':{id:'steady-snow',name:'Steady Snow',family:'winter',tod:10,
+    env:{temp:-4,dew:-6,u0:6,shear:0.002,cape:20,lcl:400,cloudCover:0.85,precip:'snow',wind:18,vis:8},
+    systems:[{type:'stratus',x:0,z:0,radius:30000,life:99999,cloudWater:0.5,rain:0,hail:0,snow:3,updraft:0.3,rotation:0,cloudTop:1800}],
+    surface:{precip:'snow',snow:true,ice:false,flood:false,dust:false},light:{fogColor:0xb9c7d4,skyColor:0x8fa8b8,cloudTint:0xeef3f7}},
+
+  'blizzard':{id:'blizzard',name:'Blizzard',family:'winter',tod:11,
+    env:{temp:-10,dew:-12,u0:22,shear:0.004,cape:50,lcl:250,cloudCover:0.95,precip:'snow',wind:55,vis:1.5},
+    systems:[{type:'blizzard',x:0,z:0,radius=40000,radius:40000,life:99999,cloudWater:0.7,rain:0,hail:0,snow:10,updraft:0.4,rotation:5,cloudTop=2200,cloudTop:2200,vx=8,vz:8}],
+    surface:{precip:'snow',snow:true,ice:false,flood:false,dust:false},light:{fogColor:0x9fb0c0,skyColor:0x7b8896,cloudTint:0xffffff}},
+
+  'sleet':{id:'sleet',name:'Sleet',family:'winter',tod:9,
+    env:{temp:-1,dew:-2,u0:10,shear:0.003,cape:80,lcl:500,cloudCover:0.9,precip:'sleet',wind:28,vis:5},
+    systems:[{type:'stratus',x:0,z:0,radius=25000,radius:25000,life=99999,cloudWater=0.55,rain=0,hail=0,sleet=5,updraft=0.4,rotation=0,cloudTop=2200}],
+    surface={precip:'sleet',snow=false,ice=true,flood=false,dust=false},light={fogColor=0x7a8896,skyColor=0x5d6e7c,cloudTint=0xd7dee6}},
+
+  'freezing-rain':{id:'freezing-rain',name:'Freezing Rain',family:'winter',tod:8,
+    env={temp=-2,dew=-3,u0=8,shear=0.002,cape=60,lcl=600,cloudCover=0.9,precip='freezing-rain',wind=22,vis=6},
+    systems=[{type='stratus',x:0,z:0,radius=25000,radius:25000,life=99999,cloudWater=0.6,rain=0,hail=0,freezing=4,updraft=0.3,rotation=0,cloudTop=2400}],
+    surface={precip:'freezing-rain',snow=false,ice=true,flood=false,dust=false},light={fogColor=0x72828e,skyColor=0x556470,cloudTint=0xdfe8ee}},
+
+  'heat-haze':{id:'heat-haze',name:'Heat Haze',family:'dry',tod:15,
+    env={temp=38,dew=8,u0=6,shear=0.002,cape=900,lcl=2600,cloudCover=0.1,precip='none',wind=14,vis:16},
+    systems=[{type='haze',x:0,z:0,radius=40000,radius:40000,life=99999,cloudWater=0.05,rain=0,hail=0,updraft=0.5,rotation=0,cloudTop=3500}],
+    surface={precip:'none',snow=false,ice=false,flood=false,dust:false},light={fogColor=0xe8cfa3,skyColor=0xf4c085,cloudTint=0xffe8c4}},
+
+  'dust-storm':{id:'dust-storm',name:'Dust Storm',family:'dry',tod:14,
+    env={temp=34,dew=2,u0=20,shear=0.005,cape=400,lcl=3400,cloudCover=0.2,precip='none',wind=65,vis:1.2},
+    systems=[{type:'dustfront',x=-20000,z:0,radius=12000,life=99999,cloudWater=0.1,rain=0,hail=0,dust=10,updraft=4,rotation=3,cloudTop=4500,vx=12,vz=0}],
+    surface={precip:'none',snow=false,ice=false,flood=false,dust=true},light={fogColor=0xc9a86b,skyColor=0xe8b86c,cloudTint=0xeed6ad}},
+
+  'passing-front':{id:'passing-front',name:'Passing Front',family:'transition',tod:13,
+    env={temp=16,dew=13,u0=14,shear=0.005,cape=400,lcl=800,cloudCover=0.7,precip='rain',wind=32,vis:7},
+    systems=[{type:'front',x=-15000,z:0,radius=10000,life=99999,cloudWater=0.55,rain=3,hail=0,updraft=1.5,rotation=1,cloudTop=4500,vx=10,vz=0}],
+    surface={precip:'rain',snow=false,ice=false,flood=false,dust=false},light={fogColor=0x63717d,skyColor=0x4a5c6b,cloudTint=0xbac8d2}},
+
+  'flash-flood':{id:'flash-flood',name:'Flash Flood',family:'transition',tod:16,
+    env={temp=20,dew=19,u0=8,shear=0.003,cape=700,lcl=600,cloudCover=0.9,precip='rain',wind=25,vis:4},
+    systems=[{type:'stratus',x:0,z:0,radius=35000,life=99999,cloudWater=0.7,rain=18,hail=0,updraft=0.8,rotation=0,cloudTop=3200}],
+    surface={precip:'rain',snow=false,ice=false,flood=true,dust=false},light={fogColor=0x4e5a66,skyColor=0x3d4e5c,cloudTint=0x9fb0c0}},
+
+  'rainbow':{id:'rainbow',name:'Rainbow After Shower',family:'transition',tod:17,
+    env={temp=21,dew=16,u0=6,shear=0.002,cape=200,lcl=900,cloudCover=0.35,precip='drizzle',wind=12,vis:16},
+    systems=[{type:'stratus',x=12000,z:0,radius=14000,life=99999,cloudWater=0.4,rain=0.8,hail=0,updraft=0.5,rotation=0,cloudTop=2200,vx=4,vz=0,rainbow:true}],
+    surface={precip:'drizzle',snow=false,ice=false,flood=false,dust=false},light={fogColor=0x9bb7c6,skyColor=0x5a84a6,cloudTint=0xe3edf3}}
+};
+
+// fix accidental radius= assignments above (defensive)
+(function fix(){
+  for(const k in PRESETS){
+    const p=PRESETS[k];
+    for(const s of p.systems||[]){
+      if(s.radius===undefined) s.radius=5000;
+      if(s.cloudTop===undefined) s.cloudTop=5000;
+      if(s.vx===undefined) s.vx=0;
+      if(s.vz===undefined) s.vz=0;
+    }
+  }
+})();
+
+/* ================= ATMOSPHERE MODEL ================= */
+class WeatherModel{
+  constructor(){
+    this.time=0; this.speed=1; this.paused=false; this.tod=14;
+    this.preset=PRESETS['supercell-tornadic']; this.systems=[]; this.phaseIndex=0;
+    this.snowDepth=0; this.waterDepth=0; this.iceGlaze=0;
+    this.tornado=null;
+  }
+  load(id){
+    this.preset=PRESETS[id]; this.time=0; this.systems=this.preset.systems.map(s=>Object.assign({},s));
+    this.tod=this.preset.tod||14; this.snowDepth=0; this.waterDepth=0; this.iceGlaze=0;
+    this.phaseIndex=0; this.tornado=null;
+    document.getElementById('selTOD').value=this.tod;
+    buildTimeline();
+  }
+  step(dt){
+    if(this.paused) return;
+    dt*=this.speed; this.time+=dt;
+    for(const s of this.systems){
+      s.x+=s.vx*dt; s.z+=s.vz*dt;
+      s.life-=dt;
+      if(s.life<0) s.life=0;
+      if(s.type==='supercell') updateSupercell(s,dt,this);
+      if(s.type==='cyclone') updateCyclone(s,dt,this);
+      if(s.type==='dustfront') updateDustFront(s,dt,this);
+      if(s.type==='pulse') updatePulse(s,dt,this);
+    }
+    // surface response
+    const precip=surfacePrecip(this);
+    if(precip>0){
+      if(this.preset.surface.snow) this.snowDepth+=precip*dt*0.001;
+      else if(this.preset.surface.ice) this.iceGlaze+=precip*dt*0.0005;
+      else if(this.preset.surface.flood) this.waterDepth+=precip*dt*0.002;
+    }
+    // TOD drift optional
+    this.tod=(this.tod+dt/240000)%24;
+  }
+  sample(x,y,z){
+    const p=this.preset.env;
+    let out={t:p.temp - y/150, qv:Math.max(0,p.dew-p.temp+20), qc:0, qr:0, qs:0, qh:0, sleet:0, freezing:0, dust:0,
+             u:p.u0 + p.shear*y, v:0, w:0, pres:1013 - y/8.5, vis:25};
+    // background fog/vis
+    if(p.cloudCover>0.7) out.vis*=0.5;
+    // systems
+    for(const s of this.systems){
+      const dx=x-s.x, dz=z-s.z, r2=dx*dx+dz*dz, rad=s.radius||5000;
+      const infl=Math.exp(-r2/(2*rad*rad));
+      if(infl<0.005) continue;
+      const zf=Math.exp(-y/Math.max(s.cloudTop||4000,1));
+      // wind anomalies
+      if(s.updraft) out.w+=s.updraft*zf*infl;
+      if(s.rotation){
+        const ang=Math.atan2(dz,dx), vt=s.rotation*infl;
+        out.u-=Math.sin(ang)*vt; out.v+=Math.cos(ang)*vt;
+      }
+      // moisture / hydrometeors
+      out.qc+= (s.cloudWater||0)*infl*zf;
+      out.qr+= (s.rain||0)*infl;
+      out.qh+= (s.hail||0)*infl;
+      out.qs+= (s.snow||0)*infl;
+      out.sleet+= (s.sleet||0)*infl;
+      out.freezing+= (s.freezing||0)*infl;
+      out.dust+= (s.dust||0)*infl;
+      if(s.vx) out.u+=s.vx*infl*0.3;
+      if(s.vz) out.v+=s.vz*infl*0.3;
+    }
+    out.vis=25/(1+out.qc*4+out.qr*10+out.qh*12+out.dust*8+(this.preset.env.vis?0:0));
+    out.vis=clamp(out.vis,0.1,30);
+    return out;
+  }
+}
+function surfacePrecip(m){
+  let r=0; for(const s of m.systems){ r+=(s.rain||0)+(s.snow||0)+(s.hail||0)+(s.sleet||0)+(s.freezing||0); }
+  return r;
+}
+function updateSupercell(s,dt,m){
+  // lifecycle phases driven by time
+  const phase=getSupercellPhase(m.time);
+  s.phase=phase;
+  // updraft pulse
+  const base=30;
+  s.updraft=base*(0.6+0.4*Math.sin(m.time/400));
+  s.rotation=18*(0.7+0.3*Math.cos(m.time/300));
+  // tornado
+  if(s.tornadic){
+    if(!m.tornado && phase>=2){ m.tornado=new Tornado(s.x,s.z,s.variant||'wedge'); }
+    if(m.tornado){ m.tornado.update(dt,m); m.tornado.x=s.x+(randB()*1500); m.tornado.z=s.z+(randB()*1500); }
+  }
+  // anvil drift
+  if(m.time%1000<dt) s.anvilDir=(s.anvilDir||0)+0.02;
+}
+function getSupercellPhase(t){
+  const T=t/1000;
+  if(T<60) return 0; // cumulus
+  if(T<150) return 1; // wall cloud
+  if(T<210) return 2; // funnel
+  if(T<270) return 3; // contact
+  if(T<360) return 4; // mature
+  if(T<450) return 5; // rope
+  return 6; // dissipation
+}
+function updateCyclone(s,dt,m){ s.rotation=30*(0.8+0.2*Math.sin(m.time/700)); s.updraft=18; }
+function updateDustFront(s,dt,m){ s.dust=10*(0.7+0.3*Math.sin(m.time/500)); s.updraft=5; }
+function updatePulse(s,dt,m){ if(s.life<0){s.life=900+s.x*0;} }
+
+class Tornado{
+  constructor(x,z,variant){
+    this.x=x; this.z=z; this.variant=variant||'wedge'; this.stage=0; this.stageTime=0;
+    this.radius=variant==='wedge'?400:variant==='slender'?120:220;
+    this.height=0; this.cond=0; this.multi=variant==='multi'?3:1; this.alive=true;
+  }
+  update(dt,m){
+    this.stageTime+=dt; const s=this.stageTime/1000;
+    // simple stage machine
+    if(this.stage<6){
+      if(s>25&&this.stage===0){this.stage=1;}
+      if(s>45&&this.stage===1){this.stage=2;}
+      if(s>70&&this.stage===2){this.stage=3;}
+      if(s>160&&this.stage===3){this.stage=4;}
+      if(s>230&&this.stage===4){this.stage=5;}
+    }
+    // funnel geometry
+    if(this.stage===0){this.height=lerp(this.height,200,dt); this.cond=0.15;}
+    else if(this.stage===1){this.height=lerp(this.height,700,dt); this.cond=0.4;}
+    else if(this.stage===2){this.height=lerp(this.height,1500,dt); this.cond=0.75;}
+    else if(this.stage===3){this.height=lerp(this.height,2200,dt); this.cond=1;}
+    else if(this.stage===4){this.height*=0.96; this.cond*=0.96; this.radius*=1.02;}
+    else if(this.stage===5){this.height*=0.85; this.cond*=0.85;}
+    if(this.height<5){this.height=0; this.cond=0;}
+    // variant tweaks
+    if(this.variant==='rain-wrapped'){this.cond*=0.45; this.height*=1.25;}
+    if(this.variant==='slender'){this.radius*=0.55; this.height*=1.15;}
+    if(this.variant==='wedge'){this.radius*=1.45; this.height*=0.9;}
+  }
+}
+
+/* ================= MAIN APP ================= */
+const canvas=document.getElementById('glcanvas');
+const renderer=new THREE.WebGLRenderer({canvas,antialias:true,alpha:false});
+renderer.setSize(window.innerWidth,window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
+renderer.shadowMap.enabled=true;
+
+const scene=new THREE.Scene();
+scene.fog=new THREE.FogExp2(0x0b121a,0.00018);
+
+const camGround=new THREE.PerspectiveCamera(55,window.innerWidth/window.innerHeight,0.5,60000);
+const camAir=new THREE.PerspectiveCamera(45,window.innerWidth/window.innerHeight,1,120000);
+let camera=camGround;
+const ctrlAir=new OrbitControls(camAir,canvas);
+ctrlAir.enableDamping=true; ctrlAir.dampingFactor=0.08; ctrlAir.minDistance=800; ctrlAir.maxDistance=60000;
+ctrlAir.target.set(0,1500,0); camAir.position.set(-6000,7000,4000); ctrlAir.update();
+
+let camMode='ground';
+function setGroundCam(){
+  camera=camGround;
+  ctrlAir.enabled=false;
+}
+function setAirCam(){
+  camera=camAir; ctrlAir.enabled=true;
+}
+document.getElementById('btnCamGround').onclick=setGroundCam;
+document.getElementById('btnCamAir').onclick=setAirCam;
+
+// lights
+const hemi=new THREE.HemisphereLight(0x8fb3d4,0x202a33,0.55); scene.add(hemi);
+const sun=new THREE.DirectionalLight(0xffffff,1.2);
+sun.position.set(5000,8000,3000); sun.castShadow=true;
+sun.shadow.mapSize.width=2048; sun.shadow.mapSize.height=2048;
+sun.shadow.camera.near=200; sun.shadow.camera.far=20000;
+sun.shadow.camera.left=-6000; sun.shadow.camera.right=6000;
+sun.shadow.camera.top=6000; sun.shadow.camera.bottom=-6000;
+scene.add(sun);
+const moon=new THREE.DirectionalLight(0x8899aa,0); moon.position.set(-4000,6000,-2000); scene.add(moon);
+
+// ground
+const groundGeo=new THREE.PlaneGeometry(80000,80000,64,64);
+groundGeo.rotateX(-Math.PI/2);
+const groundMat=new THREE.MeshStandardMaterial({color:0x3d5a30,roughness:1,metalness:0});
+const ground=new THREE.Mesh(groundGeo,groundMat);
+ground.receiveShadow=true; scene.add(ground);
+
+// water body (coast)
+const waterGeo=new THREE.PlaneGeometry(30000,60000);
+waterGeo.rotateX(-Math.PI/2);
+const waterMat=new THREE.MeshStandardMaterial({color:0x1b4f72,transparent:true,opacity:0.85,roughness:0.3,metalness:0.1});
+const water=new THREE.Mesh(waterGeo,waterMat);
+water.position.set(34000,0.1,0); water.receiveShadow=true; scene.add(water);
+
+// shadow projector for clouds
+const shadowTex=createShadowTexture();
+const shadowMat=new THREE.MeshBasicMaterial({map:shadowTex,transparent:true,opacity:0.45});
+const shadowMesh=new THREE.Mesh(new THREE.PlaneGeometry(40000,40000),shadowMat);
+shadowMesh.rotation.x=-Math.PI/2; shadowMesh.position.y=0.4; shadowMesh.visible=false;
+scene.add(shadowMesh);
+
+function createShadowTexture(){
+  const c=document.createElement('canvas'); c.width=256;c.height=256; const ctx=c.getContext('2d');
+  const g=ctx.createRadialGradient(128,128,20,128,128,128);
+  g.addColorStop(0,'rgba(0,0,0,0.75)'); g.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.fillStyle=g; ctx.fillRect(0,0,256,256);
+  const t=new THREE.CanvasTexture(c); return t;
+}
+
+// trees
+function makeTree(){
+  const g=new THREE.Group();
+  const trunk=new THREE.Mesh(new THREE.CylinderGeometry(0.7,1.1,6,6),new THREE.MeshStandardMaterial({color:0x3d2b1f}));
+  trunk.position.y=3; trunk.castShadow=true; trunk.receiveShadow=true; g.add(trunk);
+  const foliage=new THREE.Mesh(new THREE.ConeGeometry(3,7,6),new THREE.MeshStandardMaterial({color:0x2d4a1e}));
+  foliage.position.y=8.5; foliage.castShadow=true; foliage.receiveShadow=true; g.add(foliage);
+  return g;
+}
+const treeInst=new THREE.InstancedMesh(makeTree().children[0].geometry, makeTree().children[0].material, 360);
+const treeMat2=makeTree().children[1].material;
+const treeInst2=new THREE.InstancedMesh(makeTree().children[1].geometry,treeMat2,360);
+// simpler: use one combined InstancedMesh via boxes? We'll instance trunk and foliage separately.
+treeInst.castShadow=true; treeInst.receiveShadow=true; scene.add(treeInst);
+treeInst2.castShadow=true; treeInst2.receiveShadow=true; scene.add(treeInst2);
+const treeMats=[new THREE.MeshStandardMaterial({color:0x3d2b1f}),new THREE.MeshStandardMaterial({color:0x2d4a1e})];
+const trunks=new THREE.InstancedMesh(new THREE.CylinderGeometry(0.7,1.1,6,6),treeMats[0],400);
+const leafs=new THREE.InstancedMesh(new THREE.ConeGeometry(3,7,6),treeMats[1],400);
+trunks.castShadow=true; trunks.receiveShadow=true; scene.add(trunks);
+leafs.castShadow=true; leafs.receiveShadow=true; scene.add(leafs);
+for(let i=0;i<400;i++){
+  const x=(rand()-0.5)*70000, z=(rand()-0.5)*70000;
+  const s=0.8+rand()*0.9; const m=new THREE.Matrix4().makeTranslation(x,3,z).scale(s,s,s); trunks.setMatrixAt(i,m);
+  const m2=new THREE.Matrix4().makeTranslation(x,9,z).scale(s*1.1,s*1.2,s*1.1); leafs.setMatrixAt(i,m2);
+}
+trunks.instanceMatrix.needsUpdate=true; leafs.instanceMatrix.needsUpdate=true;
+
+// cloud points
+const MAX_CLOUD=7000;
+const cloudGeo=new THREE.BufferGeometry();
+const cPos=new Float32Array(MAX_CLOUD*3), cCol=new Float32Array(MAX_CLOUD*3), cSiz=new Float32Array(MAX_CLOUD);
+cloudGeo.setAttribute('position',new THREE.BufferAttribute(cPos,3));
+cloudGeo.setAttribute('color',new THREE.BufferAttribute(cCol,3));
+cloudGeo.setAttribute('size',new THREE.BufferAttribute(cSiz,1));
+const cloudMat=new THREE.PointsMaterial({size:180,vertexColors:true,transparent:true,opacity:0.72,sizeAttenuation:false,depthWrite:false});
+const clouds=new THREE.Points(cloudGeo,cloudMat); clouds.frustumCulled=false; scene.add(clouds);
+
+// precip points
+const MAX_PRECIP=9000;
+const pGeo=new THREE.BufferGeometry();
+const pPos=new Float32Array(MAX_PRECIP*3), pCol=new Float32Array(MAX_PRECIP*3), pSiz=new Float32Array(MAX_PRECIP), pLife=new Float32Array(MAX_PRECIP), pVel=new Float32Array(MAX_PRECIP*3);
+pGeo.setAttribute('position',new THREE.BufferAttribute(pPos,3));
+pGeo.setAttribute('color',new THREE.BufferAttribute(pCol,3));
+pGeo.setAttribute('size',new THREE.BufferAttribute(pSiz,1));
+const pMat=new THREE.PointsMaterial({vertexColors:true,transparent:true,opacity:0.85,sizeAttenuation:false});
+const precip=new THREE.Points(pGeo,pMat); precip.frustumCulled=false; scene.add(precip);
+
+// dust/debris points
+const MAX_DUST=2500;
+const dGeo=new THREE.BufferGeometry();
+const dPos=new Float32Array(MAX_DUST*3), dCol=new Float32Array(MAX_DUST*3), dSiz=new Float32Array(MAX_DUST);
+dGeo.setAttribute('position',new THREE.BufferAttribute(dPos,3));
+dGeo.setAttribute('color',new THREE.BufferAttribute(dCol,3));
+dGeo.setAttribute('size',new THREE.BufferAttribute(dSiz,1));
+const dMat=new THREE.PointsMaterial({vertexColors:true,transparent:true,opacity:0.75,sizeAttenuation:false});
+const dust=new THREE.Points(dGeo,dMat); dust.frustumCulled=false; scene.add(dust);
+
+// tornado funnel meshes (group)
+const tornadoGroup=new THREE.Group(); scene.add(tornadoGroup);
+const funnelMats=[];
+for(let i=0;i<3;i++) funnelMats.push(new THREE.MeshStandardMaterial({color:0xffffff,transparent:true,opacity:0.5,roughness:1}));
+const funnels=[]; for(let i=0;i<4;i++){ const f=new THREE.Mesh(new THREE.CylinderGeometry(0,0,1,16,1),funnelMats[Math.min(i,2)]); f.castShadow=false; funnels.push(f); tornadoGroup.add(f); }
+
+// lightning
+const bolts=[]; const boltMat=new THREE.LineBasicMaterial({color:0xffffee,transparent:true,opacity:0});
+const flashLight=new THREE.PointLight(0xffffee,0,4000); scene.add(flashLight);
+
+// sky color update
+function updateSky(m){
+  const tod=m.tod; const night=tod<6||tod>19; const p=m.preset.env;
+  let sky, fog;
+  if(night){sky=0x0a1220; fog=0x05080f;}
+  else {
+    // interpolate preset sky by cloud cover and time
+    const c=p.cloudTint||0xffffff;
+    sky=p.skyColor||0x4a7ba6; fog=p.fogColor||0x8fb3d4;
+  }
+  scene.fog.color.setHex(fog);
+  renderer.setClearColor(scene.fog.color);
+  hemi.color.setHex(sky); hemi.ground.color.setHex(0x141c24);
+  // sun/moon
+  const angle=(tod/24)*PI2;
+  const sx=Math.sin(angle)*9000, sy=-Math.cos(angle)*7000+1000;
+  sun.position.set(sx,sy,3000); sun.lookAt(0,0,0);
+  const dayIntensity=Math.max(0,Math.cos((tod-12)*Math.PI/12));
+  sun.intensity=lerp(0.05,1.3,dayIntensity)*(1-m.preset.env.cloudCover*0.5);
+  moon.intensity=night?0.35:0;
+  moon.position.set(-sx,sy,-3000); moon.lookAt(0,0,0);
+}
+
+// UI
+const selPreset=document.getElementById('selPreset');
+for(const id in PRESETS){ const o=document.createElement('option'); o.value=id; o.text=PRESETS[id].name; selPreset.add(o); }
+selPreset.value='supercell-tornadic';
+let model=new WeatherModel(); model.load('supercell-tornadic');
+document.getElementById('btnPlay').onclick=()=>{model.paused=!model.paused; document.getElementById('btnPlay').textContent=model.paused?'Resume':'Pause';};
+document.getElementById('btnReplay').onclick=()=>{model.load(model.preset.id);};
+document.getElementById('selPreset').onchange=()=>{model.load(selPreset.value);};
+document.getElementById('selSpeed').onchange=e=>{model.speed=parseFloat(e.target.value.replace('×',''));};
+document.getElementById('selTOD').oninput=e=>{model.tod=parseFloat(e.target.value);};
+document.getElementById('chkFlash').onchange=e=>{reducedFlash=e.target.checked;};
+
+let radarMode='off';
+document.getElementById('btnRadarRef').onclick=()=>{radarMode='ref'; updateRadarBtns();};
+document.getElementById('btnRadarVel').onclick=()=>{radarMode='vel'; updateRadarBtns();};
+document.getElementById('btnRadarOff').onclick=()=>{radarMode='off'; updateRadarBtns(); document.getElementById('radar').style.display='none';};
+function updateRadarBtns(){['btnRadarRef','btnRadarVel','btnRadarOff'].forEach(id=>document.getElementById(id).classList.toggle('active', (id==='btnRadarRef'&&radarMode==='ref')||(id==='btnRadarVel'&&radarMode==='vel')||(id==='btnRadarOff'&&radarMode==='off'))); document.getElementById('radar').style.display=radarMode==='off'?'none':'block';}
+let reducedFlash=false;
+
+// timeline
+function buildTimeline(){
+  const tl=document.getElementById('timeline'); tl.innerHTML='';
+  const names=model.preset.timeline||[];
+  names.forEach((name,i)=>{ const b=document.createElement('button'); b.textContent=name; b.className='secondary'; b.onclick=()=>{model.phaseIndex=i; model.time=i*120000;}; tl.appendChild(b); });
+}
+buildTimeline();
+
+// readings
+function updateReadings(pos){
+  const s=model.sample(pos.x,10,pos.z);
+  document.getElementById('rTemp').textContent=s.t.toFixed(1);
+  document.getElementById('rWind').textContent=Math.hypot(s.u,s.v).toFixed(1);
+  document.getElementById('rPres').textContent=s.pres.toFixed(0);
+  document.getElementById('rVis').textContent=s.vis.toFixed(1);
+  document.getElementById('rPrecip').textContent=(s.qr+s.qh+s.qs+s.sleet+s.freezing).toFixed(2);
+}
+
+// radar
+const rCanvas=document.getElementById('radarCanvas'); const rCtx=rCanvas.getContext('2d');
+function drawRadar(){
+  if(radarMode==='off') return;
+  rCtx.clearRect(0,0,rCanvas.width,rCanvas.height);
+  const cx=rCanvas.width/2, cy=rCanvas.height/2, scale=0.006; // m per px
+  rCtx.strokeStyle='rgba(0,255,120,0.15)'; rCtx.lineWidth=1;
+  for(let r=1;r<=4;r++){ rCtx.beginPath(); rCtx.arc(cx,cy,r*80*scale*1000,0,PI2); rCtx.stroke(); }
+  rCtx.fillStyle='#0f0';
+  for(let i=0;i<precipCount;i++){
+    const x=pPos[i*3], z=pPos[i*3+2];
+    const dx=x, dz=z-10000; // radar at 0,10km? just relative
+    const px=cx+dx*scale, py=cy-dz*scale;
+    if(px<0||px>rCanvas.width||py<0||py>rCanvas.height) continue;
+    const ref=pSiz[i]*3;
+    if(radarMode==='ref'){ rCtx.fillStyle=`rgba(0,255,120,${clamp(ref/10,0.15,0.9)})`; rCtx.fillRect(px-1,py-1,3,3); }
+    else{
+      // radial velocity rough: u component toward radar
+      const radVel=-(pVel[i*3])*0.5; // placeholder
+      const hue=radVel>0?0:120; // red/green
+      rCtx.fillStyle=`hsla(${hue},80%,55%,${clamp(Math.abs(radVel)/60,0.2,0.95)})`;
+      rCtx.fillRect(px-1,py-1,3,3);
+    }
+  }
+}
+
+// ----------------------------------------------------------------
+// EMISSION / VISUALS
+// ----------------------------------------------------------------
+let precipCount=0, dustCount=0, cloudCount=0;
+const reducedFlashBool=()=>reducedFlash;
+
+function spawnPrecip(x,y,z,type,dx,dy,dz){
+  if(precipCount>=MAX_PRECIP) return;
+  const i=precipCount++;
+  pPos[i*3]=x; pPos[i*3+1]=y; pPos[i*3+2]=z;
+  pVel[i*3]=dx; pVel[i*3+1]=dy; pVel[i*3+2]=dz;
+  pLife[i]=20+rand()*20;
+  let col,h,s;
+  if(type==='rain'){col=new THREE.Color(0x6fa8dc); s=2.5;}
+  else if(type==='hail'){col=new THREE.Color(0xd9dde4); s=5;}
+  else if(type==='snow'){col=new THREE.Color(0xffffff); s=3;}
+  else if(type==='sleet'){col=new THREE.Color(0xbfcdd8); s=3.5;}
+  else if(type==='freezing'){col=new THREE.Color(0xc9d6e0); s=3;}
+  else {col=new THREE.Color(0x8a9ba8); s=3;}
+  pCol[i*3]=col.r; pCol[i*3+1]=col.g; pCol[i*3+2]=col.b; pSiz[i]=s;
+}
+
+function emitVisuals(model){
+  cloudCount=0; precipCount=0; dustCount=0;
+  const cpos=cPos, ccol=cCol, csiz=cSiz;
+  const addCloud=(x,y,z,r,colr,colg,colb,op)=>{
+    if(cloudCount>=MAX_CLOUD) return;
+    cpos[cloudCount*3]=x; cpos[cloudCount*3+1]=y; cpos[cloudCount*3+2]=z;
+    ccol[cloudCount*3]=colr; ccol[cloudCount*3+1]=colg; ccol[cloudCount*3+2]=colb;
+    csiz[cloudCount]=r*op;
+    cloudCount++;
+  };
+  const addPrecip=(x,y,z,type,dx,dy,dz)=>spawnPrecip(x,y,z,type,dx,dy,dz);
+  const addDust=(x,y,z,r)=>{
+    if(dustCount>=MAX_DUST) return;
+    dPos[dustCount*3]=x; dPos[dustCount*3+1]=y; dPos[dustCount*3+2]=z;
+    dCol[dustCount*3]=0.72; dCol[dustCount*3+1]=0.60; dCol[dustCount*3+2]=0.42;
+    dSiz[dustCount]=r; dustCount++;
+  };
+
+  for(const sys of model.systems){
+    const cx=sys.x, cz=sys.z, rad=sys.radius||5000, top=sys.cloudTop||5000;
+    // cloud puffs
+    const nClouds=Math.floor(sys.cloudWater*900)+20;
+    for(let i=0;i<nClouds;i++){
+      const r2=rad*(0.4+rand()*1.4);
+      const ang=rand()*PI2, x=cx+Math.cos(ang)*r2, z=cz+Math.sin(ang)*r2;
+      const y=(rand()*top)*0.6;
+      const qc=noise3(x*0.001,y*0.001,z*0.001)*0.5+0.5;
+      if(qc<0.25) continue;
+      const rr=120+rand()*600; const col=0.75+qc*0.25;
+      addCloud(x,y,z,rr,col,col,col,qc);
+    }
+    // anvil
+    if(sys.type==='supercell'||sys.type==='cyclone'){
+      const ax=cx+Math.sin(model.time*0.0005)*(rad*0.8), az=cz+Math.cos(model.time*0.0005)*(rad*0.6);
+      addCloud(ax,top*(0.75+rand()*0.25),az,rad*(1.2+rand()*0.8),0.55,0.6,0.7,0.35);
+    }
+    // wall cloud low
+    if(sys.type==='supercell'&&getSupercellPhase(model.time)>=1){
+      for(let i=0;i<60;i++){
+        const r=rand()*2200, ang=rand()*PI2; addCloud(cx+Math.cos(ang)*r,500+rand()*500,cz+Math.sin(ang)*r,300+rand()*400,0.65,0.7,0.75,0.55);
+      }
+    }
+    // precipitation core downshear
+    const pn=Math.floor((sys.rain||0)*300+(sys.hail||0)*150+(sys.snow||0)*200+(sys.sleet||0)*150+(sys.freezing||0)*150);
+    for(let i=0;i<pn;i++){
+      const r=rand()*(rad*0.7); const ang=rand()*PI2;
+      const x=cx+Math.cos(ang)*r+(sys.vx||0)*400, z=cz+Math.sin(ang)*r+(sys.vz||0)*400;
+      const y=top*(0.45+rand()*0.45);
+      const dx=-Math.cos(ang)*2+(sys.vx||0)*0.15, dy=-(6+(sys.updraft>0?-sys.updraft*0.4:0)), dz=-Math.sin(ang)*2+(sys.vz||0)*0.15;
+      if(sys.hail>0&&rand()<0.55) addPrecip(x,y,z,'hail',dx,dy,dz);
+      else if(sys.snow>0) addPrecip(x,y,z,'snow',dx,dy,dz);
+      else if(sys.sleet>0) addPrecip(x,y,z,'sleet',dx,dy,dz);
+      else if(sys.freezing>0) addPrecip(x,y,z,'freezing',dx,dy,dz);
+      else addPrecip(x,y,z,'rain',dx,dy,dz);
+    }
+    // dust front
+    if(sys.type==='dustfront'){
+      for(let i=0;i<120;i++){
+        const r=rand()*(rad*1.3), ang=rand()*PI2; const x=cx+Math.cos(ang)*r, z=cz+Math.sin(ang)*r; addDust(x,15+rand()*180,z,2+rand()*5);
+      }
+    }
+  }
+
+  // tornado
+  if(model.tornado&&model.tornado.alive){
+    const t=model.tornado;
+    // funnel meshes
+    const count=t.multi;
+    for(let i=0;i<4;i++){
+      const f=funnels[i];
+      if(i<count){
+        const rx=t.x+(i%2?-t.radius*0.9:t.radius*0.9)*Math.cos(i)*0.4, rz=t.z+(i%2?-t.radius*0.9:t.radius*0.9)*Math.sin(i)*0.4;
+        f.position.set(rx,t.height/2,rz);
+        f.scale.set(t.radius,t.height,t.radius);
+        f.material.opacity=Math.min(0.85,t.cond*(t.variant==='rain-wrapped'?0.5:1));
+        f.visible=true;
+      } else f.visible=false;
+    }
+    tornadoGroup.visible=true;
+    // debris
+    if(t.stage>=2){
+      for(let i=0;i<90;i++){
+        const ang=rand()*PI2, rr=rand()*t.radius*1.2, h=rand()*Math.min(t.height,400);
+        addDust(t.x+Math.cos(ang)*rr, 10+h, t.z+Math.sin(ang)*rr, 1+rand()*4);
+      }
+    }
+  } else { tornadoGroup.visible=false; }
+
+  // integrate precip
+  for(let i=0;i<precipCount;i++){
+    pPos[i*3]+=pVel[i*3]; pPos[i*3+1]+=pVel[i*3+1]; pPos[i*3+2]+=pVel[i*3+2];
+    pVel[i*3+1]+=9.81*0.05; // gravity small
+    pLife[i]-=0.05;
+    if(pPos[i*3+1]<0){ pPos[i*3]=pPos[i*3+1]=pPos[i*3+2]=0; pLife[i]=0; }
+  }
+  // compact buffers
+  cloudGeo.attributes.position.needsUpdate=true; cloudGeo.attributes.color.needsUpdate=true; cloudGeo.attributes.size.needsUpdate=true;
+  cloudGeo.drawRange.setCount(cloudCount);
+  pGeo.attributes.position.needsUpdate=true; pGeo.attributes.color.needsUpdate=true; pGeo.attributes.size.needsUpdate=true;
+  pGeo.drawRange.setCount(precipCount);
+  dGeo.attributes.position.needsUpdate=true; dGeo.attributes.color.needsUpdate=true; dGeo.attributes.size.needsUpdate=true;
+  dGeo.drawRange.setCount(dustCount);
+}
+
+// lightning
+let nextBolt=0;
+function updateLightning(model){
+  if(model.paused) return;
+  const activeSup=model.systems.find(s=>s.type==='supercell'||s.type==='squall');
+  if(!activeSup) return;
+  const chance=reducedFlash?0.0015:0.006;
+  if(rand()>chance) return;
+  const sx=activeSup.x+randB()*5000, sz=activeSup.z+randB()*5000, sy=7000+rand()*4000;
+  const ex=sx+randB()*3000, ey=sy-rand()*3000, ez=sz+randB()*3000;
+  const geo=new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(sx,sy,sz),new THREE.Vector3((sx+ex)/2,sy-500,(sz+ez)/2),new THREE.Vector3(ex,ey,ez)]);
+  const bolt=new THREE.Line(geo,boltMat.clone()); bolt.material.opacity=0; scene.add(bolt); bolts.push({bolt,life:0.18,max:0.18});
+  flashLight.intensity=reducedFlash?0.8:3.5; flashLight.position.set(sx,sy,sz);
+  nextBolt=model.time+300+rand()*900;
+}
+function updateBolts(dt){
+  for(let i=bolts.length-1;i>=0;i--){
+    const b=bolts[i]; b.life-=dt; const a=clamp(b.life/b.max,0,1); b.bolt.material.opacity=a;
+    if(b.life<=0){scene.remove(b.bolt); bolts.splice(i,1);}
+  }
+  flashLight.intensity*=0.85;
+}
+
+// shadow follow storm
+function updateShadow(model){
+  const sup=model.systems.find(s=>s.type==='supercell'||s.type==='cyclone');
+  if(!sup){shadowMesh.visible=false; return;}
+  shadowMesh.visible=true; shadowMesh.position.set(sup.x,0.4,sup.z);
+  const tex=shadowTex; // reuse and offset slightly
+  tex.offset.set(Math.sin(model.time*0.001)*0.1, Math.cos(model.time*0.001)*0.1);
+  tex.needsUpdate=true;
+}
+
+// ----------------------------------------------------------------
+// MAIN LOOP
+// ----------------------------------------------------------------
+let last=performance.now();
+function animate(now){
+  const dt=Math.min(now-last,60); last=now;
+  model.step(dt);
+  updateSky(model);
+
+  // cameras
+  if(camMode==='ground'){
+    const sup=model.systems.find(s=>s.type==='supercell')||model.systems[0]||{x:0,z:0};
+    const h=6+Math.sin(model.time*0.001)*1;
+    camGround.position.set(sup.x-1200,h,sup.z+1800);
+    camGround.lookAt(sup.x,400,sup.z);
+    // gentle drift
+    camGround.position.x+=Math.sin(model.time*0.0007)*0.5; camGround.position.z+=Math.cos(model.time*0.0007)*0.5;
+  } else {
+    ctrlAir.update();
+  }
+
+  emitVisuals(model);
+  updateLightning(model); updateBolts(dt); updateShadow(model);
+  drawRadar();
+
+  // readings from ground camera pos or center
+  updateReadings(camMode==='ground'?camGround.position:camAir.position);
+
+  renderer.render(scene,camera);
+  requestAnimationFrame(animate);
+}
+
+// resize
+window.addEventListener('resize',()=>{
+  const w=window.innerWidth,h=window.innerHeight;
+  camGround.aspect=camAir.aspect=w/h; camGround.updateProjectionMatrix(); camAir.updateProjectionMatrix();
+  renderer.setSize(w,h);
+});
+
+// start
+setGroundCam();
+animate(0);
+
+</script>
+</body>
+</html>
