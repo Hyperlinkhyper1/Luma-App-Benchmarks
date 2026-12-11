@@ -1,0 +1,808 @@
+This is the complete HTML file.<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>3D Fluid Simulation Benchmark - Water in a Glass Tank</title>
+<style>
+  body { margin:0; overflow:hidden; background:#111; color:#eee; font-family:sans-serif; user-select:none; }
+  canvas { display:block; }
+  #overlay {
+    position:absolute; top:10px; left:10px;
+    background:rgba(0,0,0,0.7); padding:10px; border-radius:8px;
+    max-width:320px; transition:opacity 0.3s;
+    box-shadow:0 2px 8px rgba(0,0,0,0.5);
+  }
+  #overlay.hide { opacity:0; pointer-events:none; }
+  .row { display:flex; align-items:center; margin:4px 0; }
+  label { flex:1; font-size:0.9em; }
+  input[type=range] { flex:2; }
+  button { margin:2px; padding:4px 8px; background:#444; color:#fff; border:none; border-radius:4px; cursor:pointer; }
+  button:hover { background:#666; }
+  #stats {
+    position:absolute; top:10px; right:10px;
+    background:rgba(0,0,0,0.7); padding:8px; border-radius:8px;
+    font-family:monospace; font-size:0.85em; line-height:1.3;
+  }
+</style>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+// ==================== Simulation Parameters ====================
+const params = {
+  particleCount: 5000,
+  viscosity: 0.5,
+  gravityStrength: 1.0,
+  timeStep: 0.016,
+  maxSpeed: 5.0,
+  showRaw: false,
+  scenario: 'damBreak',
+  stirringForce: 0.05,
+  stirringRadius: 0.5,
+  particleRadius: 0.05,
+  cellSize: 0.5,
+  restDensity: 1000.0,
+  stiffness: 1500.0,
+  mass: 1.0,
+  h: 0.5,
+  floorY: -1.0,
+  tankMinX: -2.5,
+  tankMaxX: 2.5,
+  tankMinZ: -2.5,
+  tankMaxZ: 2.5,
+  tankHeight: 3.0,
+  objectRadius: 0.3,
+  objectMass: 1.0,
+  objectActive: false,
+};
+
+// ==================== Global Simulation State ====================
+let particleCount = params.particleCount;
+let positions, velocities, densities, pressures, colors;
+let mouseDown = false;
+let stirCenter = new THREE.Vector3();
+let tankRotation = { x: 0, y: 0 };
+let gravityVec = new THREE.Vector3(0, -9.81, 0);
+
+let scene, camera, renderer, controls, particleMesh, floor, tank, light;
+let lastTime = 0;
+let fps = 0;
+let simTime = 0;
+let densityError = 0;
+let isPaused = false;
+let isStepping = false;
+
+// ==================== Three.js Initialization ====================
+function initThree() {
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x111111);
+  scene.environment = new RoomEnvironment();
+
+  camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
+  camera.position.set(0, 5, 12);
+
+  renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.shadowMap.enabled = true;
+  document.getElementById('c').appendChild(renderer.domElement);
+
+  controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.1;
+
+  // Lights
+  const ambient = new THREE.AmbientLight(0xffffff, 0.6);
+  scene.add(ambient);
+  light = new THREE.DirectionalLight(0xffffff, 0.8);
+  light.position.set(5, 10, 5);
+  light.castShadow = true;
+  light.shadow.mapSize.width = 2048;
+  light.shadow.mapSize.height = 2048;
+  scene.add(light);
+
+  // Floor (lab bench)
+  const floorGeo = new THREE.PlaneGeometry(10, 10, 1, 1);
+  const floorMat = new THREE.MeshStandardMaterial({ color: 0x222222, roughness: 0.8, metalness: 0.2 });
+  floor = new THREE.Mesh(floorGeo, floorMat);
+  floor.rotation.x = -Math.PI / 2;
+  floor.position.y = params.floorY;
+  floor.receiveShadow = true;
+  scene.add(floor);
+
+  // Glass tank
+  const tankGeo = new THREE.BoxGeometry(
+    params.tankMaxX - params.tankMinX,
+    params.tankHeight,
+    params.tankMaxZ - params.tankMinZ
+  );
+  const tankMat = new THREE.MeshPhysicalMaterial({
+    color: 0x99ccff,
+    transparent: true,
+    opacity: 0.3,
+    transmission: 0.9,
+    roughness: 0.05,
+    metalness: 0.1,
+    ior: 1.5,
+    thickness: 0.5,
+    clearcoat: 1,
+    reflectivity: 0.5,
+  });
+  tank = new THREE.Mesh(tankGeo, tankMat);
+  tank.position.set(
+    (params.tankMinX + params.tankMaxX) / 2,
+    params.tankHeight / 2,
+    (params.tankMinZ + params.tankMaxZ) / 2
+  );
+  scene.add(tank);
+
+  // Particle system (Points)
+  const geometry = new THREE.BufferGeometry();
+  positions = new Float32Array(params.particleCount * 3);
+  colors = new Float32Array(params.particleCount * 3);
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  const material = new THREE.PointsMaterial({
+    size: params.particleRadius * 2,
+    vertexColors: true,
+    transparent: true,
+    opacity: 0.8,
+    blending: THREE.AdditiveBlending,
+    sizeAttenuation: true,
+  });
+  particleMesh = new THREE.Points(geometry, material);
+  scene.add(particleMesh);
+
+  // Falling object (rubber duck / crate)
+  const objGeo = new THREE.SphereGeometry(params.objectRadius, 8, 8);
+  const objMat = new THREE.MeshStandardMaterial({ color: 0x8888ff, metalness: 0.6, roughness: 0.4 });
+  const object = new THREE.Mesh(objGeo, objMat);
+  object.position.copy(params.objectPosition);
+  object.velocity = new THREE.Vector3(0, 0, 0);
+  object.mass = params.objectMass;
+  scene.add(object);
+  window.fallingObject = object;
+
+  // Stats overlay
+  const statsDiv = document.getElementById('stats');
+  // Initial stats
+  updateStats();
+}
+
+// ==================== UI Setup ====================
+function setupUI() {
+  // Scenario selector
+  const scenarioSel = document.getElementById('scenario');
+  Object.keys(scenarios).forEach(key => {
+    const opt = document.createElement('option');
+    opt.value = key;
+    opt.textContent = key.replace(/([A-Z])/g, ' $1').trim();
+    scenarioSel.appendChild(opt);
+  });
+  scenarioSel.value = params.scenario;
+  scenarioSel.addEventListener('change', e => {
+    params.scenario = e.target.value;
+    resetSimulation();
+  });
+
+  // Particle count slider
+  const pcInput = document.getElementById('particleCount');
+  pcInput.value = params.particleCount;
+  pcInput.addEventListener('input', e => {
+    params.particleCount = parseInt(e.target.value);
+    resetSimulation();
+  });
+
+  // Viscosity
+  const viscInput = document.getElementById('viscosity');
+  viscInput.value = params.viscosity;
+  viscInput.addEventListener('input', e => {
+    params.viscosity = parseFloat(e.target.value);
+  });
+
+  // Gravity strength
+  const gravInput = document.getElementById('gravityStrength');
+  gravInput.value = params.gravityStrength;
+  gravInput.addEventListener('input', e => {
+    params.gravityStrength = parseFloat(e.target.value);
+    updateGravityDirection();
+  });
+
+  // Time step
+  const dtInput = document.getElementById('timeStep');
+  dtInput.value = params.timeStep;
+  dtInput.addEventListener('input', e => {
+    params.timeStep = parseFloat(e.target.value);
+  });
+
+  // Show raw particles
+  const rawToggle = document.getElementById('showRaw');
+  rawToggle.checked = params.showRaw;
+  rawToggle.addEventListener('change', e => {
+    params.showRaw = e.target.checked;
+    updateBuffers();
+  });
+
+  // Controls
+  document.getElementById('pause').addEventListener('click', () => {
+    isPaused = !isPaused;
+    document.getElementById('pause').textContent = isPaused ? 'Resume' : 'Pause';
+  });
+
+  document.getElementById('step').addEventListener('click', () => {
+    if (isPaused) {
+      isStepping = true;
+    }
+  });
+
+  document.getElementById('reset').addEventListener('click', resetSimulation);
+
+  document.getElementById('dropObject').addEventListener('click', () => {
+    const obj = window.fallingObject;
+    obj.position.copy(params.objectPosition);
+    obj.velocity.set(0, 0, 0);
+    params.objectActive = true;
+    obj.active = true;
+  });
+
+  document.getElementById('hideUI').addEventListener('click', () => {
+    document.getElementById('overlay').classList.toggle('hide');
+  });
+
+  // Arrow keys for tank tilt
+  document.addEventListener('keydown', e => {
+    const step = 0.05;
+    if (e.key === 'ArrowUp') tankRotation.x -= step;
+    if (e.key === 'ArrowDown') tankRotation.x += step;
+    if (e.key === 'ArrowLeft') tankRotation.y -= step;
+    if (e.key === 'ArrowRight') tankRotation.y += step;
+    tankRotation.x = Math.max(-Math.PI / 4, Math.min(Math.PI / 4, tankRotation.x));
+    tankRotation.y = Math.max(-Math.PI / 4, Math.min(Math.PI / 4, tankRotation.y));
+    updateGravityDirection();
+  });
+
+  // Mouse stirring
+  const canvas = document.getElementById('c');
+  canvas.addEventListener('mousedown', e => {
+    if (e.button !== 0) return;
+    mouseDown = true;
+    const rect = renderer.domElement.getBoundingClientRect();
+    const nx = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+    const ny = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+    const ray = new THREE.Raycaster();
+    ray.setFromCamera({ x: nx, y: ny }, camera);
+    const dir = new THREE.Vector3();
+    ray.ray.direction.clone().negate().normalize();
+    const dist = -camera.position.y / dir.y;
+    stirCenter.copy(camera.position).add(dir.multiplyScalar(dist));
+  });
+  canvas.addEventListener('mouseup', e => {
+    if (e.button !== 0) return;
+    mouseDown = false;
+  });
+}
+
+// ==================== Helper Math ====================
+const h = params.h;
+const cellSize = params.cellSize;
+const kernelFactor = 8 / (Math.PI * h ** 3);
+const gradFactor = kernelFactor / h;
+
+function kernelW(q) {
+  if (q > 1) return 0;
+  return kernelFactor * (1 - 1.5 * q * q + 0.75 * q * q * q);
+}
+function gradW(q, dir) {
+  if (q > 1) return { x: 0, y: 0, z: 0 };
+  const val = gradFactor * (-3 * q + 2.25 * q * q);
+  return { x: val * dir.x, y: val * dir.y, z: val * dir.z };
+}
+
+// ==================== Uniform Grid Neighbor Search ====================
+function buildGrid(positions, particleCount, cellSize) {
+  const grid = {};
+  for (let i = 0; i < particleCount; i++) {
+    const x = positions[i * 3];
+    const y = positions[i * 3 + 1];
+    const z = positions[i * 3 + 2];
+    const cx = Math.floor(x / cellSize);
+    const cy = Math.floor(y / cellSize);
+    const cz = Math.floor(z / cellSize);
+    const key = `${cx},${cy},${cz}`;
+    if (!grid[key]) grid[key] = [];
+    grid[key].push(i);
+  }
+  return grid;
+}
+
+// ==================== SPH Core ====================
+function allocateParticles(cnt) {
+  positions = new Float32Array(cnt * 3);
+  velocities = new Float32Array(cnt * 3);
+  densities = new Float32Array(cnt);
+  pressures = new Float32Array(cnt);
+  colors = new Float32Array(cnt * 3);
+  positions.fill(0);
+  velocities.fill(0);
+  densities.fill(params.restDensity);
+  pressures.fill(0);
+  particleCount = cnt;
+}
+
+// Kernel density and pressure
+function computeDensityAndPressure() {
+  const mass = params.mass;
+  const h = params.h;
+  const cell = cellSize;
+  // reset densities (include self later)
+  for (let i = 0; i < particleCount; i++) densities[i] = mass;
+
+  const grid = buildGrid(positions, particleCount, cell);
+  // accumulate density (each pair once)
+  for (let i = 0; i < particleCount; i++) {
+    const x = positions[i * 3], y = positions[i * 3 + 1], z = positions[i * 3 + 2];
+    const cx = Math.floor(x / cell), cy = Math.floor(y / cell), cz = Math.floor(z / cell);
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) {
+      const key = `${cx + dx},${cy + dy},${cz + dz}`;
+      const neighbors = grid[key];
+      if (!neighbors) continue;
+      for (const j of neighbors) {
+        if (j <= i) continue;
+        const dx_ = positions[i * 3] - positions[j * 3];
+        const dy_ = positions[i * 3 + 1] - positions[j * 3 + 1];
+        const dz_ = positions[i * 3 + 2] - positions[j * 3 + 2];
+        const dist2 = dx_ * dx_ + dy_ * dy_ + dz_ * dz_;
+        if (dist2 > h * h) continue;
+        const r = Math.sqrt(dist2);
+        const q = r / h;
+        const w = kernelW(q);
+        densities[i] += mass * w;
+        densities[j] += mass * w;
+      }
+    }
+  }
+
+  // pressure
+  const stiff = params.stiffness;
+  const rest = params.restDensity;
+  for (let i = 0; i < particleCount; i++) {
+    pressures[i] = stiff * (densities[i] - rest);
+  }
+}
+
+// Forces and integration
+function computeForcesAndIntegrate(dt) {
+  const mass = params.mass;
+  const visc = params.viscosity;
+  const h = params.h;
+  const cell = cellSize;
+
+  const fx = new Float32Array(particleCount);
+  const fy = new Float32Array(particleCount);
+  const fz = new Float32Array(particleCount);
+
+  const grid = buildGrid(positions, particleCount, cell);
+  for (let i = 0; i < particleCount; i++) {
+    const xi = positions[i * 3];
+    const yi = positions[i * 3 + 1];
+    const zi = positions[i * 3 + 2];
+    const vxi = velocities[i * 3];
+    const vyi = velocities[i * 3 + 1];
+    const vzi = velocities[i * 3 + 2];
+    const pi = pressures[i];
+    const cx = Math.floor(xi / cell);
+    const cy = Math.floor(yi / cell);
+    const cz = Math.floor(zi / cell);
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) {
+      const key = `${cx + dx},${cy + dy},${cz + dz}`;
+      const neigh = grid[key];
+      if (!neigh) continue;
+      for (const j of neigh) {
+        if (j <= i) continue;
+        const xj = positions[j * 3];
+        const yj = positions[j * 3 + 1];
+        const zj = positions[j * 3 + 2];
+        const dx_ = xi - xj;
+        const dy_ = yi - yj;
+        const dz_ = zi - zj;
+        const dist2 = dx_ * dx_ + dy_ * dy_ + dz_ * dz_;
+        if (dist2 > h * h) continue;
+        const r = Math.sqrt(dist2);
+        const q = r / h;
+        const dirX = dx_ / r;
+        const dirY = dy_ / r;
+        const dirZ = dz_ / r;
+        const grad = gradW(q, { x: dirX, y: dirY, z: dirZ });
+        const pj = pressures[j];
+        // pressure force
+        const pfX = mass * (pi + pj) * 0.5 * grad.x;
+        const pfY = mass * (pi + pj) * 0.5 * grad.y;
+        const pfZ = mass * (pi + pj) * 0.5 * grad.z;
+        fx[i] -= pfX;
+        fy[i] -= pfY;
+        fz[i] -= pfZ;
+        fx[j] += pfX;
+        fy[j] += pfY;
+        fz[j] += pfZ;
+        // viscosity
+        const dvx = velocities[j * 3] - vxi;
+        const dvy = velocities[j * 3 + 1] - vyi;
+        const dvz = velocities[j * 3 + 2] - vzi;
+        const vfX = visc * mass * grad.x * dvx;
+        const vfY = visc * mass * grad.y * dvy;
+        const vfZ = visc * mass * grad.z * dvz;
+        fx[i] -= vfX;
+        fy[i] -= vfY;
+        fz[i] -= vfZ;
+        fx[j] += vfX;
+        fy[j] += vfY;
+        fz[j] += vfZ;
+      }
+    }
+  }
+
+  // gravity (from gravityVec)
+  for (let i = 0; i < particleCount; i++) {
+    fx[i] += gravityVec.x * mass;
+    fy[i] += gravityVec.y * mass;
+    fz[i] += gravityVec.z * mass;
+    // stirring
+    if (mouseDown) {
+      const px = positions[i * 3] - stirCenter.x;
+      const py = positions[i * 3 + 1] - stirCenter.y;
+      const pz = positions[i * 3 + 2] - stirCenter.z;
+      const dist2 = px * px + py * py + pz * pz;
+      if (dist2 < params.stirringRadius * params.stirringRadius) {
+        const dist = Math.sqrt(dist2);
+        const dirX = px / dist;
+        const dirY = py / dist;
+        const dirZ = pz / dist;
+        const f = params.stirringForce;
+        fx[i] += f * dirX;
+        fy[i] += f * dirY;
+        fz[i] += f * dirZ;
+      }
+    }
+  }
+
+  // integration
+  for (let i = 0; i < particleCount; i++) {
+    const ax = fx[i] / mass;
+    const ay = fy[i] / mass;
+    const az = fz[i] / mass;
+    velocities[i * 3] += ax * dt;
+    velocities[i * 3 + 1] += ay * dt;
+    velocities[i * 3 + 2] += az * dt;
+    positions[i * 3] += velocities[i * 3] * dt;
+    positions[i * 3 + 1] += velocities[i * 3 + 1] * dt;
+    positions[i * 3 + 2] += velocities[i * 3 + 2] * dt;
+  }
+
+  // boundaries (tank walls & floor)
+  const minX = params.tankMinX, maxX = params.tankMaxX;
+  const minZ = params.tankMinZ, maxZ = params.tankMaxZ;
+  const floorY = params.floorY;
+  const objRad = params.objectRadius;
+  const partRad = params.particleRadius;
+  for (let i = 0; i < particleCount; i++) {
+    const x = positions[i * 3];
+    const y = positions[i * 3 + 1];
+    const z = positions[i * 3 + 2];
+    let vx = velocities[i * 3];
+    let vy = velocities[i * 3 + 1];
+    let vz = velocities[i * 3 + 2];
+    // X walls
+    if (x < minX) {
+      positions[i * 3] = minX + (minX - x);
+      velocities[i * 3] = -vx * 0.5;
+    } else if (x > maxX) {
+      positions[i * 3] = maxX - (x - maxX);
+      velocities[i * 3] = -vx * 0.5;
+    }
+    // Z walls
+    if (z < minZ) {
+      positions[i * 3 + 2] = minZ + (minZ - z);
+      velocities[i * 3 + 2] = -vz * 0.5;
+    } else if (z > maxZ) {
+      positions[i * 3 + 2] = maxZ - (z - maxZ);
+      velocities[i * 3 + 2] = -vz * 0.5;
+    }
+    // floor
+    if (y < floorY) {
+      positions[i * 3 + 1] = floorY + (floorY - y);
+      velocities[i * 3 + 1] = -vy * 0.5;
+    }
+
+    // collision with falling object
+    if (params.objectActive) {
+      const obj = window.fallingObject;
+      const dx = positions[i * 3] - obj.position.x;
+      const dy = positions[i * 3 + 1] - obj.position.y;
+      const dz = positions[i * 3 + 2] - obj.position.z;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      const radSum = objRad + partRad;
+      if (d2 < radSum * radSum && d2 > 0) {
+        const dist = Math.sqrt(d2);
+        const nx = dx / dist;
+        const ny = dy / dist;
+        const nz = dz / dist;
+        const vn = vx * nx + vy * ny + vz * nz;
+        vx -= 2 * vn * nx;
+        vy -= 2 * vn * ny;
+        vz -= 2 * vn * nz;
+        velocities[i * 3] = vx;
+        velocities[i * 3 + 1] = vy;
+        velocities[i * 3 + 2] = vz;
+        const overlap = radSum - dist;
+        positions[i * 3] += nx * overlap * 0.5;
+        positions[i * 3 + 1] += ny * overlap * 0.5;
+        positions[i * 3 + 2] += nz * overlap * 0.5;
+        // push object
+        const impulse = (2 * mass / (mass + params.objectMass)) * vn;
+        obj.velocity.x -= impulse * nx;
+        obj.velocity.y -= impulse * ny;
+        obj.velocity.z -= impulse * nz;
+      }
+    }
+  }
+
+  // update object physics
+  if (params.objectActive) {
+    const obj = window.fallingObject;
+    obj.velocity.y -= 9.81 * dt;
+    obj.position.x += obj.velocity.x * dt;
+    obj.position.y += obj.velocity.y * dt;
+    obj.position.z += obj.velocity.z * dt;
+    obj.position.x = Math.max(minX + objRad, Math.min(maxX - objRad, obj.position.x));
+    obj.position.z = Math.max(minZ + objRad, Math.min(maxZ - objRad, obj.position.z));
+    if (obj.position.y < floorY + objRad) {
+      obj.position.y = floorY + objRad;
+      if (obj.velocity.y < 0) obj.velocity.y = -obj.velocity.y * 0.5;
+    }
+  }
+}
+
+// Gravity direction update
+function updateGravityDirection() {
+  const pitch = tankRotation.x;
+  const yaw = tankRotation.y;
+  const mag = params.gravityStrength * 9.81;
+  let gx = 0, gy = -1, gz = 0;
+  const cY = Math.cos(yaw), sY = Math.sin(yaw);
+  const cX = Math.cos(pitch), sX = Math.sin(pitch);
+  const x1 = gx * cY + gz * sY;
+  const z1 = -gx * sY + gz * cY;
+  gx = x1; gz = z1;
+  const y1 = gy * cX - gz * sX;
+  const z2 = gy * sX + gz * cX;
+  gy = y1; gz = z2;
+  gravityVec.set(gx * mag, gy * mag, gz * mag);
+}
+
+// ==================== Rendering Updates ====================
+function updateBuffers() {
+  const geo = particleMesh.geometry;
+  const posAttr = geo.attributes.position;
+  const colAttr = geo.attributes.color;
+  posAttr.array.set(positions);
+  posAttr.needsUpdate = true;
+  if (params.showRaw) {
+    // color by speed
+    for (let i = 0; i < particleCount; i++) {
+      const vx = velocities[i * 3];
+      const vy = velocities[i * 3 + 1];
+      const vz = velocities[i * 3 + 2];
+      const sp = Math.sqrt(vx * vx + vy * vy + vz * vz);
+      const norm = Math.min(sp / params.maxSpeed, 1);
+      const r = Math.floor(255 * norm);
+      const g = 255 - r;
+      const b = 128;
+      colors[i * 3] = r;
+      colors[i * 3 + 1] = g;
+      colors[i * 3 + 2] = b;
+    }
+  } else {
+    const waterBlue = [30, 144, 255];
+    for (let i = 0; i < particleCount; i++) {
+      colors[i * 3] = waterBlue[0];
+      colors[i * 3 + 1] = waterBlue[1];
+      colors[i * 3 + 2] = waterBlue[2];
+    }
+  }
+  colAttr.array.set(colors);
+  colAttr.needsUpdate = true;
+}
+
+// ==================== Scenario Initializers ====================
+const scenarios = {
+  damBreak: () => {
+    const cnt = particleCount;
+    const colCount = Math.round(Math.sqrt(cnt));
+    const spacing = (params.tankMaxX - params.tankMinX) / (colCount + 1);
+    const startX = params.tankMinX + spacing;
+    const startY = params.floorY + 0.5;
+    const topY = params.tankHeight - 0.5;
+    const dz = (params.tankMaxZ - params.tankMinZ) / (colCount - 1);
+    for (let i = 0; i < cnt; i++) {
+      const col = i % colCount;
+      const row = Math.floor(i / colCount);
+      const x = startX;
+      const y = startY + (row / (colCount - 1)) * (topY - startY);
+      const z = params.tankMinZ + col * dz;
+      positions[i * 3] = x;
+      positions[i * 3 + 1] = y;
+      positions[i * 3 + 2] = z;
+      velocities[i * 3] = velocities[i * 3 + 1] = velocities[i * 3 + 2] = 0;
+    }
+  },
+  doubleDam: () => {
+    const cnt = particleCount;
+    const colCount = Math.round(Math.sqrt(cnt / 2));
+    const spacingX = (params.tankMaxX - params.tankMinX) / (colCount + 1);
+    const startXL = params.tankMinX + spacingX;
+    const startXR = params.tankMaxX - spacingX;
+    const startY = params.floorY + 0.5;
+    const topY = params.tankHeight - 0.5;
+    const dz = (params.tankMaxZ - params.tankMinZ) / (colCount - 1);
+    for (let i = 0; i < cnt; i++) {
+      const side = (i < cnt / 2) ? -1 : 1;
+      const col = i % colCount;
+      const row = Math.floor(i / colCount);
+      const x = side === -1 ? startXL : startXR;
+      const y = startY + (row / (colCount - 1)) * (topY - startY);
+      const z = params.tankMinZ + col * dz;
+      positions[i * 3] = x;
+      positions[i * 3 + 1] = y;
+      positions[i * 3 + 2] = z;
+      velocities[i * 3] = velocities[i * 3 + 1] = velocities[i * 3 + 2] = 0;
+    }
+  },
+  drop: () => {
+    const cnt = particleCount;
+    const radius = 0.5;
+    const cy = params.tankHeight + radius;
+    const cx = 0;
+    const cz = 0;
+    for (let i = 0; i < cnt; i++) {
+      let ang = Math.random() * Math.PI * 2;
+      let pitch = Math.acos(Math.random() * 2 - 1);
+      let r = radius * Math.cbrt(Math.random());
+      const x = cx + r * Math.sin(pitch) * Math.cos(ang);
+      const y = cy + r * Math.sin(pitch) * Math.sin(ang);
+      const z = cz + r * Math.cos(pitch);
+      positions[i * 3] = x;
+      positions[i * 3 + 1] = y;
+      positions[i * 3 + 2] = z;
+      velocities[i * 3] = velocities[i * 3 + 1] = velocities[i * 3 + 2] = 0;
+    }
+  },
+  faucet: () => {
+    // initial empty state – will be filled each frame
+    for (let i = 0; i < particleCount; i++) {
+      positions[i * 3] = params.tankMinX + Math.random() * (params.tankMaxX - params.tankMinX);
+      positions[i * 3 + 1] = params.floorY + 0.1;
+      positions[i * 3 + 2] = params.tankMinZ + Math.random() * (params.tankMaxZ - params.tankMinZ);
+      velocities[i * 3] = velocities[i * 3 + 1] = velocities[i * 3 + 2] = 0;
+    }
+  },
+  waveMachine: () => {
+    const cnt = particleCount;
+    const poolH = 0.5;
+    const poolW = 1.0;
+    const poolD = 1.0;
+    const cx = (params.tankMinX + params.tankMaxX) / 2;
+    const cz = (params.tankMinZ + params.tankMaxZ) / 2;
+    for (let i = 0; i < cnt; i++) {
+      const x = cx + (Math.random() - 0.5) * poolW;
+      const z = cz + (Math.random() - 0.5) * poolD;
+      const y = params.floorY + poolH;
+      positions[i * 3] = x;
+      positions[i * 3 + 1] = y;
+      positions[i * 3 + 2] = z;
+      velocities[i * 3] = velocities[i * 3 + 1] = velocities[i * 3 + 2] = 0;
+    }
+  },
+};
+
+// ==================== Simulation Control ====================
+function computeDensityError() {
+  let sum = 0;
+  for (let i = 0; i < particleCount; i++) sum += densities[i];
+  const avg = sum / particleCount;
+  densityError = Math.abs(avg - params.restDensity) / params.restDensity * 100;
+}
+
+// Faucet source (adds particles each frame)
+function updateFaucet(dt) {
+  if (params.scenario !== 'faucet') return;
+  const added = Math.round(params.particleCount * dt / 2); // fill in ~2 seconds
+  for (let i = 0; i < added && i < particleCount; i++) {
+    const idx = Math.floor(Math.random() * particleCount);
+    positions[idx * 3] = (params.tankMinX + params.tankMaxX) / 2;
+    positions[idx * 3 + 1] = params.tankHeight - 0.2;
+    positions[idx * 3 + 2] = params.tankMinZ + Math.random() * (params.tankMaxZ - params.tankMinZ);
+    velocities[idx * 3] = 0;
+    velocities[idx * 3 + 1] = -2;
+    velocities[idx * 3 + 2] = 0;
+  }
+}
+
+// Main animation loop
+function animate(time) {
+  const delta = time - lastTime;
+  lastTime = time;
+  fps = 1000 / delta;
+
+  if (!isPaused || isStepping) {
+    const dt = params.timeStep;
+    computeDensityAndPressure();
+    computeForcesAndIntegrate(dt);
+    updateFaucet(dt);
+    computeDensityError();
+    simTime += dt;
+    if (isStepping) isStepping = false;
+  }
+
+  updateBuffers();
+
+  // sync falling object visual
+  const obj = window.fallingObject;
+  // (object position is updated inside computeForcesAndIntegrate)
+
+  renderer.render(scene, camera);
+  controls.update();
+
+  // update stats overlay
+  const statsDiv = document.getElementById('stats');
+  statsDiv.innerHTML = `
+    <div>FPS: ${Math.round(fps)}</div>
+    <div>Particles: ${particleCount}</div>
+    <div>Sim time: ${simTime.toFixed(2)} s</div>
+    <div>Density err: ${densityError.toFixed(2)}%</div>
+    <div>Scenario: ${params.scenario}</div>
+    <div>Gravity: ${params.gravityStrength.toFixed(2)}</div>
+    <div>Viscosity: ${params.viscosity.toFixed(2)}</div>
+  `;
+
+  requestAnimationFrame(animate);
+}
+
+// ==================== Reset / Restart ====================
+function resetSimulation() {
+  // reset particle arrays with new count
+  allocateParticles(params.particleCount);
+  // apply selected scenario initializer
+  scenarios[params.scenario]();
+  // reset object
+  const obj = window.fallingObject;
+  obj.position.copy(params.objectPosition);
+  obj.velocity.set(0,0,0);
+  params.objectActive = false;
+  obj.active = false;
+  // reset simulation time and pause state
+  simTime = 0;
+  isPaused = false;
+  isStepping = false;
+  updateGravityDirection();
+  // recompute buffers
+  updateBuffers();
+}
+
+// ==================== Window Resize ====================
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ==================== Entry Point ====================
+initThree();
+setupUI();
+requestAnimationFrame(animate);
+</script>
+</body>
+</html>
