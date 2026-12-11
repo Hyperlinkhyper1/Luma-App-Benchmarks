@@ -139,6 +139,9 @@ class V8Engine {
     this.CYLINDER_SPACING = 1.0;
     this.BORE = 0.92;
     this.STROKE = 1.1;
+    this.BORE_SPACING = 2.0;
+    this.CONNECTING_ROD_LENGTH = this.ROD_LENGTH;
+    this.MAX_VALVE_LIFT = 0.15;
 
     // Cylinder assignment: [throw, bank] bank: 0=left(135deg), 1=right(45deg)
     this.CYLINDERS = [
@@ -181,8 +184,6 @@ class V8Engine {
     this.createFloor();
 
     window.addEventListener('resize', () => this.onResize());
-    this.animate = this.animate.bind(this);
-    requestAnimationFrame(this.animate);
   }
 
   setupLighting() {
@@ -760,7 +761,7 @@ class V8Engine {
 
     // Support bearings
     [-2.2, 0, 2.2].forEach(z => {
-      const bearing = new THREE.Mesh(new THREE.CylinderRadius(0.22, 0.22, 0.3, 16), camMat);
+      const bearing = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.22, 0.3, 16), camMat);
       bearing.rotation.x = Math.PI / 2;
       bearing.position.z = z;
       camShaft.add(bearing);
@@ -1161,6 +1162,42 @@ class V8Engine {
   }
 
   updateMechanics(dt) {
+    if (!this.manualMode && !this.paused) {
+      const rps = (this.rpm / 60) * this.timeScale;
+      this.crankAngle += rps * Math.PI * 2 * dt;
+    }
+    this.group('crank').rotation.z = this.crankAngle;
+    if (this.crankGear) this.crankGear.rotation.z = this.crankAngle;
+    if (this.camGear) this.camGear.rotation.z = this.crankAngle / 2;
+    if (this.camshaftGroup) this.camshaftGroup.rotation.z = this.crankAngle / 2;
+    if (this.crankPulley) this.crankPulley.rotation.z = this.crankAngle;
+    if (this.altPulley) this.altPulley.rotation.z = -this.crankAngle * 2.5;
+    this.pistons.forEach(p => {
+      if (!p._basePos) { p._basePos = p.group.position.clone(); p._rodBasePos = p.rodGroup.position.clone(); p._bankDir = new THREE.Vector3(Math.cos(p.bankAngle), Math.sin(p.bankAngle), 0); p.bank = p.cylData ? p.cylData.bank : 0; p.index = p.idx; }
+      const disp = this.CRANK_RADIUS * (Math.cos(this.crankAngle + p.throwAngle - p.bankAngle) - Math.cos(p.throwAngle - p.bankAngle));
+      p.group.position.copy(p._basePos).addScaledVector(p._bankDir, disp);
+      if (p.rodGroup) p.rodGroup.position.copy(p._rodBasePos).addScaledVector(p._bankDir, disp);
+      p.wristPinPos = p.group.position.clone();
+      p.journalPos = new THREE.Vector3(Math.cos(p.throwAngle + this.crankAngle) * this.CRANK_RADIUS, Math.sin(p.throwAngle + this.crankAngle) * this.CRANK_RADIUS, p.z);
+      const cyc = ((this.crankAngle + p.cylinderAngleOffset) % (Math.PI * 4) + Math.PI * 4) % (Math.PI * 4);
+      const cycleDeg = cyc * 180 / Math.PI;
+      p.cyclePhase = cyc / (Math.PI * 4);
+      p.strokeName = cycleDeg < 180 ? 'INTAKE' : cycleDeg < 360 ? 'COMPRESSION' : cycleDeg < 540 ? 'POWER' : 'EXHAUST';
+      const firing = cycleDeg >= 360 && cycleDeg < 375;
+      if (firing && !p.firing) { try { this.triggerCombustion(p.idx); } catch (e) {} }
+      p.firing = firing;
+    });
+    this.valves.forEach(v => {
+      const off = this.getCylinderAngleOffset(v.cylinderIdx);
+      const cyc = ((this.crankAngle + off) % (Math.PI * 4) + Math.PI * 4) % (Math.PI * 4);
+      const deg = cyc * 180 / Math.PI;
+      let lift = 0;
+      if (v.isIntake) { if (deg < 180) lift = Math.sin(deg * Math.PI / 180); }
+      else if (deg >= 540) lift = Math.sin((deg - 540) * Math.PI / 180);
+      if (v.valve) v.valve.position.y = -lift * 0.12;
+      if (v.spring) v.spring.scale.y = Math.max(0.4, 1 - lift * 0.4);
+    });
+    return;
     if (!this.manualMode) {
       const rps = (this.rpm / 60) * this.timeScale;
       this.crankAngle += rps * Math.PI * 2 * dt;
@@ -1451,6 +1488,20 @@ class V8Engine {
     animateFlash();
   }
 
+  onResize() {
+    if (this.camera && this.renderer) {
+      this.camera.aspect = window.innerWidth / window.innerHeight;
+      this.camera.updateProjectionMatrix();
+      this.renderer.setSize(window.innerWidth, window.innerHeight);
+    }
+  }
+
+  togglePause() { this.paused = !this.paused; return this.paused; }
+  setManual(deg) { this.setManualMode(true, parseFloat(deg) || 0); }
+  setExplode(v) { this.setExploded(parseFloat(v) || 0); }
+  toggleVisible(comp) { const vis = !(this.visibility[comp] ?? true); this.visibility[comp] = vis; this.toggleVisibility(comp, vis); }
+  setCamera(view) { if (window.setCameraView) window.setCameraView(view); }
+
   setRPM(value) {
     this.rpm = Math.max(0, Math.min(8000, value));
     document.getElementById('rpmValue').textContent = Math.round(this.rpm);
@@ -1478,7 +1529,7 @@ class V8Engine {
   inspectCylinder(cylNum) {
     // Return data for cylinder inspection UI
     const cyl = this.CYLINDERS[cylNum - 1];
-    const p = this.pistons.find(p => p.index === cylNum - 1);
+    const p = this.pistons.find(p => p.idx === cylNum - 1);
     if (!p) return null;
     
     const cylAngle = (this.crankAngle + p.cylinderAngleOffset) % (Math.PI * 4);
@@ -1526,19 +1577,22 @@ class V8Engine {
 
 // ==================== MAIN APPLICATION ====================
 
-let engine, controls, clock;
+let engine, controls, clock, scene, camera, renderer;
 let isPaused = false;
 
 function init() {
   // Initialize V8 Engine
-  engine = new V8Engine(scene);
+  engine = new V8Engine();
+  scene = engine.scene;
+  camera = engine.camera;
+  renderer = engine.renderer;
   
   // Camera setup
   camera.position.set(5, 4, 6);
   camera.lookAt(0, 1, 0);
   
   // Controls
-  controls = new OrbitControls(camera, renderer.domElement);
+  controls = engine.controls;
   controls.enableDamping = true;
   controls.dampingFactor = 0.05;
   controls.target.set(0, 1, 0);
@@ -1610,7 +1664,7 @@ function init() {
 
   // Exploded view
   document.getElementById('explodeSlider').addEventListener('input', (e) => {
-    engine.setExploded(parseFloat(e.target.value));
+    engine.setExploded(parseFloat(e.target.value) / 100);
   });
 
   // Cylinder inspection
