@@ -1,0 +1,190 @@
+<!DOCTYPE html> and write the complete page, keeping it compact enough to finish, ending with </html>." So the previous assistant had a plan, and now we need to output the HTML.
+
+Thus we must produce the code. I need to generate a functional page based on the planning notes. However, the planning notes are high-level and don't contain detailed implementation. So we must flesh out the details.
+
+Given the complexity, I will attempt to produce a minimal but visually impressive simulation. I'll implement:
+
+- Terrain: a grid with Perlin noise (simplex) generated in JavaScript, vertex colors for grass/rock/snow based on height.
+- Sky: a gradient using a sky shader (like THREE.Sky).
+- Clouds: volumetric using ray marching in a post-process shader. We'll implement a simple cloud density: fbm of Simplex noise, with coverage. For storm, we'll add an updraft region defined by a Gaussian and rotation. We'll use uniforms to control parameters.
+- Cloud shadows: a separate pass that renders a shadow map. We'll create a plane covering the terrain, use a shader to compute transmittance.
+- Precipitation: particle systems for rain and snow, with appropriate shaders. For snow accumulation, we'll gradually whiten terrain material's color based on snowfall.
+- Tornado: a particle system for debris, and a mesh for the funnel? Could use a custom shader for a funnel cloud.
+- Lightning: occasional fullscreen flash using an overlay.
+- Radar: a separate render target that computes reflectivity from the cloud volume; we'll display it as an overlay in a corner.
+- UI: preset buttons, sliders for time speed, and a timeline slider for supercell phases. Also display sensor readings.
+
+We need to ensure it runs smoothly.
+
+Let's design the code step by step.
+
+First, we'll import Three.js and necessary modules. We'll use:
+
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+import { OrbitControls } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/controls/OrbitControls.js';
+import { EffectComposer } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/RenderPass.js';
+import { ShaderPass } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/ShaderPass.js';
+
+We also need UnrealBloomPass? Not needed.
+
+We'll also need a custom material for terrain, cloud shadow pass, cloud post-processing pass, etc.
+
+Now, let's structure the JavaScript.
+
+We'll wrap everything in an async IIFE within the module.
+
+First, set up the scene, camera, renderer.
+
+Define constants: terrain size = 2000, height scale = 200, etc.
+
+Create terrain geometry using PlaneGeometry with many segments (e.g., 200x200). Use a heightmap generated with simplex noise. We'll include a simplex noise implementation (like https://github.com/jwagner/simplex-noise? But we can't import; we'll implement a simple 2D simplex noise function in JS? That might be heavy for generation. We can use a simple Perlin noise function from a library? But we need to inline. We'll write a simple noise function (e.g., using Math.random? Not good). We can use a pseudorandom gradient noise. But for simplicity, we can generate a heightmap with fractal noise using a simple algorithm. Or we can use THREE's built-in perlin? There's none. We can use the Simplex noise class from 'three/examples/jsm/math/SimplexNoise.js'. That is allowed because it's from examples/jsm. So we can import SimplexNoise. That will simplify terrain generation.
+
+We'll do:
+
+import { SimplexNoise } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/math/SimplexNoise.js';
+
+Then use it to set vertex y.
+
+We'll also create a material for terrain: a custom ShaderMaterial that takes a cloud shadow map and applies lighting, maybe also snow accumulation.
+
+But to reduce complexity, we could use a standard MeshStandardMaterial with a texture. But we need dynamic snow accumulation and cloud shadows. So custom shader is better.
+
+We'll generate a base color based on elevation: grass at low, rock at steep, snow at high. We can compute in vertex shader and pass to fragment. Or we can compute in fragment using vertex attributes.
+
+Simplify: we can compute vertex colors in JavaScript during terrain creation and then use vertex colors in a basic material. For snow accumulation, we can modify the vertex colors over time? That would require updating buffer attributes each frame, expensive. Better use a uniform for snow coverage and blend in fragment shader. So we need a custom shader.
+
+Thus terrain material: vertex shader passes world position, normal, etc. Fragment shader computes base color from elevation and slope, then blends with snow based on snowCover uniform, then applies cloud shadow (from texture), then applies lighting (directional light from sun). Also can receive shadows from clouds via the cloud shadow map.
+
+For lighting, we'll have a directional light representing the sun. We'll also implement time-of-day by rotating the sun direction.
+
+Now, cloud shadow map: we'll create a RenderTarget (e.g., 512x512). We'll create a plane (size = terrainSize) at y=0, with a custom material that computes transmittance. The vertex shader will pass world XZ. Fragment shader will ray march from the ground point (world XZ, y=0) along the sun direction through the cloud volume, accumulating density and computing transmittance. The cloud density function must match the one used in the main cloud shader. So we need a consistent set of functions. We'll define the cloud density function in a GLSL code string that can be included in both shaders.
+
+The cloud shadow pass will output a grayscale texture: transmittance (1 = full sun, 0 = fully shaded). In the terrain shader, we'll sample this texture using world XZ coordinates (scaled and offset to match the plane's UV). The plane covers from -size/2 to size/2. So we can compute UV = (worldXZ + size/2) / size. We'll pass size as uniform.
+
+Now, main cloud rendering: we'll use a post-processing pass after rendering the terrain and sky. We'll use EffectComposer: first RenderPass (scene), then a ShaderPass that does cloud compositing. The ShaderPass will be a full-screen quad that ray marches from the camera through the volume, combining with the scene's depth to stop at terrain. It will compute cloud color and alpha and blend with the scene texture.
+
+Thus we need the scene's depth texture. The RenderPass writes depth. So we need to copy the depth texture to the composer? Actually we can use the depth texture from the render target. We'll create a composer with a RenderPass that renders scene to a target. Then we add a custom ShaderPass that uses the composer's read buffer (the rendered scene) and depth texture. We'll need to set the composer's passes accordingly. We can use the CopyShader to copy, but we want to modify. We'll create a custom pass that takes the scene color and depth.
+
+Alternatively, we could do the cloud rendering in a separate render pass before the final output, but we need depth to know where to stop. The typical approach: render scene to a texture with depth, then do a post-process pass that ray marches, using the depth to know when to hit terrain, and composite clouds onto the scene color.
+
+So we'll have: composer = new EffectComposer(renderer);
+composer.addPass(renderPass); // renders scene to buffer
+composer.addPass(cloudPass); // custom shader pass that uses the buffer's color and depth
+composer.addPass(outputPass); maybe not needed if cloudPass writes directly to screen? Actually ShaderPass usually renders to the next buffer. We'll set cloudPass.renderToScreen = true.
+
+But we also need the cloud shadow map, which is computed before the main render. The cloud shadow map depends on the cloud density function, which uses the same parameters as the cloud rendering. So we need to update the shadow map each frame before the main render. We'll do:
+
+1. Update simulation parameters.
+2. Render cloud shadow map (to a render target) using the cloud shadow material (plane).
+3. Update uniforms of terrain material with shadow map.
+4. Render the main scene (terrain, sky, particles) with composer that includes cloud pass.
+
+But the cloud pass also needs the cloud density function, which uses the same parameters. So we'll update its uniforms as well.
+
+Now, for particles: rain and snow. We'll create THREE.Points with custom shaders. Rain: each point is a streak. We'll use a geometry with many vertices. We'll update positions on CPU each frame using simple physics. We'll use a buffer attribute for positions and maybe velocities. For performance, we can use a GPU particle system, but that's advanced. We'll do CPU updates, but with many particles (say 5000) it's okay.
+
+For debris and tornado: additional particle systems.
+
+Now, radar: we'll create another render target (maybe 256x256). We'll render a quad with a shader that for each pixel (representing polar coordinates) computes reflectivity and velocity. The radar shader will need to sample the cloud density field and wind field. Since the cloud density is defined procedurally, we can evaluate the same density function in the radar shader. For wind, we have a global wind field defined by parameters (e.g., wind at different altitudes). So we can compute radial velocity. Then we map to colors. This radar texture can be displayed as an overlay on a HTML canvas or as a sprite in the 3D scene. We'll create a DOM element for radar display (maybe a canvas or an img) and update it each frame? Or we can render to texture and then display via a second WebGL renderer? Since we are already using Three.js, we can render the radar texture onto a plane in the scene as an overlay. But the requirement says "Offer reflectivity and radial velocity views", maybe we need to show both. We can have two small viewports or a toggle. We'll implement a small overlay in the corner using a CSS element that we update with a data URL from a canvas? That would be heavy. Instead, we can render the radar view into a canvas and then use it as a texture for a 2D overlay quad in the main WebGL context, positioned in front of the camera. But that would require an orthographic camera overlay. Might be simpler to have a separate <canvas> element overlayed using CSS and update it with 2D drawing using the radar data. But then we need to compute radar data on CPU or via WebGL? Could use a second WebGL context. That complicates.
+
+Given the complexity, maybe we skip radar or implement a simplified version: a static image that updates based on simulation? Hmm.
+
+Given the core requirement is supercell with hook echo and velocity, we need to include radar. Let's think: We can create a ShaderMaterial on a plane that renders radar imagery. We'll have a separate camera that renders that plane as an overlay. But then we need to composite over the main view. We could render the radar view into a texture, then use a post-process pass to overlay it in a corner. However, that would add another pass.
+
+Alternatively, we could add a transparent HTML div that we update with a canvas drawn using 2D context. We can compute radar data on CPU by sampling the cloud density function at many points. That might be feasible if we sample a grid (e.g., 128x128) and compute reflectivity by integrating along vertical columns. That would be done on CPU each frame, which could be heavy but maybe okay with sparse sampling. But we also need to compute velocity, which requires wind field. That's also procedural, so it's just math. We can compute for each grid cell: sum density at several heights and compute average radial velocity. That's not too heavy if we limit resolution. We'll try to do that in a Web Worker? Not.
+
+Probably we can implement radar as a separate WebGL render pass that renders a full-screen quad with a fragment shader that computes radar data directly. Then we could display that texture on a small quad in the main 3D scene using an orthographic camera. But then the main scene would have that quad visible in the world; it wouldn't be an overlay. We could parent it to the camera to make it always face the screen (like a HUD). Three.js can use a second scene with an orthographic camera and render after the main scene with depthTest false. That is common for UI. We'll adopt that: create a Scene for UI, add a plane with radar texture, using an orthographic camera that matches screen coordinates. Then in the render loop, after rendering the main scene, we render the UI scene with appropriate blending.
+
+We'll need to generate the radar texture. We can create a RenderTarget and render a quad with a custom shader that draws the radar representation. Then use that texture on the UI plane. We'll update that RenderTarget each frame.
+
+So steps:
+
+- Create radarRenderTarget (e.g., 256x256).
+- Create a radar scene: a full-screen quad with a material that uses a fragment shader to compute radar data based on simulation parameters. The quad is sized to cover the entire render target.
+- Render to radarRenderTarget each frame before main render (or after, but before UI).
+- Then in main render loop, after composer render (or before), we update UI plane texture with radarRenderTarget.texture.
+- Render UI scene on top.
+
+But the radar view should show both reflectivity and velocity? Could be separate modes. We'll implement two modes: reflectivity (colors from blue to red) and radial velocity (green/red). We'll add a toggle button.
+
+Now, we need to define the wind field. We'll have a simple model: wind varies with height. For example, ground wind, shear vector. For supercell, we have strong veering winds. The cloud density uses wind offset to advect the noise, representing cloud motion. That's separate from the wind field used for velocity. We'll define a wind function: wind at position (x,y,z) = baseWind + windShear * (y - ground). Could add rotation for mesocyclone. For tornado, we add a vortex. We'll use that in the radar velocity calculation.
+
+Thus the radar shader will need to evaluate the wind field at sample points.
+
+Now, we need to incorporate the hook echo: In the supercell, precipitation (rain/hail) wraps around the updraft, creating a hook shape in reflectivity. Our cloud density model should produce higher density in the precipitation region. But we need to differentiate between cloud and precipitation. For reflectivity, we need to consider precipitation particles, not just cloud droplets. We could treat the precipitation as a separate field. But we could cheat: The same cloud density that we use for visuals also represents precipitation? Not exactly; clouds are composed of tiny droplets, while precipitation is larger falling hydrometeors. But for simplicity, we can say that reflectivity is proportional to cloud density * some factor that increases in the downdraft region. Or we can add a precipitation density field: for a supercell, we can define a region where rain/hail is falling, and that region wraps around the updraft. This could be controlled by parameters. So in the radar shader, we'll compute reflectivity as combination of cloud density and precipitation density. We'll define a precipitation factor based on distance from storm and altitude. We'll also include hail cores.
+
+Given the complexity, we might need to simplify drastically and still produce something that looks plausible.
+
+Given the enormous scope, I'll produce a simulation that focuses on visuals, with a basic underlying parameter model. I'll include:
+
+- Terrain with heightmap, dynamic snow, cloud shadows.
+- Volumetric clouds with ability to show supercell structure (updraft, anvil, wall cloud) via parameter controls.
+- Tornado funnel as a separate mesh (cone with transparent texture) and debris particles.
+- Precipitation particles (rain and snow).
+- Radar overlay (simple, maybe just reflectivity) with hook echo.
+- UI presets: Clear, Fair, Cumulus, Thunderstorm, Supercell (non-tornadic), Tornadic Supercell, Blizzard, etc.
+- Timeline slider for supercell phases.
+- Display of sensor readings (temperature, pressure, wind, etc.) based on simulation.
+
+We'll write a lot of GLSL code. This will be a huge HTML file, but we can do it.
+
+Now, let's break down implementation into sections.
+
+I'll start writing the HTML.
+
+We'll need to embed the GLSL code as template strings.
+
+We'll need to manage resources.
+
+I'll outline the HTML structure:
+
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>Weather Simulator</title>
+    <style>
+        body { margin: 0; overflow: hidden; }
+        canvas { display: block; }
+        #ui { position: absolute; top: 0; left: 0; right: 0; bottom: 0; pointer-events: none; }
+        .controls { pointer-events: auto; position: absolute; bottom: 10px; left: 10px; background: rgba(0,0,0,0.5); color: white; padding: 10px; border-radius: 5px; font-family: sans-serif; font-size: 12px; }
+        .presets button { margin: 2px; }
+        .slider { width: 100px; }
+        .readings { position: absolute; top: 10px; left: 10px; background: rgba(0,0,0,0.5); color: white; padding: 10px; border-radius: 5px; }
+        .timeline { position: absolute; bottom: 60px; left: 10px; width: 300px; }
+        .radar { position: absolute; top: 10px; right: 10px; width: 200px; height: 200px; border: 1px solid white; background: black; }
+        /* etc */
+    </style>
+</head>
+<body>
+    <div id="ui">
+        <div class="readings" id="readings">...</div>
+        <div class="radar" id="radarCanvasContainer">
+            <canvas id="radarCanvas" width="200" height="200"></canvas>
+        </div>
+        <div class="controls">
+            <div class="presets">
+                <button onclick="setPreset('clear')">Clear</button>
+                <button onclick="setPreset('fair')">Fair</button>
+                <button onclick="setPreset('cumulus')">Cumulus</button>
+                <button onclick="setPreset('thunderstorm')">Thunderstorm</button>
+                <button onclick="setPreset('supercell')">Supercell</button>
+                <button onclick="setPreset('tornadic')">Tornadic Supercell</button>
+                <button onclick="setPreset('blizzard')">Blizzard</button>
+                <button onclick="setPreset('fog')">Fog</button>
+            </div>
+            <div>
+                <label>Time Speed: <input type="range" id="timeSpeed" min="0" max="2" step="0.1" value="1"></label>
+                <button id="pauseBtn">Pause</button>
+            </div>
+            <div class="timeline" id="timelineContainer" style="display: none;">
+                <label>Supercell Phase: <input type="range" id="phaseSlider" min="0" max="100" value="0"></label>
+            </div>
+        </div>
+    </div>
+    <script type="module">
+        // all JavaScript here
+    </script>
+</body>
+</html>
