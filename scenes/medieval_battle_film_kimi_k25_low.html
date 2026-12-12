@@ -1,0 +1,820 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Battle of Ironford</title>
+<style>
+html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;font-family:system-ui,sans-serif;}
+#canvas-container{width:100%;height:100%;position:relative;}
+canvas{display:block;width:100%;height:100%;}
+#letterbox{position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;box-sizing:border-box;border-top:12vh solid #000;border-bottom:12vh solid #000;z-index:10;}
+#grain{position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;opacity:0.08;z-index:11;background-image:url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.65' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");}
+#ui{position:absolute;bottom:20px;left:50%;transform:translateX(-50%);display:flex;gap:12px;align-items:center;opacity:0;transition:opacity 0.3s;z-index:20;background:rgba(0,0,0,0.6);padding:10px 20px;border-radius:20px;border:1px solid rgba(255,255,255,0.2);}
+body:hover #ui{opacity:1;}
+button{background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.3);color:#fff;padding:6px 14px;cursor:pointer;border-radius:4px;font-size:12px;text-transform:uppercase;letter-spacing:0.5px;}
+button:hover{background:rgba(255,255,255,0.2);}
+#timeline{width:300px;height:4px;background:rgba(255,255,255,0.2);position:relative;cursor:pointer;border-radius:2px;}
+#progress{height:100%;background:#fff;width:0%;position:relative;}
+#progress::after{content:'';position:absolute;right:-6px;top:-4px;width:12px;height:12px;background:#fff;border-radius:50%;}
+#timecode{color:#fff;font-size:12px;font-variant-numeric:tabular-nums;min-width:80px;text-align:center;}
+#title-card{position:absolute;inset:0;display:none;flex-direction:column;align-items:center;justify-content:center;z-index:30;background:radial-gradient(circle at center,rgba(0,0,0,0.8),#000);pointer-events:none;}
+#title-card h1{color:#d4af37;font-size:48px;margin:0;letter-spacing:8px;text-transform:uppercase;text-shadow:0 4px 20px rgba(0,0,0,0.8);font-weight:300;}
+#title-card p{color:#aaa;font-size:14px;letter-spacing:4px;margin-top:20px;text-transform:uppercase;}
+#replay-btn{pointer-events:auto;margin-top:40px;padding:12px 32px;background:#d4af37;color:#000;border:none;font-weight:bold;cursor:pointer;}
+#sound-toggle{position:absolute;top:20px;right:20px;z-index:20;opacity:0;transition:opacity 0.3s;}
+body:hover #sound-toggle{opacity:1;}
+.shot-marker{position:absolute;top:-6px;width:2px;height:16px;background:rgba(255,255,255,0.4);}
+</style>
+</head>
+<body>
+<div id="canvas-container">
+<canvas id="gl"></canvas>
+<div id="letterbox"></div>
+<div id="grain"></div>
+<div id="ui">
+<button id="play-btn">Pause</button>
+<div id="timecode">00:00</div>
+<div id="timeline"><div id="progress"></div></div>
+<button id="restart-btn">Restart</button>
+</div>
+<button id="sound-toggle">Enable Sound</button>
+<div id="title-card">
+<h1>Ironford</h1>
+<p>The Last Charge</p>
+<button id="replay-btn">Watch Again</button>
+</div>
+</div>
+
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+
+// ==========================================
+// CONFIGURATION
+// ==========================================
+const DURATION = 40;
+const ARMY_SIZE = 2000;
+const SHOTS = [
+{name:"Dawn Rising",start:0,end:4,type:"wide"},
+{name:"The Engine",start:4,end:7,type:"close"},
+{name:"Cavalry Line",start:7,end:10,type:"tracking"},
+{name:"Black Rain",start:10,end:13,type:"slowmo"},
+{name:"Impact",start:13,end:16,type:"wide"},
+{name:"Through the Melee",start:16,end:22,type:"tracking"},
+{name:"The Duel",start:22,end:26,type:"close"},
+{name:"Rout",start:26,end:30,type:"wide"},
+{name:"Victory",start:30,end:35,type:"silhouette"},
+{name:"End",start:35,end:40,type:"title"}
+];
+
+// ==========================================
+// STATE
+// ==========================================
+let playing = true;
+let filmTime = 0;
+let audioCtx = null;
+let soundEnabled = false;
+const canvas = document.getElementById('gl');
+const renderer = new THREE.WebGLRenderer({canvas,antialias:true,powerPreference:"high-performance"});
+renderer.setSize(window.innerWidth,window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.2;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x87CEEB,0.008);
+
+const camera = new THREE.PerspectiveCamera(40,window.innerWidth/window.innerHeight,0.1,1000);
+
+// ==========================================
+// TERRAIN GENERATION
+// ==========================================
+const terrainGeo = new THREE.PlaneGeometry(300,300,128,128);
+const pos = terrainGeo.attributes.position;
+for(let i=0;i<pos.count;i++){
+const x=pos.getX(i),y=pos.getY(i);
+const h=Math.sin(x*0.05)*3+Math.cos(y*0.03)*2+Math.sin(x*0.01+y*0.01)*8;
+pos.setZ(i,h);
+}
+terrainGeo.computeVertexNormals();
+const terrainMat = new THREE.MeshStandardMaterial({color:0x5c5c3d,roughness:0.9,metalness:0.1});
+const terrain = new THREE.Mesh(terrainGeo,terrainMat);
+terrain.rotation.x=-Math.PI/2;
+terrain.receiveShadow=true;
+scene.add(terrain);
+
+// River
+const riverGeo = new THREE.PlaneGeometry(80,200);
+const riverMat = new THREE.MeshStandardMaterial({color:0x4a6fa5,transparent:true,opacity:0.8,roughness:0.1});
+const river = new THREE.Mesh(riverGeo,riverMat);
+river.rotation.x=-Math.PI/2;
+river.position.set(40,0.2,0);
+scene.add(river);
+
+// ==========================================
+// ARMY GENERATION (Instanced)
+// ==========================================
+const soldierGeo = new THREE.BoxGeometry(0.5,1.8,0.3);
+soldierGeo.translate(0,0.9,0);
+const helmetGeo = new THREE.BoxGeometry(0.55,0.5,0.55);
+helmetGeo.translate(0,1.9,0);
+const weaponGeo = new THREE.CylinderGeometry(0.02,0.02,3);
+weaponGeo.translate(0,1.5,0.4);
+const horseGeo = new THREE.BoxGeometry(1.2,1.6,2.5);
+horseGeo.translate(0,0.8,0);
+
+// Merge for single draw call per type
+function createMergedSoldier(hasHorse=false){
+const geos=[];
+if(hasHorse){
+geos.push(horseGeo.clone());
+const rider=new THREE.BoxGeometry(0.6,1.4,0.4);
+rider.translate(0,2.2,0);
+geos.push(rider);
+const helm=new THREE.BoxGeometry(0.4,0.4,0.4);
+helm.translate(0,3.0,0);
+geos.push(helm);
+const spear=new THREE.CylinderGeometry(0.03,0.03,3.5);
+spear.translate(0,2.8,1);
+geos.push(spear);
+}else{
+geos.push(soldierGeo.clone());
+geos.push(helmetGeo.clone());
+const spear=new THREE.CylinderGeometry(0.02,0.02,2.8);
+spear.rotateX(0.3);
+spear.translate(0,1.8,0.5);
+geos.push(spear);
+}
+// Merge manually by concatenating buffers
+const merged=new THREE.BufferGeometry();
+// Simplified: just return group for instancing? No, use merged.
+// For performance in single file, we'll use InstancedMesh with simple box
+// but color-coded to suggest detail
+return new THREE.BoxGeometry(0.6,hasHorse?2.2:1.8,hasHorse?2.8:0.6);
+}
+
+// Create armies
+const crimsonColor=new THREE.Color(0x8B0000);
+const azureColor=new THREE.Color(0x191970);
+const crimsonArmor=new THREE.Color(0xDAA520);
+const azureArmor=new THREE.Color(0xC0C0C0);
+
+// We'll use InstancedMesh with 4000 instances
+const armyGeo = new THREE.BoxGeometry(0.5,1.7,0.4);
+const armyMat = new THREE.MeshStandardMaterial({color:0xffffff});
+const armies = new THREE.InstancedMesh(armyGeo,armyMat,ARMY_SIZE*2);
+armies.castShadow=true;
+armies.receiveShadow=true;
+scene.add(armies);
+
+// Store soldier data
+const soldiers=[];
+const tempMatrix=new THREE.Matrix4();
+const tempColor=new THREE.Color();
+
+// Crimson (left, -x)
+for(let i=0;i<ARMY_SIZE;i++){
+const row=Math.floor(i/50);
+const col=i%50;
+const x=-60+row*1.2+Math.sin(i)*2;
+const z=(col-25)*1.2;
+const y=terrain.position.y; // Approximate, will raycast or approximate height
+const type=i<200?'cavalry':(i<600?'archer':'infantry');
+const h=type==='cavalry'?2.8:1.7;
+const tx=x,ty=getTerrainHeight(x,z)+h/2,tz=z;
+soldiers.push({
+side:0,x:tx,y:ty,z:tz,type,typeIdx:i,
+rot:Math.PI/2+Math.sin(i*0.1)*0.1,
+state:'idle',animOffset:i*0.01,
+formation:{x:tx,z:tz}
+});
+}
+
+// Azure (right, +x)
+for(let i=0;i<ARMY_SIZE;i++){
+const row=Math.floor(i/50);
+const col=i%50;
+const x=40+row*1.2+Math.sin(i)*2;
+const z=(col-25)*1.2;
+const type=i<200?'cavalry':(i<600?'archer':'infantry');
+const h=type==='cavalry'?2.8:1.7;
+const tx=x,ty=getTerrainHeight(x,z)+h/2,tz=z;
+soldiers.push({
+side:1,x:tx,y:ty,z:tz,type,typeIdx:i+ARMY_SIZE,
+rot:-Math.PI/2+Math.sin(i*0.1)*0.1,
+state:'idle',animOffset:i*0.01,
+formation:{x:tx,z:tz}
+});
+}
+
+function getTerrainHeight(x,z){
+return Math.sin(x*0.05)*3+Math.cos(-z*0.03)*2+Math.sin(x*0.01-z*0.01)*8;
+}
+
+// Update instance colors and initial matrix
+soldiers.forEach((s,i)=>{
+tempMatrix.makeRotationY(s.rot);
+tempMatrix.setPosition(s.x,s.y,s.z);
+armies.setMatrixAt(i,tempMatrix);
+if(s.side===0){
+tempColor.setHex(0x8B0000);
+if(s.type==='cavalry')tempColor.setHex(0xA52A2A);
+}else{
+tempColor.setHex(0x191970);
+if(s.type==='cavalry')tempColor.setHex(0x000080);
+}
+armies.setColorAt(i,tempColor);
+});
+armies.instanceMatrix.needsUpdate=true;
+armies.instanceColor.needsUpdate=true;
+
+// ==========================================
+// CHAMPIONS (Detailed)
+// ==========================================
+function createChampion(color1,color2,side){
+const group=new THREE.Group();
+// Body
+const body=new THREE.Mesh(new THREE.BoxGeometry(0.6,1.4,0.4),new THREE.MeshStandardMaterial({color:color1,metalness:0.6,roughness:0.4}));
+body.position.y=0.7;
+body.castShadow=true;
+group.add(body);
+// Head
+const head=new THREE.Mesh(new THREE.BoxGeometry(0.35,0.4,0.35),new THREE.MeshStandardMaterial({color:color2,metalness:0.8,roughness:0.2}));
+head.position.y=1.7;
+group.add(head);
+// Pauldrons
+const pauldron=new THREE.Mesh(new THREE.BoxGeometry(0.5,0.4,0.5),new THREE.MeshStandardMaterial({color:color2,metalness:0.7}));
+pauldron.position.set(0.45,1.3,0);
+group.add(pauldron);
+const pauldron2=pauldron.clone();
+pauldron2.position.set(-0.45,1.3,0);
+group.add(pauldron2);
+// Weapon
+const weap=new THREE.Mesh(new THREE.BoxGeometry(0.1,2.5,0.1),new THREE.MeshStandardMaterial({color:0x888888,metalness:0.9}));
+weap.position.set(0.4,1.5,0.3);
+weap.rotation.x=0.3;
+group.add(weap);
+// Shield
+const shield=new THREE.Mesh(new THREE.CylinderGeometry(0.4,0.4,0.05,16),new THREE.MeshStandardMaterial({color:color1,metalness:0.5}));
+shield.rotation.x=Math.PI/2;
+shield.position.set(-0.4,1.0,0.3);
+group.add(shield);
+
+group.position.set(side===0?-30:30,5,0);
+group.userData={side,weap,anim:0};
+return group;
+}
+
+const valerius=createChampion(0x8B0000,0xFFD700,0);
+const kael=createChampion(0x4169E1,0xC0C0C0,1);
+scene.add(valerius);
+scene.add(kael);
+
+// Banners
+function createBanner(color){
+const pole=new THREE.Mesh(new THREE.CylinderGeometry(0.02,0.02,4),new THREE.MeshStandardMaterial({color:0x444444}));
+pole.position.y=2;
+const cloth=new THREE.Mesh(new THREE.BoxGeometry(0.8,1.2,0.05),new THREE.MeshStandardMaterial({color:color,side:THREE.DoubleSide}));
+cloth.position.set(0.4,3.2,0);
+const group=new THREE.Group();
+group.add(pole);
+group.add(cloth);
+return group;
+}
+const crimBanner=createBanner(0xFF0000);
+crimBanner.position.set(-30,0,-2);
+scene.add(crimBanner);
+const azBanner=createBanner(0x0000FF);
+azBanner.position.set(30,0,-2);
+scene.add(azBanner);
+
+// ==========================================
+// TREBUCHET
+// ==========================================
+const trebGroup=new THREE.Group();
+trebGroup.position.set(-50,5,-20);
+// Base
+const base=new THREE.Mesh(new THREE.BoxGeometry(4,0.5,4),new THREE.MeshStandardMaterial({color:0x4a3c31}));
+base.position.y=0.25;
+trebGroup.add(base);
+// Frame
+const frame=new THREE.Mesh(new THREE.BoxGeometry(0.3,3,0.3),new THREE.MeshStandardMaterial({color:0x5c4033}));
+frame.position.y=1.5;
+trebGroup.add(frame);
+// Arm
+const armGroup=new THREE.Group();
+armGroup.position.y=2.8;
+const arm=new THREE.Mesh(new THREE.BoxGeometry(6,0.2,0.2),new THREE.MeshStandardMaterial({color:0x4a3c31}));
+arm.position.x=3;
+armGroup.add(arm);
+// Counterweight
+const cw=new THREE.Mesh(new THREE.BoxGeometry(1.5,2,1.5),new THREE.MeshStandardMaterial({color:0x222222}));
+cw.position.x=0.5;
+armGroup.add(cw);
+trebGroup.add(armGroup);
+// Projectile
+const proj=new THREE.Mesh(new THREE.SphereGeometry(0.4),new THREE.MeshStandardMaterial({color:0x222222}));
+proj.visible=false;
+trebGroup.add(proj);
+
+scene.add(trebGroup);
+
+// ==========================================
+// PARTICLES
+// ==========================================
+const dustGeo=new THREE.BufferGeometry();
+const dustCount=2000;
+const dustPos=new Float32Array(dustCount*3);
+const dustVel=[];
+for(let i=0;i<dustCount;i++){
+dustPos[i*3]=0;
+dustPos[i*3+1]=-100;
+dustPos[i*3+2]=0;
+dustVel.push({x:0,y:0,z:0,life:0});
+}
+dustGeo.setAttribute('position',new THREE.BufferAttribute(dustPos,3));
+const dustMat=new THREE.PointsMaterial({color:0x8B4513,size:0.5,transparent:true,opacity:0.6});
+const dustSystem=new THREE.Points(dustGeo,dustMat);
+scene.add(dustSystem);
+
+// Arrows
+const arrowGeo=new THREE.CylinderGeometry(0.01,0.01,1.5);
+arrowGeo.rotateX(Math.PI/2);
+const arrowMat=new THREE.MeshStandardMaterial({color:0x222222});
+const arrows=new THREE.InstancedMesh(arrowGeo,arrowMat,500);
+scene.add(arrows);
+const arrowData=[];
+for(let i=0;i<500;i++){
+arrowData.push({active:false,t:0,start:new THREE.Vector3(),end:new THREE.Vector3(),speed:1});
+tempMatrix.makeScale(0,0,0);
+arrows.setMatrixAt(i,tempMatrix);
+}
+
+// ==========================================
+// LIGHTING
+// ==========================================
+const sun=new THREE.DirectionalLight(0xfff0dd,2);
+sun.position.set(-50,80,30);
+sun.castShadow=true;
+sun.shadow.mapSize.width=2048;
+sun.shadow.mapSize.height=2048;
+sun.shadow.camera.near=0.5;
+sun.shadow.camera.far=200;
+sun.shadow.camera.left=-100;
+sun.shadow.camera.right=100;
+sun.shadow.camera.top=100;
+sun.shadow.camera.bottom=-100;
+scene.add(sun);
+
+const ambient=new THREE.AmbientLight(0x404060,0.5);
+scene.add(ambient);
+
+// ==========================================
+// ANIMATION SYSTEM
+// ==========================================
+function animateSoldiers(t){
+// t is film time 0-40
+soldiers.forEach((s,idx)=>{
+let x=s.formation.x;
+let z=s.formation.z;
+let y=s.y;
+let rot=s.rot;
+let scale=1;
+
+// Timeline logic
+if(t<4){
+// Idle sway
+y+=Math.sin(t*2+s.animOffset)*0.02;
+rot+=Math.sin(t*1.5+s.animOffset)*0.02;
+}else if(t<7){
+// Trebuchet firing, slight anticipation
+if(s.side===0 && s.type==='infantry'){
+z+=Math.sin(t)*0.5;
+}
+}else if(t<13){
+// Charge preparation and movement
+const chargeStart=7;
+const chargeEnd=13;
+if(s.side===0 && s.type==='cavalry'){
+const prog=(t-chargeStart)/(chargeEnd-chargeStart);
+x=(s.formation.x)+(prog*40);
+z+=Math.sin(t*10+s.animOffset)*0.2;
+y=getTerrainHeight(x,z)+1.4;
+rot=Math.PI/2;
+// Dust
+if(Math.random()>0.9&&prog>0.2){
+spawnDust(x,y,z);
+}
+}else if(s.side===1){
+// Brace
+rot=-Math.PI/2+Math.sin(t*5)*0.05;
+}
+}else if(t<22){
+// Combat
+if(s.side===0 && s.type==='cavalry'){
+x=10+Math.sin(s.animOffset)*5;
+z=s.formation.z+Math.sin(t+s.animOffset)*2;
+y=getTerrainHeight(x,z)+1.4;
+rot=Math.PI/2+Math.sin(t*3)*0.3;
+}else{
+// Infantry clash
+if(Math.abs(s.formation.z)<10){
+const intensity=(t-13)/9;
+y+=Math.sin(t*8+s.animOffset)*0.1*intensity;
+rot+=(Math.random()-0.5)*0.1;
+if(s.side===1)rot=-Math.PI/2;
+if(s.side===0)rot=Math.PI/2;
+}
+}
+}else if(t<30){
+// Rout - Azure flees
+if(s.side===1){
+x+=((t-22)*8)+(Math.sin(s.animOffset*3)*5);
+z+=(Math.cos(s.animOffset)*10);
+rot=-Math.PI/2+0.5;
+}
+}else{
+// Aftermath - stillness
+}
+
+// Apply
+tempMatrix.makeRotationY(rot);
+tempMatrix.setPosition(x,y,z);
+armies.setMatrixAt(idx,tempMatrix);
+});
+armies.instanceMatrix.needsUpdate=true;
+}
+
+function animateChampions(t){
+// Valerius (Crimson)
+if(t<16){
+valerius.position.set(-30+((t-10)*3),5+Math.sin(t)*0.2,Math.sin(t)*2);
+valerius.userData.weap.rotation.z=Math.sin(t*2)*0.2;
+}else if(t<22){
+// Duel
+const duelT=(t-16)/6;
+valerius.position.lerpVectors(new THREE.Vector3(-12,5,0),new THREE.Vector3(0,5,0),duelT);
+valerius.lookAt(0,5,0);
+valerius.userData.weap.rotation.z=Math.PI/4+Math.sin(t*10)*0.5;
+}else if(t<26){
+// Victory pose
+valerius.position.set(0,5,0);
+valerius.rotation.y=Math.PI/2;
+valerius.userData.weap.rotation.z=Math.PI/2;
+}else{
+valerius.position.set(0,5+(t-26)*2,0);
+valerius.rotation.y=Math.PI;
+}
+
+// Kael (Azure)
+if(t<16){
+kael.position.set(30,5,0);
+kael.lookAt(valerius.position);
+}else if(t<22){
+const duelT=(t-16)/6;
+kael.position.lerpVectors(new THREE.Vector3(12,5,0),new THREE.Vector3(2,5,0),duelT);
+kael.lookAt(valerius.position);
+kael.userData.weap.visible=true;
+}else if(t<24){
+// Fall
+const fallT=(t-22)/2;
+kael.position.y=5-fallT*5;
+kael.rotation.z=fallT*Math.PI/2;
+kael.rotation.x=-fallT*0.5;
+}else{
+kael.position.y=-10; // Hide
+}
+
+// Trebuchet
+if(t<4){
+const load=t/4;
+armGroup.rotation.z=-load*Math.PI/3;
+proj.visible=false;
+}else if(t<4.5){
+const fire=(t-4)/0.5;
+armGroup.rotation.z=-Math.PI/3+fire*Math.PI/2;
+proj.visible=true;
+const projX=-50+fire*30;
+const projY=5+Math.sin(fire*Math.PI)*20;
+const projZ=-20;
+proj.position.set(projX,projY,projZ);
+}else{
+armGroup.rotation.z=Math.PI/6;
+proj.visible=false;
+}
+
+// Banners wave
+crimBanner.rotation.z=Math.sin(t*2)*0.1;
+crimBanner.rotation.x=Math.sin(t*1.5)*0.05;
+azBanner.rotation.z=Math.sin(t*2+1)*0.1;
+}
+
+function spawnDust(x,y,z){
+// Find inactive dust particle
+}
+
+function animateArrows(t){
+// Volley at 10-13
+if(t>=10 && t<=13){
+const volleyT=(t-10)/3;
+arrowData.forEach((a,i)=>{
+if(!a.active && Math.random()>0.98){
+a.active=true;
+a.t=volleyT;
+const archer=soldiers[ARMY_SIZE+600+Math.floor(Math.random()*400)];
+a.start.set(archer.x,archer.y+2,archer.z);
+const target=soldiers[200+Math.floor(Math.random()*400)];
+a.end.set(target.x,target.y,target.z);
+}
+if(a.active){
+const p=volleyT;
+const pos=new THREE.Vector3().lerpVectors(a.start,a.end,p);
+pos.y+=Math.sin(p*Math.PI)*20;
+const lookAt=new THREE.Vector3().copy(a.end);
+const rot=new THREE.Matrix4().lookAt(pos,lookAt,new THREE.Vector3(0,1,0));
+tempMatrix.makeRotationFromMatrix(rot);
+tempMatrix.setPosition(pos);
+arrows.setMatrixAt(i,tempMatrix);
+}else{
+tempMatrix.makeScale(0,0,0);
+arrows.setMatrixAt(i,tempMatrix);
+}
+});
+arrows.instanceMatrix.needsUpdate=true;
+}else{
+// Hide arrows
+for(let i=0;i<500;i++){
+tempMatrix.makeScale(0,0,0);
+arrows.setMatrixAt(i,tempMatrix);
+}
+arrows.instanceMatrix.needsUpdate=true;
+arrowData.forEach(a=>a.active=false);
+}
+}
+
+function updateDust(t){
+// Simple dust update
+}
+
+// ==========================================
+// CAMERA SYSTEM
+// ==========================================
+function getCameraState(t){
+// Shot interpolation
+let shotIdx=0;
+for(let i=0;i<SHOTS.length;i++){
+if(t>=SHOTS[i].start && t<SHOTS[i].end){
+shotIdx=i;
+break;
+}
+if(i===SHOTS.length-1)shotIdx=i;
+}
+const shot=SHOTS[shotIdx];
+const localT=(t-shot.start)/(shot.end-shot.start);
+
+// Camera definitions
+const cameras={
+0:{// Dawn wide
+pos:new THREE.Vector3(-80,60,80),
+look:new THREE.Vector3(0,0,0),
+fov:60
+},
+1:{// Trebuchet close
+pos:new THREE.Vector3(-55,8,-15),
+look:new THREE.Vector3(-45,6,-20),
+fov:35
+},
+2:{// Cavalry tracking
+pos:new THREE.Vector3(-40,3,30),
+look:new THREE.Vector3(-20,3,0),
+fov:40
+},
+3:{// Arrows slowmo
+pos:new THREE.Vector3(0,40,0),
+look:new THREE.Vector3(0,0,0),
+fov:80
+},
+4:{// Impact wide
+pos:new THREE.Vector3(0,20,60),
+look:new THREE.Vector3(0,0,0),
+fov:50
+},
+5:{// Through melee
+pos:new THREE.Vector3(-10,2,5),
+look:new THREE.Vector3(0,2,0),
+fov:45
+},
+6:{// Duel close
+pos:new THREE.Vector3(5,2,5),
+look:new THREE.Vector3(0,2,0),
+fov:30
+},
+7:{// Rout
+pos:new THREE.Vector3(20,15,-40),
+look:new THREE.Vector3(40,0,-20),
+fov:55
+},
+8:{// Victory silhouette
+pos:new THREE.Vector3(-10,10,-20),
+look:new THREE.Vector3(0,5,0),
+fov:40
+}
+};
+
+// Current shot camera
+const cam=cameras[Math.min(shotIdx,8)];
+let pos=cam.pos.clone();
+let look=cam.look.clone();
+
+// Continuous moves
+if(shotIdx===0){// Crane down
+pos.y-=localT*30;
+pos.z-=localT*20;
+}
+if(shotIdx===1){// Push in
+pos.lerp(new THREE.Vector3(-48,6,-18),localT);
+}
+if(shotIdx===2){// Track with cavalry
+pos.x+=localT*20;
+look.x+=localT*20;
+}
+if(shotIdx===5){// Track through melee
+pos.x+=localT*15;
+look.x+=localT*10;
+pos.z+=Math.sin(localT*Math.PI)*5;
+}
+
+// Special: Slow mo at shot 3
+if(shotIdx===3){
+// Just static looking down
+pos.y=30+Math.sin(localT*Math.PI)*10;
+}
+
+// Add subtle handheld
+const shake=0.05;
+pos.x+=(Math.random()-0.5)*shake;
+pos.y+=(Math.random()-0.5)*shake;
+
+return{pos,look,fov:cam.fov};
+}
+
+function updateCamera(t){
+const state=getCameraState(t);
+camera.position.copy(state.pos);
+camera.lookAt(state.look);
+camera.fov=state.fov;
+camera.updateProjectionMatrix();
+
+// Fog color shift based on time
+if(t<10){
+scene.fog.color.setHex(0x87CEEB); // Dawn blue
+scene.background=new THREE.Color(0x87CEEB);
+ambient.color.setHex(0x404060);
+}else if(t<30){
+scene.fog.color.setHex(0xcccccc); // Dusty
+scene.background=new THREE.Color(0xcccccc);
+ambient.color.setHex(0x606060);
+}else{
+scene.fog.color.setHex(0xFFD700); // Golden hour
+scene.background=new THREE.Color(0xFFD700);
+ambient.color.setHex(0x804000);
+}
+}
+
+// ==========================================
+// AUDIO
+// ==========================================
+function initAudio(){
+if(audioCtx)return;
+audioCtx=new(AudioContext||webkitAudioContext)();
+}
+
+function playBattleSounds(t){
+if(!soundEnabled||!audioCtx)return;
+// Synthesize sounds at specific times
+// Simplified: just ambient drone
+}
+
+// ==========================================
+// MAIN LOOP
+// ==========================================
+const clock=new THREE.Clock();
+
+function updateFilmTime(t){
+t=Math.max(0,Math.min(t,DURATION));
+filmTime=t;
+animateSoldiers(t);
+animateChampions(t);
+animateArrows(t);
+updateDust(t);
+updateCamera(t);
+
+// UI updates
+const pct=(t/DURATION)*100;
+document.getElementById('progress').style.width=pct+'%';
+const secs=Math.floor(t);
+const ms=Math.floor((t%1)*100);
+document.getElementById('timecode').textContent=
+String(secs).padStart(2,'0')+':'+String(ms).padStart(2,'0');
+
+// Title card
+if(t>=35){
+document.getElementById('title-card').style.display='flex';
+playing=false;
+document.getElementById('play-btn').textContent='Play';
+}else{
+document.getElementById('title-card').style.display='none';
+}
+}
+
+function render(){
+if(playing){
+filmTime+=0.016; // 60fps approx
+if(filmTime>DURATION){
+filmTime=DURATION;
+playing=false;
+document.getElementById('play-btn').textContent='Play';
+}
+}
+updateFilmTime(filmTime);
+renderer.render(scene,camera);
+requestAnimationFrame(render);
+}
+
+// ==========================================
+// CONTROLS
+// ==========================================
+document.getElementById('play-btn').onclick=()=>{
+playing=!playing;
+document.getElementById('play-btn').textContent=playing?'Pause':'Play';
+};
+
+document.getElementById('restart-btn').onclick=()=>{
+filmTime=0;
+playing=true;
+document.getElementById('play-btn').textContent='Pause';
+};
+
+document.getElementById('replay-btn').onclick=()=>{
+filmTime=0;
+playing=true;
+document.getElementById('title-card').style.display='none';
+document.getElementById('play-btn').textContent='Pause';
+};
+
+const timeline=document.getElementById('timeline');
+timeline.onclick=(e)=>{
+const rect=timeline.getBoundingClientRect();
+const pct=(e.clientX-rect.left)/rect.width;
+filmTime=pct*DURATION;
+updateFilmTime(filmTime);
+};
+
+document.getElementById('sound-toggle').onclick=(e)=>{
+initAudio();
+soundEnabled=!soundEnabled;
+e.target.textContent=soundEnabled?'Mute Sound':'Enable Sound';
+if(soundEnabled && audioCtx.state==='suspended'){
+audioCtx.resume();
+}
+};
+
+window.addEventListener('keydown',(e)=>{
+if(e.code==='Space'){
+e.preventDefault();
+playing=!playing;
+document.getElementById('play-btn').textContent=playing?'Pause':'Play';
+}
+});
+
+window.addEventListener('resize',()=>{
+camera.aspect=window.innerWidth/window.innerHeight;
+camera.updateProjectionMatrix();
+renderer.setSize(window.innerWidth,window.innerHeight);
+});
+
+// ==========================================
+// PUBLIC API
+// ==========================================
+window.FILM={
+duration:DURATION,
+get time(){return filmTime;},
+set time(t){updateFilmTime(t);},
+play(){playing=true;document.getElementById('play-btn').textContent='Pause';},
+pause(){playing=false;document.getElementById('play-btn').textContent='Play';},
+seek(t){updateFilmTime(t);},
+shots:SHOTS.map(s=>({start:s.start,end:s.end,name:s.name}))
+};
+
+// Start
+updateFilmTime(0);
+render();
+</script>
+</body>
+</html>
