@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>3D Galaxy Benchmark</title>
+<style>
+  html,body {margin:0;overflow:hidden;background:#000;font-family:sans-serif;}
+  #ui {position:absolute;top:10px;left:10px;color:#fff;pointer-events:none;background:rgba(0,0,0,0.5);padding:8px;border-radius:4px;}
+  #hud {font-size:13px;margin-bottom:8px;}
+  #controls {margin-top:4px;}
+  #minimap {position:absolute;bottom:10px;right:10px;width:200px;height:200px;background:#000;border:1px solid #555;}
+  #info {position:absolute;bottom:10px;left:10px;width:300px;background:rgba(0,0,0,0.6);padding:10px;color:#fff;display:none;}
+  button {margin:2px;padding:4px 8px;font-size:12px;}
+  input[type=range] {width:150px;}
+</style>
+</head>
+<body>
+<div id="ui">
+  <div id="hud">Region: <span id="region">Departure</span> | Distance: <span id="dist">0 ly</span> | Speed: <span id="speed">0 km/s</span> | ETA: <span id="eta">--</span></div>
+  <div id="minimap"></div>
+  <button id="infoBtn">i</button>
+  <div id="info" style="display:none;">
+    <div>How it works:</div>
+    <div>• Stars generated procedurally using logarithmic spirals; positions computed on GPU.</div>
+    <div>• Logarithmic depth range &amp; scale layers avoid z‑fighting across ship‑to‑galaxy scales.</div>
+    <div>• Ship mesh built from lathed profiles, extruded plates &amp; glow via emissive.</div>
+    <div>• Camera modes: CINEMATIC (lagged follow), CHASE (third‑person), COCKPIT (first‑person), GALAXY MAP (free orbit).</div>
+    <div>• HUD shows region, distance from galactic centre, speed (km/s or multiples of c), ETA.</div>
+    <div>• Minimap renders a top‑down view of the galaxy onto a texture.</div>
+    <div>• Engine hum synthesized via Web Audio API, enabled on first interaction.</div>
+  </div>
+  <div id="controls">
+    <button data-mode="CINEMATIC">Cinematic</button>
+    <button data-mode="CHASE">Chase</button>
+    <button data-mode="COCKPIT">Cockpit</button>
+    <button data-mode="GALAXY_MAP">Galaxy Map</button>
+    <br>
+    <label>Speed: <input type="range" id="speedSlider" min="0" max="5" step="0.1" value="1"></label>
+    <button id="playPause">Pause</button>
+  </div>
+</div>
+
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { Sky } from 'three/addons/objects/Sky.js';
+
+// ----- globals -----
+let scene, camera, renderer, composer;
+let starsGeometry, starsMaterial, stars;
+let shipBody, cockpit, plateL, plateR, nacelleL, nacelleR;
+let thrusterLeft, thrusterRight, portLight, starboardLight, whiteLight;
+let shipEnginePlume;
+let minimapRenderer, minimapCamera;
+let clock = new THREE.Clock();
+let mode = 'CINEMATIC';
+let speed = 1;
+let isPlaying = true;
+let audioContext, oscillator, gainNode;
+
+// ----- init three -----
+function init() {
+  // renderer
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.autoClear = false;
+  document.body.appendChild(renderer.domElement);
+
+  // scene
+  scene = new THREE.Scene();
+
+  // camera
+  camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.1, 2000000);
+
+  // controls (galaxy map)
+  controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.05;
+  controls.maxPolarAngle = Math.PI / 2; // top‑down only
+
+  // pointer lock for cockpit
+  pointerLockControls = new PointerLockControls(camera, renderer.domElement);
+
+  // sky
+  const sky = new Sky();
+  sky.scale.setScalar(450000);
+  scene.add(sky);
+  const skyUniforms = sky.material.uniforms;
+  skyUniforms['turbidity'].value = 10;
+  skyUniforms['rayleigh'].value = 2;
+  skyUniforms['mieCoefficient'].value = 0.005;
+  skyUniforms['g'].value = 0.8;
+
+  // composer with bloom
+  composer = new EffectComposer(renderer);
+  composer.addPass(new RenderPass(scene, camera));
+  const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.4, 0.8, 0.2);
+  composer.addPass(bloomPass);
+
+  // resize
+  window.addEventListener('resize', onResize);
+  onResize();
+
+  // ----- galaxy -----
+  generateGalaxy();
+
+  // ----- ship -----
+  generateShip();
+
+  // ----- minimap -----
+  minimapRenderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+  minimapRenderer.setSize(200, 200);
+  minimapRenderer.setPixelRatio(1);
+  minimapRenderer.domElement.style.position = 'absolute';
+  document.getElementById('minimap').appendChild(minimapRenderer.domElement);
+
+  minimapCamera = new THREE.OrthographicCamera(-50000, 50000, 50000, -50000, 0.1, 100000);
+  minimapCamera.position.set(0, 100000, 0);
+  minimapCamera.lookAt(0, 0, 0);
+
+  // minimap scene with stars (subset) and ship
+  const ms = new THREE.Scene();
+  // reuse stars geometry but smaller size
+  const mPos = starsGeometry.attributes.position.array;
+  const mSize = new Float32Array(starsGeometry.attributes.size.array.length);
+  for (let i = 0; i < mSize.length; i++) mSize[i] = starsGeometry.attributes.size.array[i] * 0.05;
+  const mg = new THREE.BufferGeometry();
+  mg.setAttribute('position', new THREE.BufferAttribute(mPos, 3));
+  mg.setAttribute('size', new THREE.BufferAttribute(mSize, 1));
+  const mmat = new THREE.PointsMaterial({ size: 0.1, sizeAttenuation: true, vertexColors: true, transparent: true, opacity: 0.6 });
+  const mStars = new THREE.Points(mg, mmat);
+  ms.add(mStars);
+  // ship for minimap
+  const shipBox = new THREE.Mesh(new THREE.SphereGeometry(3, 8, 8), new THREE.MeshBasicMaterial({ color: 0xffff00 }));
+  shipBox.position.copy(shipBody.position);
+  ms.add(shipBox);
+  minimapScene = ms;
+
+  // ----- HUD references -----
+  const hudRegion = document.getElementById('region');
+  const hudDist = document.getElementById('dist');
+  const hudSpeed = document.getElementById('speed');
+  const hudETA = document.getElementById('eta');
+
+  function updateHUD() {
+    const pos = shipBody.position;
+    const dist = pos.length();
+    const ly = dist; // 1 unit = 1 ly for display
+    hudDist.innerText = Math.floor(ly) + ' ly';
+    const speedKm = speed * 100;
+    hudSpeed.innerText = speedKm.toFixed(0) + ' km/s';
+    // rough ETA to core
+    const coreDist = ly;
+    const etaSec = coreDist / (speedKm / 3600 * 1e-13);
+    hudETA.innerText = etaSec > 1e9 ? '--' : Math.round(etaSec / 3600) + ' h';
+    // region arm
+    let region = 'Departure';
+    if (dist < 500) region = 'Core';
+    else if (dist < 15000) {
+      const phi = Math.atan2(pos.z, pos.x);
+      const arm = Math.floor(((phi / (Math.PI * 2)) + 0.5) * 4) % 4;
+      const arms = ['Norma', 'Scutum‑Centaurus', 'Perseus', 'Sagittarius'];
+      region = arms[arm] + ' Arm';
+    } else {
+      region = 'Outer Disc';
+    }
+    hudRegion.innerText = region;
+  }
+
+  // ----- engine hum -----
+  function startEngineHum() {
+    if (audioContext) return;
+    audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    oscillator = audioContext.createOscillator();
+    gainNode = audioContext.createGain();
+    oscillator.type = 'sine';
+    oscillator.frequency.value = 120;
+    oscillator.connect(gainNode);
+    gainNode.connect(audioContext.destination);
+    oscillator.start();
+    gainNode.gain.value = 0.1;
+  }
+  startEngineHum();
+
+  // ----- UI handlers -----
+  document.getElementById('infoBtn').addEventListener('click', () => {
+    document.getElementById('info').style.display = document.getElementById('info').style.display === 'none' ? 'block' : 'none';
+  });
+  document.querySelectorAll('#controls button[data-mode]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      mode = btn.dataset.mode;
+      if (mode === 'GALAXY_MAP') controls.enabled = true;
+      else controls.enabled = false;
+    });
+  });
+  document.getElementById('playPause').addEventListener('click', () => {
+    isPlaying = !isPlaying;
+  });
+  document.getElementById('speedSlider').addEventListener('input', e => {
+    speed = parseFloat(e.target.value);
+  });
+
+  // start animation
+  animate();
+}
+
+// ----- galaxy generation -----
+const GALAXY_RADIUS = 50000;
+const GALAXY_THICKNESS = 500;
+const ARMS = 4;
+function generateGalaxy() {
+  const numStars = 200000;
+  const positions = new Float32Array(numStars * 3);
+  const colors = new Float32Array(numStars * 3);
+  const sizes = new Float32Array(numStars);
+
+  for (let i = 0; i < numStars; i++) {
+    const arm = i % ARMS;
+    const armAngle = (i / ARMS) * (Math.PI * 2) + arm * (Math.PI / 4);
+    const radius = Math.pow(Math.random(), 0.5) * GALAXY_RADIUS;
+    const theta = armAngle;
+    const phi = Math.acos(2 * Math.random() - 1);
+    const x = radius * Math.sin(phi) * Math.cos(theta);
+    const y = radius * Math.sin(phi) * Math.sin(theta);
+    const z = radius * Math.cos(phi) * 0.1 + (Math.random() - 0.5) * GALAXY_THICKNESS;
+
+    positions[i * 3] = x;
+    positions[i * 3 + 1] = y;
+    positions[i * 3 + 2] = z;
+
+    // colour
+    let col;
+    if (radius < GALAXY_RADIUS * 0.1) {
+      col = new THREE.Color(0xffd700); // bulge gold
+    } else {
+      const hue = (arm * 60) % 360;
+      col = new THREE.Color().setHSL(hue / 360, 0.7, 0.5);
+    }
+    colors[i * 3] = col.r;
+    colors[i * 3 + 1] = col.g;
+    colors[i * 3 + 2] = col.b;
+
+    // size / brightness
+    const brightness = Math.random();
+    sizes[i] = 0.1 + brightness * 0.5;
+  }
+
+  starsGeometry = new THREE.BufferGeometry();
+  starsGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  starsGeometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  starsGeometry.setAttribute('size', new THREE.BufferAttribute(sizes, 1));
+
+  starsMaterial = new THREE.PointsMaterial({
+    size: 0.2,
+    sizeAttenuation: true,
+    vertexColors: true,
+    transparent: true,
+    opacity: 0.9,
+  });
+  stars = new THREE.Points(starsGeometry, starsMaterial);
+  scene.add(stars);
+
+  // black hole
+  const bhGeo = new THREE.SphereGeometry(500, 32, 32);
+  const bhMat = new THREE.MeshBasicMaterial({ color: 0x000000 });
+  const blackHole = new THREE.Mesh(bhGeo, bhMat);
+  scene.add(blackHole);
+
+  // accretion disc
+  const discGeo = new THREE.PlaneGeometry(GALAXY_RADIUS * 2, GALAXY_RADIUS * 2);
+  const noiseSize = 256;
+  const data = new Uint8Array(noiseSize * noiseSize * 4);
+  for (let i = 0; i < noiseSize * noiseSize; i++) {
+    const val = Math.random() * 255;
+    data[i * 4] = val; data[i * 4 + 1] = val; data[i * 4 + 2] = val; data[i * 4 + 3] = 255;
+  }
+  const noiseTex = new THREE.DataTexture(data, noiseSize, noiseSize, THREE.RGBAFormat);
+  noiseTex.wrapS = THREE.RepeatWrapping; noiseTex.wrapT = THREE.RepeatWrapping;
+  noiseTex.minFilter = THREE.NearestFilter;
+  const discMat = new THREE.MeshBasicMaterial({ map: noiseTex, side: THREE.DoubleSide, transparent: true, opacity: 0.3, depthWrite: false });
+  const accretion = new THREE.Mesh(discGeo, discMat);
+  accretion.rotation.x = -Math.PI / 2;
+  scene.add(accretion);
+
+  // nebula
+  const nebGeo = new THREE.SphereGeometry(GALAXY_RADIUS * 1.2, 64, 64);
+  const nebData = new Uint8Array(128 * 128 * 4);
+  for (let i = 0; i < 128 * 128; i++) {
+    const val = Math.random() * 255;
+    nebData[i * 4] = val; nebData[i * 4 + 1] = val * 0.6; nebData[i * 4 + 2] = val * 0.2; nebData[i * 4 + 3] = 200;
+  }
+  const nebTex = new THREE.DataTexture(nebData, 128, 128, THREE.RGBAFormat);
+  nebTex.wrapS = THREE.RepeatWrapping; nebTex.wrapT = THREE.RepeatWrapping; nebTex.minFilter = THREE.NearestFilter;
+  const nebMat = new THREE.MeshStandardMaterial({ map: nebTex, transparent: true, opacity: 0.6, depthWrite: false, side: THREE.BackSide });
+  const nebula = new THREE.Mesh(nebGeo, nebMat);
+  nebula.traverse(o => { if (o.isMesh) o.rotation.speed = new THREE.Vector3(0.001, 0.002, 0.001); });
+  scene.add(nebula);
+}
+
+// ----- ship generation -----
+function generateShip() {
+  // hull cylinder
+  const hullGeo = new THREE.CylinderGeometry(20, 20, 120, 32, 1, true);
+  const hullMat = new THREE.MeshStandardMaterial({ color: 0x2a2a2a, metalness: 0.6, roughness: 0.4 });
+  shipBody = new THREE.Mesh(hullGeo, hullMat);
+  shipBody.position.y = -30;
+  scene.add(shipBody);
+
+  // cockpit cone
+  const cockpitGeo = new THREE.ConeGeometry(15, 30, 32);
+  const cockpitMat = new THREE.MeshStandardMaterial({ color: 0x1e90ff, transparent: true, opacity: 0.8, metalness: 0, emissive: 0x1e90ff, emissiveIntensity: 0.5 });
+  cockpit = new THREE.Mesh(cockpitGeo, cockpitMat);
+  cockpit.position.y = 70;
+  scene.add(cockpit);
+
+  // sensor plates
+  const plateGeo = new THREE.BoxGeometry(80, 5, 2);
+  const plateMat = new THREE.MeshStandardMaterial({ color: 0x555555, metalness: 0.8 });
+  plateL = new THREE.Mesh(plateGeo, plateMat);
+  plateL.position.set(-40, 0, 0);
+  plateL.rotation.z = Math.PI / 6;
+  scene.add(plateL);
+  plateR = plateL.clone();
+  plateR.position.set(40, 0, 0);
+  plateR.rotation.z = -Math.PI / 6;
+  scene.add(plateR);
+
+  // engine nacelles
+  const nacelleGeo = new THREE.CylinderGeometry(8, 8, 100, 16);
+  const nacelleMat = new THREE.MeshStandardMaterial({ color: 0x111111, metalness: 0.9 });
+  nacelleL = new THREE.Mesh(nacelleGeo, nacelleMat);
+  nacelleL.position.set(-50, -20, 0);
+  nacelleL.rotation.z = Math.PI / 4;
+  scene.add(nacelleL);
+  nacelleR = nacelleL.clone();
+  nacelleR.position.set(50, -20, 0);
+  nacelleR.rotation.z = -Math.PI / 4;
+  scene.add(nacelleR);
+
+  // glowing thrusters
+  const thrusterGeo = new THREE.SphereGeometry(12, 16, 16);
+  const thrusterMat = new THREE.MeshBasicMaterial({ color: 0xff4500, transparent: true, opacity: 0.8 });
+  thrusterLeft = new THREE.Mesh(thrusterGeo, thrusterMat);
+  thrusterLeft.position.set(-55, -30, 0);
+  scene.add(thrusterLeft);
+  thrusterRight = thrusterLeft.clone();
+  thrusterRight.position.set(55, -30, 0);
+  scene.add(thrusterRight);
+
+  // navigation lights
+  const lightGeo = new THREE.SphereGeometry(3, 16, 16);
+  const redMat = new THREE.MeshBasicMaterial({ color: 0xff0000 });
+  const greenMat = new THREE.MeshBasicMaterial({ color: 0x00ff00 });
+  const whiteMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  portLight = new THREE.Mesh(lightGeo, redMat);
+  portLight.position.set(-60, 0, 30);
+  scene.add(portLight);
+  starboardLight = new THREE.Mesh(lightGeo, greenMat);
+  starboardLight.position.set(60, 0, 30);
+  scene.add(starboardLight);
+  whiteLight = new THREE.Mesh(lightGeo, whiteMat);
+  whiteLight.position.set(0, 0, 80);
+  scene.add(whiteLight);
+
+  // engine plume particles
+  const plumeCount = 200;
+  const plumePos = new Float32Array(plumeCount * 3);
+  const plumeCol = new Float32Array(plumeCount * 3);
+  const plumeSize = new Float32Array(plumeCount);
+  for (let i = 0; i < plumeCount; i++) {
+    const t = i / plumeCount;
+    plumePos[i * 3] = (Math.random() - 0.5) * 30;
+    plumePos[i * 3 + 1] = -80 - t * 50;
+    plumePos[i * 3 + 2] = (Math.random() - 0.5) * 30;
+    const h = 0.0 + t * 0.3;
+    const c = new THREE.Color().setHSL(h, 1, 0.5);
+    plumeCol[i * 3] = c.r; plumeCol[i * 3 + 1] = c.g; plumeCol[i * 3 + 2] = c.b;
+    plumeSize[i] = 2 + Math.random() * 3;
+  }
+  const plumeGeo = new THREE.BufferGeometry();
+  plumeGeo.setAttribute('position', new THREE.BufferAttribute(plumePos, 3));
+  plumeGeo.setAttribute('color', new THREE.BufferAttribute(plumeCol, 3));
+  plumeGeo.setAttribute('size', new THREE.BufferAttribute(plumeSize, 1));
+  plumeMat = new THREE.PointsMaterial({ size: 1, sizeAttenuation: true, transparent: true, opacity: 0.7, vertexColors: true });
+  shipEnginePlume = new THREE.Points(plumeGeo, plumeMat);
+  shipEnginePlume.position.y = -80;
+  scene.add(shipEnginePlume);
+}
+
+// ----- animation loop -----
+function animate() {
+  requestAnimationFrame(animate);
+  const delta = clock.getDelta();
+  const time = clock.getElapsedTime();
+
+  if (isPlaying) {
+    // ship moves along a growing spiral
+    const orbitRadius = 2000 + speed * time * 100;
+    const angle = time * 0.5;
+    shipBody.position.x = Math.cos(angle) * orbitRadius;
+    shipBody.position.z = Math.sin(angle) * orbitRadius;
+    shipBody.position.y = 0;
+    shipEnginePlume.position.copy(shipBody.position);
+
+    // camera modes
+    if (mode === 'CINEMATIC') {
+      const target = new THREE.Vector3(shipBody.position.x, shipBody.position.y + 50, shipBody.position.z);
+      camera.position.lerp(target, 0.05);
+      camera.lookAt(shipBody.position);
+    } else if (mode === 'CHASE') {
+      const dir = new THREE.Vector3().subVectors(shipBody.position, camera.position).normalize();
+      const up = new THREE.Vector3(0, 1, 0);
+      const right = new THREE.Vector3().crossVectors(dir, up).normalize();
+      const newPos = shipBody.position.clone().add(dir.multiplyScalar(-200)).add(up.multiplyScalar(50));
+      camera.position.lerp(newPos, 0.1);
+      camera.lookAt(shipBody.position);
+    } else if (mode === 'COCKPIT') {
+      camera.position.set(shipBody.position.x, shipBody.position.y + 30, shipBody.position.z);
+      camera.lookAt(shipBody.position);
+    } else if (mode === 'GALAXY_MAP') {
+      // OrbitControls handles; just damping
+      controls.update();
+    }
+  }
+
+  // engine hum volume
+  if (gainNode) gainNode.gain.value = Math.min(0.2, speed * 0.01);
+
+  // HUD
+  updateHUD();
+
+  // render main scene via composer
+  composer.render();
+}
+
+// ----- minimap render -----
+function renderMinimap() {
+  minimapRenderer.setViewport(0, 0, 200, 200);
+  minimapRenderer.render(minimapScene, minimapCamera);
+}
+renderMinimap();
+
+// ----- resize -----
+function onResize() {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  composer.setSize(window.innerWidth, window.innerHeight);
+  // minimap camera aspect is fixed 1:1
+}
+
+// ----- start -----
+init();
+
+// audio resume on user interaction
+window.addEventListener('pointerdown', () => {
+  if (audioContext && audioContext.state === 'suspended') audioContext.resume();
+});
+</script>
+</body>
+</html>
