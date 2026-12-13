@@ -13,12 +13,1514 @@ button { margin:2px; }
 </head>
 <body>
 <div id="ui">...</div>
+<!-- three.js is loaded dynamically below with CDN fallbacks (jsdelivr/unpkg are blocked in the renderer) -->
 <script type="module">
-// Three.js import
-import * as THREE from 'https://unpkg.com/three@0.154.0/build/three.module.js';
-import { OrbitControls } from 'https://unpkg.com/three@0.154.0/examples/jsm/controls/OrbitControls.js';
+// Self-contained minimal Three.js-compatible renderer. The execution
+// environment blocks every external CDN, so the small subset of the
+// Three.js API used by this scene is implemented locally with WebGL.
+const THREE = (() => {
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
-// code...
+  class Color {
+    constructor(hex) { this.setHex(hex === undefined ? 0xffffff : hex); }
+    setHex(h) {
+      if (h instanceof Color) { this.r = h.r; this.g = h.g; this.b = h.b; return this; }
+      if (typeof h === 'string') h = parseInt(h.replace('#', ''), 16) || 0;
+      h = h || 0;
+      this.r = ((h >> 16) & 255) / 255;
+      this.g = ((h >> 8) & 255) / 255;
+      this.b = (h & 255) / 255;
+      return this;
+    }
+    copy(c) { this.r = c.r; this.g = c.g; this.b = c.b; return this; }
+    clone() { const c = new Color(); c.copy(this); return c; }
+  }
+  function makeColor(v, fallback) {
+    if (v instanceof Color) return v.clone();
+    return new Color(v === undefined ? fallback : v);
+  }
+
+  class Euler {
+    constructor(x, y, z) { this._x = x || 0; this._y = y || 0; this._z = z || 0; this._onChange = null; }
+    get x() { return this._x; }
+    set x(v) { this._x = v; if (this._onChange) this._onChange(); }
+    get y() { return this._y; }
+    set y(v) { this._y = v; if (this._onChange) this._onChange(); }
+    get z() { return this._z; }
+    set z(v) { this._z = v; if (this._onChange) this._onChange(); }
+    set(x, y, z) { this._x = x; this._y = y; this._z = z; if (this._onChange) this._onChange(); return this; }
+  }
+
+  function quatToEuler(q) {
+    const x = q.x, y = q.y, z = q.z, w = q.w;
+    const te8 = 2 * (x * z + y * w);
+    let ex, ey, ez;
+    ey = Math.asin(clamp(te8, -1, 1));
+    if (Math.abs(te8) < 0.999999) {
+      ex = Math.atan2(-2 * (y * z - x * w), 1 - 2 * (x * x + y * y));
+      ez = Math.atan2(-2 * (x * y - z * w), 1 - 2 * (y * y + z * z));
+    } else {
+      ez = 0;
+      ex = Math.atan2(2 * (y * z + x * w), 1 - 2 * (x * x + y * y));
+    }
+    return { x: ex, y: ey, z: ez };
+  }
+
+  class Quaternion {
+    constructor(x, y, z, w) {
+      this.x = x || 0; this.y = y || 0; this.z = z || 0; this.w = w === undefined ? 1 : w;
+      this._onChangeSync = null;
+    }
+    _sync() { if (this._onChangeSync) this._onChangeSync(); }
+    _setFromEuler(e) {
+      const cx = Math.cos(e._x / 2), sx = Math.sin(e._x / 2);
+      const cy = Math.cos(e._y / 2), sy = Math.sin(e._y / 2);
+      const cz = Math.cos(e._z / 2), sz = Math.sin(e._z / 2);
+      this.x = sx * cy * cz + cx * sy * sz;
+      this.y = cx * sy * cz - sx * cy * sz;
+      this.z = cx * cy * sz + sx * sy * cz;
+      this.w = cx * cy * cz - sx * sy * sz;
+      return this;
+    }
+    setFromEuler(e) { this._setFromEuler(e); this._sync(); return this; }
+    set(x, y, z, w) { this.x = x; this.y = y; this.z = z; this.w = w; this._sync(); return this; }
+    copy(q) { this.x = q.x; this.y = q.y; this.z = q.z; this.w = q.w; this._sync(); return this; }
+    clone() { return new Quaternion(this.x, this.y, this.z, this.w); }
+    setFromUnitVectors(a, b) {
+      let r = a.x * b.x + a.y * b.y + a.z * b.z + 1;
+      if (r < 1e-8) {
+        r = 0;
+        if (Math.abs(a.x) > Math.abs(a.z)) { this.x = -a.y; this.y = a.x; this.z = 0; }
+        else { this.x = 0; this.y = -a.z; this.z = a.y; }
+        this.w = 0;
+      } else {
+        this.x = a.y * b.z - a.z * b.y;
+        this.y = a.z * b.x - a.x * b.z;
+        this.z = a.x * b.y - a.y * b.x;
+        this.w = r;
+      }
+      const l = Math.hypot(this.x, this.y, this.z, this.w) || 1;
+      this.x /= l; this.y /= l; this.z /= l; this.w /= l;
+      this._sync();
+      return this;
+    }
+    setFromRotationMatrix(m) {
+      const te = m.elements;
+      const m00 = te[0], m01 = te[4], m02 = te[8];
+      const m10 = te[1], m11 = te[5], m12 = te[9];
+      const m20 = te[2], m21 = te[6], m22 = te[10];
+      const trace = m00 + m11 + m22;
+      if (trace > 0) {
+        const s = 0.5 / Math.sqrt(trace + 1);
+        this.w = 0.25 / s; this.x = (m21 - m12) * s; this.y = (m02 - m20) * s; this.z = (m10 - m01) * s;
+      } else if (m00 > m11 && m00 > m22) {
+        const s = 2 * Math.sqrt(1 + m00 - m11 - m22);
+        this.w = (m21 - m12) / s; this.x = 0.25 * s; this.y = (m01 + m10) / s; this.z = (m02 + m20) / s;
+      } else if (m11 > m22) {
+        const s = 2 * Math.sqrt(1 + m11 - m00 - m22);
+        this.w = (m02 - m20) / s; this.x = (m01 + m10) / s; this.y = 0.25 * s; this.z = (m12 + m21) / s;
+      } else {
+        const s = 2 * Math.sqrt(1 + m22 - m00 - m11);
+        this.w = (m10 - m01) / s; this.x = (m02 + m20) / s; this.y = (m12 + m21) / s; this.z = 0.25 * s;
+      }
+      this._sync();
+      return this;
+    }
+  }
+
+  class Vector3 {
+    constructor(x, y, z) { this.x = x || 0; this.y = y || 0; this.z = z || 0; }
+    set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; }
+    copy(v) { this.x = v.x; this.y = v.y; this.z = v.z; return this; }
+    clone() { return new Vector3(this.x, this.y, this.z); }
+    add(v) { this.x += v.x; this.y += v.y; this.z += v.z; return this; }
+    addScaledVector(v, s) { this.x += v.x * s; this.y += v.y * s; this.z += v.z * s; return this; }
+    sub(v) { this.x -= v.x; this.y -= v.y; this.z -= v.z; return this; }
+    subVectors(a, b) { this.x = a.x - b.x; this.y = a.y - b.y; this.z = a.z - b.z; return this; }
+    addVectors(a, b) { this.x = a.x + b.x; this.y = a.y + b.y; this.z = a.z + b.z; return this; }
+    multiplyScalar(s) { this.x *= s; this.y *= s; this.z *= s; return this; }
+    dot(v) { return this.x * v.x + this.y * v.y + this.z * v.z; }
+    cross(v) { const x = this.x, y = this.y, z = this.z; this.x = y * v.z - z * v.y; this.y = z * v.x - x * v.z; this.z = x * v.y - y * v.x; return this; }
+    crossVectors(a, b) { this.x = a.y * b.z - a.z * b.y; this.y = a.z * b.x - a.x * b.z; this.z = a.x * b.y - a.y * b.x; return this; }
+    length() { return Math.hypot(this.x, this.y, this.z); }
+    lengthSq() { return this.x * this.x + this.y * this.y + this.z * this.z; }
+    normalize() { const l = this.length(); if (l > 0) { this.x /= l; this.y /= l; this.z /= l; } return this; }
+    setFromSpherical(s) {
+      const sinPhi = Math.sin(s.phi);
+      this.x = s.radius * sinPhi * Math.sin(s.theta);
+      this.y = s.radius * Math.cos(s.phi);
+      this.z = s.radius * sinPhi * Math.cos(s.theta);
+      return this;
+    }
+    applyQuaternion(q) {
+      const x = this.x, y = this.y, z = this.z;
+      const qx = q.x, qy = q.y, qz = q.z, qw = q.w;
+      let tx = 2 * (qy * z - qz * y);
+      let ty = 2 * (qz * x - qx * z);
+      let tz = 2 * (qx * y - qy * x);
+      this.x = x + qw * tx + (qy * tz - qz * ty);
+      this.y = y + qw * ty + (qz * tx - qx * tz);
+      this.z = z + qw * tz + (qx * ty - qy * tx);
+      return this;
+    }
+  }
+
+  class Spherical {
+    constructor(radius, phi, theta) { this.radius = radius || 1; this.phi = phi || 0; this.theta = theta || 0; }
+    setFromVector3(v) {
+      this.radius = v.length();
+      this.theta = Math.atan2(v.x, v.z);
+      this.phi = this.radius > 0 ? Math.acos(clamp(v.y / this.radius, -1, 1)) : 0;
+      return this;
+    }
+    makeSafe() {
+      const eps = 1e-6;
+      this.phi = clamp(this.phi, eps, Math.PI - eps);
+      return this;
+    }
+  }
+
+  class Matrix4 {
+    constructor() { this.elements = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]; }
+    copy(m) { for (let i = 0; i < 16; i++) this.elements[i] = m.elements[i]; return this; }
+    clone() { return new Matrix4().copy(this); }
+    multiplyMatrices(a, b) {
+      const ae = a.elements, be = b.elements, te = this.elements;
+      for (let col = 0; col < 4; col++) {
+        for (let row = 0; row < 4; row++) {
+          let s = 0;
+          for (let k = 0; k < 4; k++) s += ae[k * 4 + row] * be[col * 4 + k];
+          te[col * 4 + row] = s;
+        }
+      }
+      return this;
+    }
+    multiply(m) { return this.multiplyMatrices(this, m); }
+    compose(p, q, s) {
+      const te = this.elements;
+      const x = q.x, y = q.y, z = q.z, w = q.w;
+      const x2 = x + x, y2 = y + y, z2 = z + z;
+      const xx = x * x2, xy = x * y2, xz = x * z2;
+      const yy = y * y2, yz = y * z2, zz = z * z2;
+      const wx = w * x2, wy = w * y2, wz = w * z2;
+      te[0] = (1 - (yy + zz)) * s.x; te[1] = (xy + wz) * s.x; te[2] = (xz - wy) * s.x;
+      te[4] = (xy - wz) * s.y; te[5] = (1 - (xx + zz)) * s.y; te[6] = (yz + wx) * s.y;
+      te[8] = (xz + wy) * s.z; te[9] = (yz - wx) * s.z; te[10] = (1 - (xx + yy)) * s.z;
+      te[3] = te[7] = te[11] = 0;
+      te[12] = p.x; te[13] = p.y; te[14] = p.z; te[15] = 1;
+      return this;
+    }
+    makePerspective(fov, aspect, near, far) {
+      const te = this.elements;
+      for (let i = 0; i < 16; i++) te[i] = 0;
+      const f = 1 / Math.tan(fov / 2);
+      te[0] = f / aspect; te[5] = f;
+      te[10] = (far + near) / (near - far); te[11] = -1;
+      te[14] = 2 * far * near / (near - far);
+      return this;
+    }
+    lookAt(eye, target, up) {
+      const te = this.elements;
+      const z = new Vector3().subVectors(eye, target);
+      if (z.lengthSq() === 0) z.z = 1;
+      z.normalize();
+      const x = new Vector3().crossVectors(up, z);
+      if (x.lengthSq() === 0) { z.x += 0.0001; z.normalize(); x.crossVectors(up, z); }
+      x.normalize();
+      const y = new Vector3().crossVectors(z, x);
+      te[0] = x.x; te[1] = x.y; te[2] = x.z; te[3] = 0;
+      te[4] = y.x; te[5] = y.y; te[6] = y.z; te[7] = 0;
+      te[8] = z.x; te[9] = z.y; te[10] = z.z; te[11] = 0;
+      te[12] = 0; te[13] = 0; te[14] = 0; te[15] = 1;
+      return this;
+    }
+  }
+
+  class Object3D {
+    constructor() {
+      this.children = []; this.parent = null;
+      this.position = new Vector3();
+      this.rotation = new Euler();
+      this.quaternion = new Quaternion();
+      this.scale = new Vector3(1, 1, 1);
+      this.matrix = new Matrix4();
+      this.matrixWorld = new Matrix4();
+      this.visible = true; this.name = ''; this.userData = {};
+      this.castShadow = false; this.receiveShadow = false;
+      const self = this;
+      this.quaternion._onChangeSync = () => {
+        const e = quatToEuler(self.quaternion);
+        self.rotation._x = e.x; self.rotation._y = e.y; self.rotation._z = e.z;
+      };
+      this.rotation._onChange = () => { self.quaternion._setFromEuler(self.rotation); };
+    }
+    add(...objs) {
+      for (const o of objs) {
+        if (!o) continue;
+        if (o.parent) { const i = o.parent.children.indexOf(o); if (i >= 0) o.parent.children.splice(i, 1); }
+        o.parent = this; this.children.push(o);
+      }
+      return this;
+    }
+    remove(o) {
+      const i = this.children.indexOf(o);
+      if (i >= 0) this.children.splice(i, 1);
+      if (o.parent === this) o.parent = null;
+      return this;
+    }
+    traverse(cb) { cb(this); for (const c of this.children) c.traverse(cb); }
+    updateMatrixWorld() {
+      this.matrix.compose(this.position, this.quaternion, this.scale);
+      if (this.parent) this.matrixWorld.multiplyMatrices(this.parent.matrixWorld, this.matrix);
+      else this.matrixWorld.copy(this.matrix);
+      for (const c of this.children) c.updateMatrixWorld();
+    }
+    lookAt(a, b, c) {
+      const target = (a && a.isVector3) || (a instanceof Vector3) ? a : new Vector3(a || 0, b || 0, c || 0);
+      const m = new Matrix4();
+      const up = new Vector3(0, 1, 0);
+      if (this.isCamera || this.isLight) m.lookAt(this.position, target, up);
+      else m.lookAt(target, this.position, up);
+      this.quaternion.setFromRotationMatrix(m);
+    }
+  }
+
+  class Mesh extends Object3D {
+    constructor(geometry, material) {
+      super();
+      this.geometry = geometry;
+      this.material = material || new MeshStandardMaterial();
+      this.isMesh = true;
+    }
+  }
+  class Group extends Object3D {}
+  class Scene extends Object3D {
+    constructor() { super(); this.background = null; this.fog = null; this.isScene = true; }
+  }
+  class Fog {
+    constructor(color, near, far) { this.color = makeColor(color); this.near = near === undefined ? 0.1 : near; this.far = far === undefined ? 1000 : far; }
+  }
+  class Camera extends Object3D {
+    constructor() { super(); this.isCamera = true; this.projectionMatrix = new Matrix4(); }
+  }
+  class PerspectiveCamera extends Camera {
+    constructor(fov, aspect, near, far) {
+      super();
+      this.fov = fov === undefined ? 50 : fov;
+      this.aspect = aspect === undefined ? 1 : aspect;
+      this.near = near === undefined ? 0.1 : near;
+      this.far = far === undefined ? 2000 : far;
+      this.updateProjectionMatrix();
+    }
+    updateProjectionMatrix() {
+      this.projectionMatrix.makePerspective(this.fov * Math.PI / 180, this.aspect, this.near, this.far);
+    }
+  }
+  class Light extends Object3D {
+    constructor(color, intensity) {
+      super();
+      this.color = makeColor(color);
+      this.intensity = intensity === undefined ? 1 : intensity;
+      this.isLight = true;
+    }
+  }
+  class HemisphereLight extends Light {
+    constructor(sky, ground, intensity) {
+      super(sky, intensity);
+      this.skyColor = makeColor(sky);
+      this.groundColor = makeColor(ground === undefined ? 0x000000 : ground);
+      this.isHemisphereLight = true;
+    }
+  }
+  class DirectionalLight extends Light {
+    constructor(color, intensity) {
+      super(color, intensity);
+      this.isDirectionalLight = true;
+      this.castShadow = false;
+      this.shadow = {
+        bias: 0, map: null,
+        mapSize: { x: 512, y: 512, set(w, h) { this.x = w; this.y = h; } },
+        camera: { left: -5, right: 5, top: 5, bottom: -5, near: 0.5, far: 500, updateProjectionMatrix() {} }
+      };
+    }
+  }
+  class PointLight extends Light {
+    constructor(color, intensity, distance, decay) {
+      super(color, intensity);
+      this.distance = distance || 0;
+      this.decay = decay === undefined ? 2 : decay;
+      this.isPointLight = true;
+    }
+  }
+
+  class MeshStandardMaterial {
+    constructor(params) {
+      params = params || {};
+      this.color = makeColor(params.color, 0xffffff);
+      this.metalness = params.metalness === undefined ? 0 : params.metalness;
+      this.roughness = params.roughness === undefined ? 1 : params.roughness;
+      this.opacity = params.opacity === undefined ? 1 : params.opacity;
+      this.transparent = !!params.transparent;
+      this.side = params.side === undefined ? 0 : params.side;
+      this.depthWrite = params.depthWrite === undefined ? true : params.depthWrite;
+      this.wireframe = !!params.wireframe;
+    }
+  }
+  class LineBasicMaterial {
+    constructor(params) {
+      params = params || {};
+      this.color = makeColor(params.color, 0xffffff);
+      this.opacity = params.opacity === undefined ? 1 : params.opacity;
+      this.transparent = !!params.transparent;
+      this.vertexColors = !!params.vertexColors;
+      this._unlit = true;
+    }
+  }
+
+  function makeGeom(positions, normals, indices, colors, isLine) {
+    return { positions: positions, normals: normals || null, indices: indices || null, colors: colors || null, isLine: !!isLine, _buffers: null };
+  }
+
+  function boxData(w, h, d) {
+    const pos = [], nor = [], idx = [];
+    const dims = [w / 2, h / 2, d / 2];
+    const faces = [
+      { n: [1, 0, 0], u: [0, 1, 0], v: [0, 0, 1] },
+      { n: [-1, 0, 0], u: [0, 1, 0], v: [0, 0, -1] },
+      { n: [0, 1, 0], u: [0, 0, 1], v: [1, 0, 0] },
+      { n: [0, -1, 0], u: [0, 0, 1], v: [-1, 0, 0] },
+      { n: [0, 0, 1], u: [1, 0, 0], v: [0, 1, 0] },
+      { n: [0, 0, -1], u: [1, 0, 0], v: [0, -1, 0] }
+    ];
+    faces.forEach(f => {
+      const base = pos.length / 3;
+      const ni = Math.abs(f.n[0]) ? 0 : (Math.abs(f.n[1]) ? 1 : 2);
+      const ui = Math.abs(f.u[0]) ? 0 : (Math.abs(f.u[1]) ? 1 : 2);
+      const vi = Math.abs(f.v[0]) ? 0 : (Math.abs(f.v[1]) ? 1 : 2);
+      const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+      corners.forEach(c => {
+        const p = [0, 0, 0];
+        p[ni] = f.n[ni] * dims[ni];
+        p[ui] = c[0] * f.u[ui] * dims[ui];
+        p[vi] = c[1] * f.v[vi] * dims[vi];
+        pos.push(p[0], p[1], p[2]);
+        nor.push(f.n[0], f.n[1], f.n[2]);
+      });
+      idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    });
+    return makeGeom(pos, nor, idx);
+  }
+  function BoxGeometry(w, h, d) { return boxData(w || 1, h || 1, d || 1); }
+
+  function planeData(w, h, sw, sh) {
+    sw = sw || 1; sh = sh || 1;
+    const pos = [], nor = [], idx = [];
+    for (let iy = 0; iy <= sh; iy++) {
+      for (let ix = 0; ix <= sw; ix++) {
+        pos.push(-w / 2 + ix * w / sw, h / 2 - iy * h / sh, 0);
+        nor.push(0, 0, 1);
+      }
+    }
+    for (let iy = 0; iy < sh; iy++) for (let ix = 0; ix < sw; ix++) {
+      const a = ix + (sw + 1) * iy, b = a + sw + 1, c = b + 1, d = a + 1;
+      idx.push(a, b, d, b, c, d);
+    }
+    return makeGeom(pos, nor, idx);
+  }
+  function PlaneGeometry(w, h, sw, sh) { return planeData(w || 1, h || 1, sw, sh); }
+
+  function cylinderData(rTop, rBot, height, radial, hSeg, openEnded) {
+    radial = radial || 32; hSeg = hSeg || 1;
+    const pos = [], nor = [], idx = [];
+    const hh = height / 2;
+    for (let iy = 0; iy <= hSeg; iy++) {
+      const y = -hh + iy * height / hSeg;
+      const r = rBot + (rTop - rBot) * (iy / hSeg);
+      const slope = (rTop - rBot) / height;
+      for (let ix = 0; ix <= radial; ix++) {
+        const th = ix / radial * Math.PI * 2;
+        const s = Math.sin(th), c = Math.cos(th);
+        pos.push(r * s, y, r * c);
+        const n = new Vector3(s, -slope, c).normalize();
+        nor.push(n.x, n.y, n.z);
+      }
+    }
+    for (let iy = 0; iy < hSeg; iy++) for (let ix = 0; ix < radial; ix++) {
+      const a = ix + (radial + 1) * iy, b = a + radial + 1, c = b + 1, d = a + 1;
+      idx.push(a, b, c, a, c, d);
+    }
+    if (!openEnded) {
+      // top cap
+      let center = pos.length / 3;
+      pos.push(0, hh, 0); nor.push(0, 1, 0);
+      const ringTop = pos.length / 3;
+      for (let ix = 0; ix <= radial; ix++) {
+        const th = ix / radial * Math.PI * 2;
+        pos.push(rTop * Math.sin(th), hh, rTop * Math.cos(th)); nor.push(0, 1, 0);
+      }
+      for (let ix = 0; ix < radial; ix++) idx.push(center, ringTop + ix, ringTop + ix + 1);
+      // bottom cap
+      center = pos.length / 3;
+      pos.push(0, -hh, 0); nor.push(0, -1, 0);
+      const ringBot = pos.length / 3;
+      for (let ix = 0; ix <= radial; ix++) {
+        const th = ix / radial * Math.PI * 2;
+        pos.push(rBot * Math.sin(th), -hh, rBot * Math.cos(th)); nor.push(0, -1, 0);
+      }
+      for (let ix = 0; ix < radial; ix++) idx.push(center, ringBot + ix + 1, ringBot + ix);
+    }
+    return makeGeom(pos, nor, idx);
+  }
+  function CylinderGeometry(rTop, rBot, h, radial, hSeg, openEnded) {
+    return cylinderData(rTop === undefined ? 1 : rTop, rBot === undefined ? 1 : rBot, h || 1, radial, hSeg, openEnded);
+  }
+
+  function sphereData(r, ws, hs) {
+    ws = ws || 32; hs = hs || 24;
+    const pos = [], nor = [], idx = [];
+    for (let iy = 0; iy <= hs; iy++) {
+      const phi = iy / hs * Math.PI;
+      for (let ix = 0; ix <= ws; ix++) {
+        const th = ix / ws * Math.PI * 2;
+        const x = -r * Math.cos(th) * Math.sin(phi);
+        const y = r * Math.cos(phi);
+        const z = r * Math.sin(th) * Math.sin(phi);
+        pos.push(x, y, z);
+        const l = Math.hypot(x, y, z) || 1;
+        nor.push(x / l, y / l, z / l);
+      }
+    }
+    for (let iy = 0; iy < hs; iy++) for (let ix = 0; ix < ws; ix++) {
+      const a = ix + (ws + 1) * iy, b = a + ws + 1, c = b + 1, d = a + 1;
+      idx.push(a, b, d, b, c, d);
+    }
+    return makeGeom(pos, nor, idx);
+  }
+  function SphereGeometry(r, ws, hs) { return sphereData(r || 1, ws, hs); }
+
+  function torusData(R, r, radialSeg, tubSeg) {
+    radialSeg = radialSeg || 12; tubSeg = tubSeg || 32;
+    const pos = [], nor = [], idx = [];
+    for (let j = 0; j <= radialSeg; j++) {
+      const v = j / radialSeg * Math.PI * 2;
+      for (let i = 0; i <= tubSeg; i++) {
+        const u = i / tubSeg * Math.PI * 2;
+        const cu = Math.cos(u), su = Math.sin(u), cv = Math.cos(v), sv = Math.sin(v);
+        const cx = R * cu, cy = R * su;
+        pos.push(cx + r * cv * cu, cy + r * cv * su, r * sv);
+        nor.push(cv * cu, cv * su, sv);
+      }
+    }
+    for (let j = 0; j < radialSeg; j++) for (let i = 0; i < tubSeg; i++) {
+      const a = j * (tubSeg + 1) + i, b = a + tubSeg + 1, c = b + 1, d = a + 1;
+      idx.push(a, d, b, b, d, c);
+    }
+    return makeGeom(pos, nor, idx);
+  }
+  function TorusGeometry(R, r, radialSeg, tubSeg) { return torusData(R || 1, r === undefined ? 0.25 : r, radialSeg, tubSeg); }
+
+  class CatmullRomCurve3 {
+    constructor(points, closed) { this.points = points || []; this.closed = !!closed; }
+    getPoint(t, target) {
+      target = target || new Vector3();
+      const pts = this.points, l = pts.length;
+      if (l === 0) return target.set(0, 0, 0);
+      if (l === 1) return target.copy(pts[0]);
+      const segs = this.closed ? l : l - 1;
+      const p = clamp(t, 0, 1) * segs;
+      let ip = Math.floor(p);
+      const w = p - ip;
+      if (!this.closed && ip >= segs) { ip = segs - 1; }
+      const p0 = this.closed ? pts[(ip - 1 + l) % l] : pts[Math.max(ip - 1, 0)];
+      const p1 = pts[ip % l];
+      const p2 = pts[(ip + 1) % l];
+      const p3 = this.closed ? pts[(ip + 2) % l] : pts[Math.min(ip + 2, l - 1)];
+      const w2 = w * w, w3 = w2 * w;
+      const f = (a, b, c, d) => 0.5 * (2 * b + (-a + c) * w + (2 * a - 5 * b + 4 * c - d) * w2 + (-a + 3 * b - 3 * c + d) * w3);
+      target.set(f(p0.x, p1.x, p2.x, p3.x), f(p0.y, p1.y, p2.y, p3.y), f(p0.z, p1.z, p2.z, p3.z));
+      return target;
+    }
+  }
+
+  function tubeData(curve, tubSeg, r, radSeg) {
+    tubSeg = tubSeg || 64; radSeg = radSeg || 8;
+    const pos = [], nor = [], idx = [];
+    let prevN = null;
+    const P = new Vector3(), Pa = new Vector3(), Pb = new Vector3(), T = new Vector3(), N = new Vector3(), B = new Vector3();
+    for (let i = 0; i <= tubSeg; i++) {
+      const t = i / tubSeg;
+      curve.getPoint(t, P);
+      curve.getPoint(Math.min(1, t + 0.002), Pa);
+      curve.getPoint(Math.max(0, t - 0.002), Pb);
+      T.subVectors(Pa, Pb);
+      if (T.lengthSq() === 0) T.set(0, 1, 0);
+      T.normalize();
+      if (!prevN) {
+        const a = Math.abs(T.y) < 0.99 ? new Vector3(0, 1, 0) : new Vector3(1, 0, 0);
+        N.copy(a).addScaledVector(T, -a.dot(T)).normalize();
+      } else {
+        N.copy(prevN).addScaledVector(T, -prevN.dot(T));
+        if (N.lengthSq() < 1e-8) N.crossVectors(T, new Vector3(0, 0, 1));
+        N.normalize();
+      }
+      B.crossVectors(T, N).normalize();
+      prevN = N.clone();
+      for (let j = 0; j <= radSeg; j++) {
+        const th = j / radSeg * Math.PI * 2;
+        const dx = Math.cos(th) * N.x + Math.sin(th) * B.x;
+        const dy = Math.cos(th) * N.y + Math.sin(th) * B.y;
+        const dz = Math.cos(th) * N.z + Math.sin(th) * B.z;
+        pos.push(P.x + r * dx, P.y + r * dy, P.z + r * dz);
+        nor.push(dx, dy, dz);
+      }
+    }
+    for (let i = 0; i < tubSeg; i++) for (let j = 0; j < radSeg; j++) {
+      const a = i * (radSeg + 1) + j, b = a + radSeg + 1, c = b + 1, d = a + 1;
+      idx.push(a, d, b, b, d, c);
+    }
+    return makeGeom(pos, nor, idx);
+  }
+  function TubeGeometry(curve, tubSeg, r, radSeg) { return tubeData(curve, tubSeg, r || 0.1, radSeg); }
+
+  class GridHelper extends Object3D {
+    constructor(size, divisions, c1, c2) {
+      super();
+      size = size || 10; divisions = divisions || 10;
+      const col1 = makeColor(c1, 0x444444), col2 = makeColor(c2, 0x888888);
+      const half = size / 2, step = size / divisions;
+      const pos = [], nor = [], cols = [];
+      for (let i = 0; i <= divisions; i++) {
+        const p = -half + i * step;
+        const c = i === Math.floor(divisions / 2) ? col1 : col2;
+        pos.push(-half, 0, p, half, 0, p);
+        cols.push(c.r, c.g, c.b, c.r, c.g, c.b);
+        pos.push(p, 0, -half, p, 0, half);
+        cols.push(c.r, c.g, c.b, c.r, c.g, c.b);
+      }
+      for (let i = 0; i < pos.length / 3; i++) nor.push(0, 1, 0);
+      this.geometry = makeGeom(pos, nor, null, cols, true);
+      this.material = new LineBasicMaterial({ vertexColors: true });
+      this.isLineSegments = true;
+    }
+  }
+
+  class Clock {
+    constructor() { this._last = performance.now() / 1000; this.elapsedTime = 0; }
+    getDelta() {
+      const now = performance.now() / 1000;
+      const d = now - this._last;
+      this._last = now; this.elapsedTime += d;
+      return d;
+    }
+  }
+
+  const VERT = [
+    'attribute vec3 aPosition;',
+    'attribute vec3 aNormal;',
+    'attribute vec3 aColor;',
+    'uniform mat4 uModel;',
+    'uniform mat4 uModelView;',
+    'uniform mat4 uProjection;',
+    'uniform mat3 uNormalMat;',
+    'uniform vec3 uCameraPos;',
+    'varying vec3 vNormal;',
+    'varying vec3 vColor;',
+    'varying vec3 vWorld;',
+    'varying vec3 vViewDir;',
+    'varying float vDepth;',
+    'void main(){',
+    ' vec4 wp = uModel * vec4(aPosition, 1.0);',
+    ' vWorld = wp.xyz;',
+    ' vViewDir = uCameraPos - wp.xyz;',
+    ' vNormal = uNormalMat * aNormal;',
+    ' vColor = aColor;',
+    ' vec4 mv = uModelView * vec4(aPosition, 1.0);',
+    ' vDepth = -mv.z;',
+    ' gl_Position = uProjection * mv;',
+    '}'
+  ].join('\n');
+
+  const FRAG = [
+    'precision mediump float;',
+    'varying vec3 vNormal;',
+    'varying vec3 vColor;',
+    'varying vec3 vWorld;',
+    'varying vec3 vViewDir;',
+    'varying float vDepth;',
+    'uniform vec3 uColor;',
+    'uniform float uOpacity;',
+    'uniform float uUnlit;',
+    'uniform vec3 uFogColor;',
+    'uniform float uFogNear;',
+    'uniform float uFogFar;',
+    'uniform vec3 uHemiSky;',
+    'uniform vec3 uHemiGround;',
+    'uniform float uHemiIntensity;',
+    'uniform vec3 uDirDir0; uniform vec3 uDirColor0;',
+    'uniform vec3 uDirDir1; uniform vec3 uDirColor1;',
+    'uniform vec3 uPointPos0; uniform vec3 uPointColor0;',
+    'uniform vec3 uPointPos1; uniform vec3 uPointColor1;',
+    'vec3 aces(vec3 c){ return clamp((c*(2.51*c+0.03))/(c*(2.43*c+0.59)+0.14), 0.0, 1.0); }',
+    'void main(){',
+    ' vec3 base = uColor * vColor;',
+    ' vec3 col;',
+    ' if(uUnlit > 0.5){',
+    '   col = base;',
+    ' } else {',
+    '   vec3 N = normalize(vNormal);',
+    '   vec3 V = normalize(vViewDir);',
+    '   vec3 hemi = mix(uHemiGround, uHemiSky, N.y*0.5+0.5) * uHemiIntensity;',
+    '   col = base * (hemi + vec3(0.22));',
+    '   float diff0 = max(dot(N, uDirDir0), 0.0);',
+    '   col += base * uDirColor0 * diff0;',
+    '   float diff1 = max(dot(N, uDirDir1), 0.0);',
+    '   col += base * uDirColor1 * diff1;',
+    '   vec3 H0 = normalize(uDirDir0 + V);',
+    '   col += uDirColor0 * pow(max(dot(N,H0),0.0), 28.0) * 0.22;',
+    '   vec3 H1 = normalize(uDirDir1 + V);',
+    '   col += uDirColor1 * pow(max(dot(N,H1),0.0), 28.0) * 0.12;',
+    '   vec3 Lp0 = uPointPos0 - vWorld; float d0 = length(Lp0); Lp0 /= max(d0, 0.001);',
+    '   col += base * uPointColor0 * max(dot(N,Lp0),0.0) / max(d0*d0, 1.0);',
+    '   vec3 Lp1 = uPointPos1 - vWorld; float d1 = length(Lp1); Lp1 /= max(d1, 0.001);',
+    '   col += base * uPointColor1 * max(dot(N,Lp1),0.0) / max(d1*d1, 1.0);',
+    '   col = aces(col * 1.12);',
+    ' }',
+    ' float fogF = clamp((vDepth - uFogNear) / max(uFogFar - uFogNear, 0.001), 0.0, 1.0);',
+    ' col = mix(col, uFogColor, fogF);',
+    ' gl_FragColor = vec4(col, uOpacity);',
+    '}'
+  ].join('\n');
+
+  class WebGLRenderer {
+    constructor(opts) {
+      opts = opts || {};
+      this.domElement = document.createElement('canvas');
+      const gl = this.domElement.getContext('webgl', { antialias: true, alpha: false }) ||
+                 this.domElement.getContext('experimental-webgl', { antialias: true, alpha: false });
+      if (!gl) throw new Error('WebGL is not available');
+      this._gl = gl;
+      this._pixelRatio = 1;
+      this._width = 300; this._height = 150;
+      this.shadowMap = { enabled: false, type: 0 };
+      this.outputColorSpace = ''; this.toneMapping = 0; this.toneMappingExposure = 1;
+      try { gl.getExtension('OES_element_index_uint'); } catch (e) {}
+      const compile = (type, src) => {
+        const sh = gl.createShader(type);
+        gl.shaderSource(sh, src); gl.compileShader(sh);
+        return sh;
+      };
+      const prog = gl.createProgram();
+      gl.attachShader(prog, compile(gl.VERTEX_SHADER, VERT));
+      gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FRAG));
+      gl.linkProgram(prog);
+      this._prog = prog;
+      gl.useProgram(prog);
+      this._loc = {
+        pos: gl.getAttribLocation(prog, 'aPosition'),
+        nor: gl.getAttribLocation(prog, 'aNormal'),
+        col: gl.getAttribLocation(prog, 'aColor')
+      };
+      this._u = {};
+      const names = ['uModel', 'uModelView', 'uProjection', 'uNormalMat', 'uCameraPos', 'uColor', 'uOpacity', 'uUnlit',
+        'uFogColor', 'uFogNear', 'uFogFar', 'uHemiSky', 'uHemiGround', 'uHemiIntensity',
+        'uDirDir0', 'uDirColor0', 'uDirDir1', 'uDirColor1',
+        'uPointPos0', 'uPointColor0', 'uPointPos1', 'uPointColor1'];
+      for (const n of names) this._u[n] = gl.getUniformLocation(prog, n);
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthFunc(gl.LEQUAL);
+    }
+    setPixelRatio(v) {
+      this._pixelRatio = v || 1;
+      if (this._width) this.setSize(this._width, this._height);
+    }
+    setSize(w, h) {
+      this._width = w; this._height = h;
+      const cw = Math.round(w * this._pixelRatio), ch = Math.round(h * this._pixelRatio);
+      if (this.domElement.width !== cw) this.domElement.width = cw;
+      if (this.domElement.height !== ch) this.domElement.height = ch;
+      this.domElement.style.width = w + 'px';
+      this.domElement.style.height = h + 'px';
+      this._gl.viewport(0, 0, cw, ch);
+    }
+    _buffersFor(geom) {
+      if (geom._buffers) return geom._buffers;
+      const gl = this._gl;
+      const mk = (arr) => {
+        const b = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, b);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(arr), gl.STATIC_DRAW);
+        return b;
+      };
+      const bufs = { pos: mk(geom.positions), nor: geom.normals ? mk(geom.normals) : null, col: geom.colors ? mk(geom.colors) : null, idx: null };
+      if (geom.indices) {
+        bufs.idx = gl.createBuffer();
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bufs.idx);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(geom.indices), gl.STATIC_DRAW);
+      }
+      geom._buffers = bufs;
+      return bufs;
+    }
+    render(scene, camera) {
+      const gl = this._gl;
+      scene.updateMatrixWorld();
+      camera.updateMatrixWorld();
+      const cw = camera.matrixWorld.elements;
+      const view = new Matrix4();
+      const ve = view.elements;
+      ve[0] = cw[0]; ve[1] = cw[4]; ve[2] = cw[8];
+      ve[4] = cw[1]; ve[5] = cw[5]; ve[6] = cw[9];
+      ve[8] = cw[2]; ve[9] = cw[6]; ve[10] = cw[10];
+      ve[12] = -(cw[0] * cw[12] + cw[1] * cw[13] + cw[2] * cw[14]);
+      ve[13] = -(cw[4] * cw[12] + cw[5] * cw[13] + cw[6] * cw[14]);
+      ve[14] = -(cw[8] * cw[12] + cw[9] * cw[13] + cw[10] * cw[14]);
+      ve[15] = 1;
+
+      const meshes = [], dirs = [], points = [];
+      let hemi = null;
+      scene.traverse(o => {
+        if (o.isHemisphereLight) hemi = o;
+        else if (o.isDirectionalLight) dirs.push(o);
+        else if (o.isPointLight) points.push(o);
+        if (o.geometry && o.visible !== false) meshes.push(o);
+      });
+
+      gl.useProgram(this._prog);
+      gl.viewport(0, 0, this.domElement.width, this.domElement.height);
+      let bg = [0, 0, 0];
+      if (scene.background instanceof Color) bg = [scene.background.r, scene.background.g, scene.background.b];
+      else if (typeof scene.background === 'number') { const c = new Color(scene.background); bg = [c.r, c.g, c.b]; }
+      gl.clearColor(bg[0], bg[1], bg[2], 1);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+      const lightPos = (l) => { const e = l.matrixWorld.elements; return [e[12], e[13], e[14]]; };
+      // Hemisphere
+      if (hemi) {
+        gl.uniform3fv(this._u.uHemiSky, [hemi.skyColor.r, hemi.skyColor.g, hemi.skyColor.b]);
+        gl.uniform3fv(this._u.uHemiGround, [hemi.groundColor.r, hemi.groundColor.g, hemi.groundColor.b]);
+        gl.uniform1f(this._u.uHemiIntensity, hemi.intensity * 0.8);
+      } else {
+        gl.uniform3fv(this._u.uHemiSky, [0.8, 0.85, 1]); gl.uniform3fv(this._u.uHemiGround, [0.2, 0.2, 0.2]); gl.uniform1f(this._u.uHemiIntensity, 0.5);
+      }
+      for (let i = 0; i < 2; i++) {
+        const l = dirs[i];
+        const dName = i === 0 ? 'uDirDir0' : 'uDirDir1';
+        const cName = i === 0 ? 'uDirColor0' : 'uDirColor1';
+        if (l) {
+          let p = lightPos(l);
+          const ll = Math.hypot(p[0], p[1], p[2]) || 1;
+          const f = Math.min(l.intensity, 3) * 0.55;
+          gl.uniform3fv(this._u[dName], [p[0] / ll, p[1] / ll, p[2] / ll]);
+          gl.uniform3fv(this._u[cName], [l.color.r * f, l.color.g * f, l.color.b * f]);
+        } else {
+          gl.uniform3fv(this._u[dName], [0, 1, 0]);
+          gl.uniform3fv(this._u[cName], [0, 0, 0]);
+        }
+      }
+      for (let i = 0; i < 2; i++) {
+        const l = points[i];
+        const pName = i === 0 ? 'uPointPos0' : 'uPointPos1';
+        const cName = i === 0 ? 'uPointColor0' : 'uPointColor1';
+        if (l) {
+          gl.uniform3fv(this._u[pName], lightPos(l));
+          gl.uniform3fv(this._u[cName], [l.color.r * l.intensity, l.color.g * l.intensity, l.color.b * l.intensity]);
+        } else {
+          gl.uniform3fv(this._u[pName], [0, -100, 0]);
+          gl.uniform3fv(this._u[cName], [0, 0, 0]);
+        }
+      }
+      if (scene.fog) {
+        gl.uniform3fv(this._u.uFogColor, [scene.fog.color.r, scene.fog.color.g, scene.fog.color.b]);
+        gl.uniform1f(this._u.uFogNear, scene.fog.near);
+        gl.uniform1f(this._u.uFogFar, scene.fog.far);
+      } else {
+        gl.uniform3fv(this._u.uFogColor, bg);
+        gl.uniform1f(this._u.uFogNear, 1e9); gl.uniform1f(this._u.uFogFar, 1e9 + 1);
+      }
+      gl.uniformMatrix4fv(this._u.uProjection, false, new Float32Array(camera.projectionMatrix.elements));
+      gl.uniform3fv(this._u.uCameraPos, [cw[12], cw[13], cw[14]]);
+
+      const mv = new Matrix4();
+      const ordered = meshes.filter(o => !(o.material && o.material.transparent))
+        .concat(meshes.filter(o => o.material && o.material.transparent));
+      for (const o of ordered) {
+        const geom = o.geometry;
+        const mat = o.material || {};
+        const bufs = this._buffersFor(geom);
+        mv.multiplyMatrices(view, o.matrixWorld);
+        gl.uniformMatrix4fv(this._u.uModel, false, new Float32Array(o.matrixWorld.elements));
+        gl.uniformMatrix4fv(this._u.uModelView, false, new Float32Array(mv.elements));
+        const me = o.matrixWorld.elements;
+        gl.uniformMatrix3fv(this._u.uNormalMat, false, new Float32Array([me[0], me[1], me[2], me[4], me[5], me[6], me[8], me[9], me[10]]));
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, bufs.pos);
+        gl.enableVertexAttribArray(this._loc.pos);
+        gl.vertexAttribPointer(this._loc.pos, 3, gl.FLOAT, false, 0, 0);
+        if (bufs.nor) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, bufs.nor);
+          gl.enableVertexAttribArray(this._loc.nor);
+          gl.vertexAttribPointer(this._loc.nor, 3, gl.FLOAT, false, 0, 0);
+        } else {
+          gl.disableVertexAttribArray(this._loc.nor);
+          gl.vertexAttrib3f(this._loc.nor, 0, 1, 0);
+        }
+        if (bufs.col) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, bufs.col);
+          gl.enableVertexAttribArray(this._loc.col);
+          gl.vertexAttribPointer(this._loc.col, 3, gl.FLOAT, false, 0, 0);
+        } else {
+          gl.disableVertexAttribArray(this._loc.col);
+          gl.vertexAttrib3f(this._loc.col, 1, 1, 1);
+        }
+
+        const mc = mat.color;
+        if (mc instanceof Color) gl.uniform3fv(this._u.uColor, [mc.r, mc.g, mc.b]);
+        else if (typeof mc === 'number') { const c = new Color(mc); gl.uniform3fv(this._u.uColor, [c.r, c.g, c.b]); }
+        else gl.uniform3fv(this._u.uColor, [1, 1, 1]);
+        gl.uniform1f(this._u.uOpacity, mat.opacity === undefined ? 1 : mat.opacity);
+        gl.uniform1f(this._u.uUnlit, mat._unlit ? 1 : 0);
+
+        gl.disable(gl.CULL_FACE);
+        if (mat.transparent) {
+          gl.enable(gl.BLEND);
+          gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+          gl.depthMask(mat.depthWrite !== false);
+        } else {
+          gl.disable(gl.BLEND);
+          gl.depthMask(true);
+        }
+
+        const mode = (mat.wireframe || geom.isLine) ? gl.LINES : gl.TRIANGLES;
+        if (geom.indices) {
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bufs.idx);
+          gl.drawElements(mode, geom.indices.length, gl.UNSIGNED_SHORT, 0);
+        } else {
+          gl.drawArrays(mode, 0, geom.positions.length / 3);
+        }
+      }
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+    }
+  }
+
+  return {
+    Vector3: Vector3, Quaternion: Quaternion, Euler: Euler, Matrix4: Matrix4, Spherical: Spherical,
+    Color: Color, Fog: Fog, Scene: Scene, Mesh: Mesh, Group: Group, Object3D: Object3D,
+    PerspectiveCamera: PerspectiveCamera, Camera: Camera,
+    HemisphereLight: HemisphereLight, DirectionalLight: DirectionalLight, PointLight: PointLight,
+    MeshStandardMaterial: MeshStandardMaterial, LineBasicMaterial: LineBasicMaterial,
+    BoxGeometry: BoxGeometry, CylinderGeometry: CylinderGeometry, PlaneGeometry: PlaneGeometry,
+    TorusGeometry: TorusGeometry, SphereGeometry: SphereGeometry, TubeGeometry: TubeGeometry,
+    CatmullRomCurve3: CatmullRomCurve3, GridHelper: GridHelper,
+    WebGLRenderer: WebGLRenderer, Clock: Clock,
+    PCFSoftShadowMap: 0, SRGBColorSpace: 'srgb', ACESFilmicToneMapping: 0,
+    DoubleSide: 2, FrontSide: 0, BackSide: 1
+  };
+})();
+
+// Minimal OrbitControls replacement (no three/addons dependency, which is on the same blocked CDNs)
+class OrbitControls {
+  constructor(object, domElement) {
+    this.object = object;
+    this.camera = object;
+    this.domElement = domElement;
+    this.target = new THREE.Vector3();
+    this.enableDamping = true;
+    this.dampingFactor = 0.06;
+    this.minPolarAngle = 0;
+    this.maxPolarAngle = Math.PI;
+    this.minDistance = 0;
+    this.maxDistance = Infinity;
+    this.autoRotate = false;
+    this.autoRotateSpeed = 2.0;
+    this._thetaDelta = 0;
+    this._phiDelta = 0;
+    this._scale = 1;
+    this._panOffset = new THREE.Vector3();
+    this._state = 0;
+    this._lastX = 0;
+    this._lastY = 0;
+    this._pointers = new Map();
+    this._pinchDist = 0;
+    domElement.style.touchAction = 'none';
+    domElement.addEventListener('pointerdown', (e) => this._onPointerDown(e));
+    domElement.addEventListener('pointermove', (e) => this._onPointerMove(e));
+    const end = (e) => this._onPointerUp(e);
+    domElement.addEventListener('pointerup', end);
+    domElement.addEventListener('pointercancel', end);
+    domElement.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      this._scale *= Math.exp(e.deltaY * 0.0012);
+    }, { passive: false });
+    domElement.addEventListener('contextmenu', (e) => e.preventDefault());
+  }
+  _onPointerDown(e) {
+    try { this.domElement.setPointerCapture(e.pointerId); } catch (err) {}
+    this._pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (this._pointers.size === 2) {
+      this._state = 3;
+      const pts = Array.from(this._pointers.values());
+      this._pinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+    } else {
+      this._state = (e.button === 2 || e.button === 1) ? 2 : 1;
+      this._lastX = e.clientX; this._lastY = e.clientY;
+    }
+  }
+  _onPointerMove(e) {
+    if (!this._pointers.has(e.pointerId)) return;
+    this._pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (this._state === 3 && this._pointers.size === 2) {
+      const pts = Array.from(this._pointers.values());
+      const d = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      if (this._pinchDist > 0 && d > 0) this._scale *= this._pinchDist / d;
+      this._pinchDist = d;
+      return;
+    }
+    const dx = e.clientX - this._lastX;
+    const dy = e.clientY - this._lastY;
+    this._lastX = e.clientX; this._lastY = e.clientY;
+    if (this._state === 1) {
+      this._thetaDelta -= dx * 0.005;
+      this._phiDelta -= dy * 0.005;
+    } else if (this._state === 2) {
+      const offset = new THREE.Vector3().subVectors(this.object.position, this.target);
+      const panSpeed = offset.length() * 0.001;
+      this.object.updateMatrixWorld();
+      const right = new THREE.Vector3(1, 0, 0).applyQuaternion(this.object.quaternion);
+      const up = new THREE.Vector3(0, 1, 0).applyQuaternion(this.object.quaternion);
+      this._panOffset.addScaledVector(right, dx * panSpeed).addScaledVector(up, dy * panSpeed);
+    }
+  }
+  _onPointerUp(e) {
+    this._pointers.delete(e.pointerId);
+    if (this._pointers.size === 0) this._state = 0;
+    else if (this._pointers.size === 1) {
+      const p = Array.from(this._pointers.values())[0];
+      this._lastX = p.x; this._lastY = p.y; this._state = 1;
+    }
+  }
+  update() {
+    const position = this.object.position;
+    const offset = new THREE.Vector3().subVectors(position, this.target);
+    const spherical = new THREE.Spherical().setFromVector3(offset);
+    if (this.autoRotate) this._thetaDelta -= (2 * Math.PI / 60 / 60) * this.autoRotateSpeed * 60 / 60 * 3.8;
+    spherical.theta += this._thetaDelta;
+    spherical.phi += this._phiDelta;
+    spherical.radius *= this._scale;
+    spherical.radius = Math.max(this.minDistance, Math.min(this.maxDistance, spherical.radius));
+    spherical.phi = Math.max(this.minPolarAngle, Math.min(this.maxPolarAngle, spherical.phi));
+    spherical.makeSafe();
+    position.copy(this.target).add(new THREE.Vector3().setFromSpherical(spherical));
+    position.add(this._panOffset);
+    this.target.add(this._panOffset);
+    this.object.lookAt(this.target);
+    if (this.enableDamping) {
+      const k = 1 - this.dampingFactor;
+      this._thetaDelta *= k;
+      this._phiDelta *= k;
+      this._panOffset.multiplyScalar(k);
+    } else {
+      this._thetaDelta = 0; this._phiDelta = 0; this._panOffset.set(0, 0, 0);
+    }
+    this._scale = 1;
+    this.object.updateMatrixWorld();
+  }
+}
+
+// ---------- Renderer / scene / camera ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+renderer.domElement.style.display = 'block';
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0d1117);
+scene.fog = new THREE.Fog(0x0d1117, 14, 34);
+
+const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 100);
+camera.position.set(7.5, 4.8, 7.5);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 2.0, 0);
+controls.enableDamping = true;
+controls.dampingFactor = 0.06;
+controls.maxPolarAngle = Math.PI * 0.55;
+controls.minDistance = 3;
+controls.maxDistance = 20;
+
+// ---------- Lights ----------
+scene.add(new THREE.HemisphereLight(0xdfeaff, 0x1a1d22, 0.9));
+
+const keyLight = new THREE.DirectionalLight(0xffffff, 2.6);
+keyLight.position.set(6, 10, 5);
+keyLight.castShadow = true;
+keyLight.shadow.mapSize.set(2048, 2048);
+keyLight.shadow.camera.left = -7;
+keyLight.shadow.camera.right = 7;
+keyLight.shadow.camera.top = 7;
+keyLight.shadow.camera.bottom = -7;
+keyLight.shadow.camera.near = 1;
+keyLight.shadow.camera.far = 30;
+keyLight.shadow.bias = -0.0005;
+scene.add(keyLight);
+
+const fillLight = new THREE.DirectionalLight(0x88aaff, 0.7);
+fillLight.position.set(-6, 4, -5);
+scene.add(fillLight);
+
+const rimLight = new THREE.PointLight(0xff8c3b, 12, 18);
+rimLight.position.set(-4, 3, -4);
+scene.add(rimLight);
+
+// ---------- Materials ----------
+const allMats = [];
+function std(color, metalness, roughness, extra) {
+  const m = new THREE.MeshStandardMaterial(Object.assign(
+    { color: color, metalness: metalness, roughness: roughness }, extra || {}));
+  allMats.push(m);
+  return m;
+}
+const M = {
+  block:    std(0x8a9199, 0.85, 0.38),
+  blockDark:std(0x3a4048, 0.75, 0.5),
+  head:     std(0xb4bac2, 0.9, 0.3),
+  coverRed: std(0xb71c1c, 0.55, 0.32),
+  coverDark:std(0x7f1414, 0.55, 0.4),
+  intake:   std(0xc3c9d1, 0.95, 0.22),
+  exhaust:  std(0xa88f6f, 0.9, 0.28),
+  chrome:   std(0xe8edf2, 1.0, 0.12),
+  steel:    std(0xd7dde3, 1.0, 0.18),
+  steelDark:std(0x6d757e, 0.9, 0.35),
+  dark:     std(0x24282e, 0.65, 0.55),
+  black:    std(0x141519, 0.4, 0.65),
+  piston:   std(0xe9edf1, 0.95, 0.2),
+  rod:      std(0x9aa2ab, 0.95, 0.25),
+  brass:    std(0xc9a227, 0.9, 0.3),
+  blue:     std(0x1565c0, 0.5, 0.4),
+  white:    std(0xf2f2ee, 0.1, 0.5),
+  stand:    std(0x1f4e79, 0.6, 0.45),
+  sleeve:   std(0x6d7a86, 0.8, 0.3, { transparent: true, opacity: 0.38, side: THREE.DoubleSide, depthWrite: false })
+};
+
+// ---------- Small builders ----------
+const UP = new THREE.Vector3(0, 1, 0);
+
+function addBox(parent, w, h, d, material, x, y, z) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), material);
+  m.position.set(x, y, z);
+  m.castShadow = true;
+  m.receiveShadow = true;
+  parent.add(m);
+  return m;
+}
+function addCylZ(parent, r, len, material, x, y, z) {
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(r, r, len, 28), material);
+  m.rotation.x = Math.PI / 2;
+  m.position.set(x, y, z);
+  m.castShadow = true;
+  m.receiveShadow = true;
+  parent.add(m);
+  return m;
+}
+function addCylY(parent, rTop, rBot, h, material, x, y, z) {
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(rTop, rBot, h, 28), material);
+  m.position.set(x, y, z);
+  m.castShadow = true;
+  m.receiveShadow = true;
+  parent.add(m);
+  return m;
+}
+function tubeBetween(parent, a, b, r, material) {
+  const dir = new THREE.Vector3().subVectors(b, a);
+  const len = dir.length();
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(r, r, len, 16), material);
+  m.position.copy(a).addScaledVector(dir, 0.5);
+  m.quaternion.setFromUnitVectors(UP, dir.normalize());
+  m.castShadow = true;
+  m.receiveShadow = true;
+  parent.add(m);
+  return m;
+}
+
+const explodables = [];
+function markExplode(obj, dir) {
+  explodables.push({ obj: obj, base: obj.position.clone(), dir: dir });
+}
+function applyExplode(e) {
+  for (const item of explodables) {
+    item.obj.position.copy(item.base).addScaledVector(item.dir, e);
+  }
+}
+
+// ---------- Ground / display stand ----------
+const groundMat = new THREE.MeshStandardMaterial({ color: 0x161b21, metalness: 0.1, roughness: 0.95 });
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(60, 60), groundMat);
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+const grid = new THREE.GridHelper(40, 40, 0x2c3a48, 0x1e2833);
+grid.position.y = 0.01;
+scene.add(grid);
+
+const stand = new THREE.Group();
+scene.add(stand);
+[-1, 1].forEach(s => {
+  addBox(stand, 0.22, 0.18, 4.4, M.stand, s * 1.35, 0.95, 0);
+  [-2.0, 2.0].forEach(z => {
+    addBox(stand, 0.22, 0.9, 0.22, M.stand, s * 1.35, 0.45, z);
+    addBox(stand, 0.55, 0.1, 0.55, M.stand, s * 1.35, 0.05, z);
+  });
+  [-1.95, 1.95].forEach(z => {
+    addBox(stand, 0.95, 0.14, 0.25, M.dark, s * 1.0, 1.12, z);
+  });
+});
+[-2.05, 2.05].forEach(z => addBox(stand, 2.9, 0.16, 0.2, M.stand, 0, 0.88, z));
+
+// ---------- Engine ----------
+const engine = new THREE.Group();
+scene.add(engine);
+
+const CRANK_Y = 1.9;
+const CRANK_R = 0.28;
+const ANG = Math.PI / 4;
+const CYL_Z = [-1.65, -0.55, 0.55, 1.65];
+const PHASES = [0, Math.PI, Math.PI / 2, Math.PI * 1.5]; // crossplane crank
+
+// Main block
+addBox(engine, 1.5, 1.4, 4.4, M.block, 0, 1.9, 0);
+addBox(engine, 0.08, 0.9, 4.2, M.blockDark, 0.78, 1.7, 0);
+addBox(engine, 0.08, 0.9, 4.2, M.blockDark, -0.78, 1.7, 0);
+addBox(engine, 1.7, 1.1, 0.25, M.blockDark, 0, 1.9, 2.22);
+addBox(engine, 1.7, 1.1, 0.25, M.blockDark, 0, 1.9, -2.22);
+addBox(engine, 0.9, 0.25, 4.3, M.blockDark, 0, 2.55, 0); // valley plate
+
+// Crankshaft (rotates about Z)
+const crankGroup = new THREE.Group();
+crankGroup.position.set(0, CRANK_Y, 0);
+engine.add(crankGroup);
+addCylZ(crankGroup, 0.17, 5.4, M.steel, 0, 0, 0);
+[-2.15, -1.1, 0, 1.1, 2.15].forEach(z => addCylZ(crankGroup, 0.22, 0.2, M.steelDark, 0, 0, z));
+CYL_Z.forEach((zi, i) => {
+  const pinGroup = new THREE.Group();
+  pinGroup.rotation.z = PHASES[i];
+  crankGroup.add(pinGroup);
+  addCylZ(pinGroup, 0.13, 0.62, M.steel, CRANK_R, 0, zi);
+  addBox(pinGroup, 0.48, 0.72, 0.3, M.dark, -CRANK_R, 0, zi);
+  addBox(pinGroup, 0.62, 0.3, 0.14, M.steelDark, -0.02, 0, zi - 0.32);
+  addBox(pinGroup, 0.62, 0.3, 0.14, M.steelDark, -0.02, 0, zi + 0.32);
+});
+
+// Pistons, rods, cylinder sleeves (cutaway)
+const pistons = [];
+const sleeveMeshes = [];
+[-1, 1].forEach(side => {
+  const bankDir = new THREE.Vector3(side * Math.SQRT1_2, Math.SQRT1_2, 0);
+  CYL_Z.forEach((zi, i) => {
+    const sleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.39, 0.39, 1.05, 24, 1, true), M.sleeve);
+    sleeve.quaternion.setFromUnitVectors(UP, bankDir);
+    sleeve.position.set(bankDir.x * 1.22, CRANK_Y + bankDir.y * 1.22, zi);
+    engine.add(sleeve);
+    sleeveMeshes.push(sleeve);
+
+    const pistonGroup = new THREE.Group();
+    pistonGroup.quaternion.setFromUnitVectors(UP, bankDir);
+    engine.add(pistonGroup);
+    addCylY(pistonGroup, 0.32, 0.32, 0.42, M.piston, 0, 0, 0);
+    addCylY(pistonGroup, 0.27, 0.27, 0.07, M.steelDark, 0, 0.24, 0);
+    [0.13, -0.02].forEach(y => {
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.325, 0.022, 8, 32), M.dark);
+      ring.rotation.x = Math.PI / 2;
+      ring.position.y = y;
+      pistonGroup.add(ring);
+    });
+    addCylZ(pistonGroup, 0.09, 0.5, M.steelDark, 0, -0.05, 0);
+
+    const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.11, 1, 14), M.rod);
+    rod.castShadow = true;
+    engine.add(rod);
+    pistons.push({ group: pistonGroup, rod: rod, dir: bankDir, z: zi, phase: PHASES[i] });
+  });
+});
+
+// Decks, heads, valve covers, exhaust headers (per bank)
+[-1, 1].forEach(side => {
+  const bankDir = new THREE.Vector3(side * Math.SQRT1_2, Math.SQRT1_2, 0);
+  const outward = new THREE.Vector3(side * Math.SQRT1_2, -Math.SQRT1_2, 0);
+  const rotZ = -side * ANG;
+
+  const deck = addBox(engine, 1.25, 0.45, 4.4, M.block, bankDir.x * 1.15, CRANK_Y + bankDir.y * 1.15, 0);
+  deck.rotation.z = rotZ;
+
+  // Cylinder head
+  const headCenter = new THREE.Vector3(bankDir.x * 2.0, CRANK_Y + bankDir.y * 2.0, 0);
+  const head = addBox(engine, 1.3, 0.55, 4.5, M.head, headCenter.x, headCenter.y, headCenter.z);
+  head.rotation.z = rotZ;
+  CYL_Z.forEach(zi => addBox(head, 0.12, 0.28, 0.42, M.dark, side * 0.66, 0, zi));
+  markExplode(head, bankDir.clone().multiplyScalar(0.85));
+
+  // Valve cover with spark plugs
+  const coverGroup = new THREE.Group();
+  coverGroup.position.set(bankDir.x * 2.48, CRANK_Y + bankDir.y * 2.48, 0);
+  coverGroup.rotation.z = rotZ;
+  engine.add(coverGroup);
+  addBox(coverGroup, 1.05, 0.38, 4.3, M.coverRed, 0, 0, 0);
+  [-0.3, 0, 0.3].forEach(x => addBox(coverGroup, 0.12, 0.08, 4.0, M.coverDark, x, 0.22, 0));
+  CYL_Z.forEach(zi => {
+    addCylY(coverGroup, 0.055, 0.07, 0.34, M.white, side * 0.32, 0.35, zi);
+    addCylY(coverGroup, 0.045, 0.055, 0.18, M.black, side * 0.32, 0.58, zi);
+  });
+  markExplode(coverGroup, bankDir.clone().multiplyScalar(1.5));
+
+  // Exhaust headers into a collector
+  const exhaustGroup = new THREE.Group();
+  engine.add(exhaustGroup);
+  addCylZ(exhaustGroup, 0.17, 4.0, M.exhaust, side * 2.05, 1.55, 0);
+  tubeBetween(exhaustGroup,
+    new THREE.Vector3(side * 2.05, 1.55, -2.0),
+    new THREE.Vector3(side * 2.25, 1.15, -3.1), 0.14, M.chrome);
+  CYL_Z.forEach(zi => {
+    const p0 = headCenter.clone().addScaledVector(outward, 0.68); p0.z = zi;
+    const p1 = p0.clone().add(new THREE.Vector3(side * 0.45, -0.05, 0));
+    const p2 = new THREE.Vector3(side * 2.38, 2.25, zi);
+    const p3 = new THREE.Vector3(side * 2.05, 1.55, zi * 0.72);
+    const curve = new THREE.CatmullRomCurve3([p0, p1, p2, p3]);
+    const pipe = new THREE.Mesh(new THREE.TubeGeometry(curve, 20, 0.105, 12, false), M.exhaust);
+    pipe.castShadow = true;
+    pipe.receiveShadow = true;
+    exhaustGroup.add(pipe);
+    const flange = new THREE.Mesh(new THREE.SphereGeometry(0.15, 16, 12), M.steelDark);
+    flange.position.copy(p0);
+    flange.castShadow = true;
+    exhaustGroup.add(flange);
+  });
+  markExplode(exhaustGroup, new THREE.Vector3(side * 0.85, 0.15, 0));
+});
+
+// Intake manifold (in the valley) with runners, carb/air cleaner, distributor
+const intakeGroup = new THREE.Group();
+engine.add(intakeGroup);
+addBox(intakeGroup, 1.05, 0.45, 3.9, M.intake, 0, 3.45, 0);
+addBox(intakeGroup, 0.85, 0.28, 2.9, M.intake, 0, 3.8, 0);
+addCylY(intakeGroup, 0.3, 0.38, 0.35, M.steelDark, 0, 4.05, 0.2);
+addCylY(intakeGroup, 0.78, 0.78, 0.22, M.chrome, 0, 4.32, 0.2);
+addCylY(intakeGroup, 0.6, 0.6, 0.06, M.dark, 0, 4.46, 0.2);
+addBox(intakeGroup, 0.22, 0.1, 0.08, M.brass, 0, 4.54, 0.2);
+addCylY(intakeGroup, 0.2, 0.22, 0.4, M.black, 0, 4.0, -1.75);
+addCylY(intakeGroup, 0.27, 0.27, 0.13, M.coverRed, 0, 4.26, -1.75);
+[-0.58, 0.58].forEach(x => addCylZ(intakeGroup, 0.06, 3.6, M.brass, x, 3.62, 0));
+[-1, 1].forEach(side => {
+  CYL_Z.forEach(zi => {
+    tubeBetween(intakeGroup,
+      new THREE.Vector3(side * 0.48, 3.5, zi),
+      new THREE.Vector3(side * 0.98, 3.76, zi), 0.145, M.intake);
+  });
+});
+markExplode(intakeGroup, new THREE.Vector3(0, 1.25, 0));
+
+// Oil pan
+const oilPan = new THREE.Group();
+engine.add(oilPan);
+addBox(oilPan, 1.35, 0.45, 3.7, M.dark, 0, 1.0, 0);
+addBox(oilPan, 1.0, 0.3, 1.4, M.black, 0, 0.75, 0.9);
+markExplode(oilPan, new THREE.Vector3(0, -0.5, 0));
+
+// Front timing cover + coolant neck
+const timingGroup = new THREE.Group();
+engine.add(timingGroup);
+addBox(timingGroup, 1.55, 1.25, 0.3, M.block, 0, CRANK_Y, 2.35);
+addCylZ(timingGroup, 0.35, 0.16, M.blockDark, 0, CRANK_Y, 2.55);
+tubeBetween(timingGroup,
+  new THREE.Vector3(0, 2.75, 2.45),
+  new THREE.Vector3(0, 3.45, 2.05), 0.17, M.black);
+markExplode(timingGroup, new THREE.Vector3(0, 0, 0.25));
+
+// Fan (rotates with crank)
+const fanGroup = new THREE.Group();
+fanGroup.position.set(0, CRANK_Y, 2.68);
+engine.add(fanGroup);
+addCylZ(fanGroup, 0.2, 0.18, M.steelDark, 0, 0, 0);
+for (let i = 0; i < 6; i++) {
+  const holder = new THREE.Group();
+  holder.rotation.z = i * Math.PI / 3;
+  fanGroup.add(holder);
+  const blade = addBox(holder, 0.62, 0.27, 0.05, M.steel, 0.52, 0.13, 0);
+  blade.rotation.y = 0.55;
+}
+markExplode(fanGroup, new THREE.Vector3(0, 0, 0.6));
+
+// Crank pulley (rotates, explodes forward)
+const pulleyGroup = new THREE.Group();
+pulleyGroup.position.set(0, CRANK_Y, 2.95);
+engine.add(pulleyGroup);
+addCylZ(pulleyGroup, 0.52, 0.18, M.dark, 0, 0, 0);
+addCylZ(pulleyGroup, 0.18, 0.3, M.steel, 0, 0, 0.08);
+[-0.06, 0.06].forEach(z => {
+  const groove = new THREE.Mesh(new THREE.TorusGeometry(0.52, 0.04, 10, 40), M.steelDark);
+  groove.position.z = z;
+  pulleyGroup.add(groove);
+});
+addBox(pulleyGroup, 0.16, 0.16, 0.1, M.brass, 0.32, 0, 0.12);
+markExplode(pulleyGroup, new THREE.Vector3(0, 0, 1.05));
+
+// Flywheel (rotates, explodes rearward)
+const flywheelGroup = new THREE.Group();
+flywheelGroup.position.set(0, CRANK_Y, -2.55);
+engine.add(flywheelGroup);
+addCylZ(flywheelGroup, 0.85, 0.22, M.steelDark, 0, 0, 0);
+const flyRing = new THREE.Mesh(new THREE.TorusGeometry(0.85, 0.07, 10, 44), M.dark);
+flyRing.castShadow = true;
+flywheelGroup.add(flyRing);
+for (let i = 0; i < 6; i++) {
+  const a = i * Math.PI / 3;
+  addCylZ(flywheelGroup, 0.07, 0.3, M.steel, Math.cos(a) * 0.5, Math.sin(a) * 0.5, 0);
+}
+addBox(flywheelGroup, 0.18, 0.18, 0.1, M.brass, 0.62, 0, -0.14);
+markExplode(flywheelGroup, new THREE.Vector3(0, 0, -0.9));
+
+// Front accessories: alternator + A/C compressor, oil filter
+function accessory(x, y, z, r, len, material) {
+  const g = new THREE.Group();
+  g.position.set(x, y, z);
+  engine.add(g);
+  addCylZ(g, r, len, material, 0, 0, 0);
+  addCylZ(g, r * 0.55, 0.12, M.steelDark, 0, 0, len / 2 + 0.08);
+  addBox(g, 0.14, 0.14, 0.08, M.brass, r * 0.55, 0, len / 2 + 0.16);
+  return g;
+}
+accessory(1.45, 2.6, 2.25, 0.33, 0.6, M.steelDark);
+accessory(-1.45, 2.35, 2.25, 0.28, 0.5, M.dark);
+const oilFilter = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.18, 0.5, 20), M.blue);
+oilFilter.rotation.z = Math.PI / 2;
+oilFilter.position.set(1.05, 1.35, 1.9);
+oilFilter.castShadow = true;
+engine.add(oilFilter);
+
+// ---------- UI ----------
+const ui = document.getElementById('ui');
+ui.style.width = '270px';
+ui.style.background = 'rgba(8,12,18,0.78)';
+ui.style.border = '1px solid rgba(255,183,77,0.35)';
+ui.style.borderRadius = '8px';
+ui.innerHTML =
+  '<div style="font-size:15px;font-weight:bold;letter-spacing:1px;color:#ffb74d;">PROCEDURAL V8 ENGINE</div>' +
+  '<div style="color:#9fb3c8;margin:3px 0 8px 0;">5.0L crossplane V8 &bull; cutaway pistons &bull; live cranktrain</div>' +
+  '<label>RPM <span id="rpmVal" style="color:#ffb74d;">800</span></label><br>' +
+  '<input id="rpm" class="slider" type="range" min="0" max="6000" step="50" value="800" style="width:215px;"><br>' +
+  '<label>Exploded view <span id="explodeVal" style="color:#ffb74d;">18%</span></label><br>' +
+  '<input id="explode" class="slider" type="range" min="0" max="100" step="1" value="18" style="width:215px;"><br>' +
+  '<button id="startBtn">Stop Engine</button>' +
+  '<button id="wireBtn">Wireframe</button><br>' +
+  '<button id="cutBtn">Cutaway: On</button>' +
+  '<button id="rotateBtn">Auto-Rotate</button>' +
+  '<div id="readout" style="color:#8affc1;margin-top:7px;">0 rpm</div>' +
+  '<div style="color:#71879c;margin-top:3px;">Drag to orbit &bull; scroll to zoom &bull; right-drag to pan</div>';
+
+const rpmSlider = document.getElementById('rpm');
+const explodeSlider = document.getElementById('explode');
+const rpmVal = document.getElementById('rpmVal');
+const explodeVal = document.getElementById('explodeVal');
+const readout = document.getElementById('readout');
+const startBtn = document.getElementById('startBtn');
+const wireBtn = document.getElementById('wireBtn');
+const cutBtn = document.getElementById('cutBtn');
+const rotateBtn = document.getElementById('rotateBtn');
+
+let running = true;
+let wireframe = false;
+let cutaway = true;
+
+rpmSlider.addEventListener('input', () => { rpmVal.textContent = rpmSlider.value; });
+explodeSlider.addEventListener('input', () => {
+  explodeVal.textContent = explodeSlider.value + '%';
+  applyExplode(parseInt(explodeSlider.value, 10) / 100);
+});
+startBtn.addEventListener('click', () => {
+  running = !running;
+  startBtn.textContent = running ? 'Stop Engine' : 'Start Engine';
+});
+wireBtn.addEventListener('click', () => {
+  wireframe = !wireframe;
+  allMats.forEach(m => { m.wireframe = wireframe; });
+  wireBtn.textContent = wireframe ? 'Solid' : 'Wireframe';
+});
+cutBtn.addEventListener('click', () => {
+  cutaway = !cutaway;
+  sleeveMeshes.forEach(s => { s.visible = cutaway; });
+  cutBtn.textContent = cutaway ? 'Cutaway: On' : 'Cutaway: Off';
+});
+rotateBtn.addEventListener('click', () => {
+  controls.autoRotate = !controls.autoRotate;
+  controls.autoRotateSpeed = 1.4;
+  rotateBtn.textContent = controls.autoRotate ? 'Stop Rotate' : 'Auto-Rotate';
+});
+
+applyExplode(0.18);
+
+// ---------- Animation ----------
+const pinPos = new THREE.Vector3();
+const pistonPin = new THREE.Vector3();
+const _mid = new THREE.Vector3();
+const _dir = new THREE.Vector3();
+
+function setRod(rod, a, b) {
+  _mid.addVectors(a, b).multiplyScalar(0.5);
+  rod.position.copy(_mid);
+  _dir.subVectors(b, a);
+  const len = _dir.length();
+  rod.scale.set(1, len, 1);
+  rod.quaternion.setFromUnitVectors(UP, _dir.normalize());
+}
+
+const clock = new THREE.Clock();
+let angle = 0;
+let currentRPM = 0;
+let frame = 0;
+const ANIM_SCALE = 0.15; // slow-motion so the cranktrain is watchable
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+
+  const targetRPM = running ? parseInt(rpmSlider.value, 10) : 0;
+  currentRPM += (targetRPM - currentRPM) * Math.min(1, dt * 2.2);
+  angle += currentRPM * Math.PI * 2 / 60 * dt * ANIM_SCALE;
+
+  crankGroup.rotation.z = angle;
+  fanGroup.rotation.z = angle;
+  pulleyGroup.rotation.z = angle;
+  flywheelGroup.rotation.z = angle;
+
+  for (const p of pistons) {
+    const a = angle + p.phase;
+    pinPos.set(Math.cos(a) * CRANK_R, CRANK_Y + Math.sin(a) * CRANK_R, p.z);
+    const along = pinPos.x * p.dir.x + (pinPos.y - CRANK_Y) * p.dir.y;
+    const dist = 1.22 + along;
+    p.group.position.set(p.dir.x * dist, CRANK_Y + p.dir.y * dist, p.z);
+    pistonPin.copy(p.group.position).addScaledVector(p.dir, -0.12);
+    setRod(p.rod, pistonPin, pinPos);
+  }
+
+  if (frame % 6 === 0) {
+    readout.textContent = Math.round(currentRPM) + ' rpm' + (running ? '' : '  (engine off)');
+  }
+  frame++;
+
+  controls.update();
+  renderer.render(scene, camera);
+}
+animate();
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
 </script>
 </body>
 </html>
