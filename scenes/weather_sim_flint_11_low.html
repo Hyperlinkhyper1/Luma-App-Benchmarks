@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8"/>
+<title>Weather Simulation</title>
+<style>
+html,body,#app,canvas-container,canvas{display:block;margin:0;padding:0;width:100%;height:100%;overflow:hidden}
+body{position:fixed;inset:0;background:#000;color:#fff;font-family:sans-serif}
+#ui{position:absolute;top:10px;left:10px;z-index:10;background:rgba(0,0,0,0.55);padding:10px;border-radius:8px;max-width:260px}
+#ui button, #ui select, #ui h2, #ui div{padding:4px 0}
+#radar-canvas{position:absolute;bottom:10px;right:10px;width:300px;height:300px;z-index:5;opacity:0;pointer-events:none}
+#readings{position:absolute;top:10px;right:10px;z-index:10;background:rgba(0,0,0,0.5);padding:8px;border-radius:8px;font-size:12px}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}</script>
+</head>
+<body>
+<div id="ui">
+<h2>Weather Simulation</h2>
+<div id="presets"></div>
+<div id="controls">
+<button id="pause">Pause</button>
+<button id="replay">Replay</button>
+<button id="speed">Speed: 1</button>
+<button id="tod">Time: Day</button>
+<button id="radar">Radar: Off</button>
+<button id="reflectivity">Reflectivity: Off</button>
+<button id="velocity">Velocity: Off</button>
+Camera: <select id="camera"><option>Ground</option><option>Aerial</option><option>Storm</option></select>
+Timeline: <button data-phase="0">Build</button> <button data-phase="1">Mature</button> <button data-phase="2">Rope</button>
+</div>
+<div id="readings"></div>
+<div id="radar-canvas"></div>
+<div id="canvas-container"></div>
+<script type="module">
+import * as THREE from 'three';
+
+const container = document.getElementById('canvas-container');
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
+container.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0xbfd9e8, 500, 15000);
+const camera = new THREE.PerspectiveCamera(60, innerWidth/innerHeight, 0.1, 200000);
+camera.position.set(0, 200, 500);
+
+const radarCanvas = document.getElementById('radar-canvas');
+const radarRenderer = new THREE.WebGLRenderer({antialias:true, alpha:true});
+radarRenderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
+radarCanvas.appendChild(radarRenderer.domElement);
+const radarScene = new THREE.Scene();
+const radarCam = new THREE.OrthographicCamera(-1,1,1,-1,0,1);
+radarScene.fog = false;
+
+scene.add(new THREE.AmbientLight(0xffffff,0.6));
+const sunLight = new THREE.DirectionalLight(0xffffff,1);
+scene.add(sunLight); sunLight.position.set(200,300,100);
+const hemi = new THREE.HemisphereLight(0xbfdcff,0x6b8f5a,0.8);
+scene.add(hemi);
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(100000,100000), new THREE.MeshLambertMaterial({color:0x6aa84f}));
+ground.rotation.x=-Math.PI/2; ground.position.y=-20; scene.add(ground);
+const grid = new THREE.GridHelper(100000, 100); grid.position.y=-19.9; scene.add(grid);
+
+const state = {
+ time:0, speed:1, paused:false, weather:'fair', temp:24, humidity:60, pressure:1013,
+ windX:0, windY:0, windZ:0, windByHeight:[0,0,0,0,0,0],
+ cloudBase:800, cloudTop:2500, visibility:10000, sunAngle:Math.PI/4,
+ tornado:null, tornadoType:null, tornadoPhase:0, phase:0,
+ precipPoints:[], windPoints:[]
+};
+
+// Weather presets
+const presetDefs = {
+ fair:()=>{state.weather='fair'; state.temp=28; state.humidity=40; state.visibility=10000; state.cloudBase=800; state.cloudTop=2500; alert('Fair weather');},
+ cool:()=>{state.weather='cool'; state.temp=12; state.humidity=90; state.visibility=5000; state.cloudBase=600; state.cloudTop=1500; alert('Cool/damp');},
+ convective:()=>{state.weather='convective'; state.temp=30; state.humidity=70; state.visibility=8000; initSupercell(); alert('Convective');},
+ tropical:()=>{state.weather='tropical'; state.temp=28; state.humidity=80; state.visibility=6000; initTropical(); alert('Tropical');},
+ winter:()=>{state.weather='winter'; state.temp=0; state.humidity=95; state.visibility=3000; state.cloudBase=500; state.cloudTop=2000; initWinter(); alert('Winter');},
+ dry:()=>{state.weather='dry'; state.temp=45; state.humidity=20; state.visibility=10000; state.cloudBase=1000; state.cloudTop=3000; initDry(); alert('Dry/windy');},
+ transition:()=>{state.weather='transition'; state.temp=20; state.humidity=60; state.visibility=10000; state.cloudBase=500; state.cloudTop=1500; initTransition(); alert('Transition');}
+};
+
+function initUI(){
+ const presets=document.getElementById('presets');
+ for(const k in presetDefs){const b=document.createElement('button'); b.textContent=k; b.onclick=()=>presetDefs[k](); presets.appendChild(b);}
+ const pause=document.getElementById('pause'); pause.onclick=()=>{state.paused=!state.paused; pause.textContent=state.paused?'Resume':'Pause';};
+ const replay=document.getElementById('replay'); replay.onclick=()=>{location.reload();};
+ const speed=document.getElementById('speed'); speed.onclick=()=>{state.speed = state.speed>=2?1:state.speed+1; speed.textContent='Speed: '+state.speed;};
+ const tod=document.getElementById('tod'); tod.onclick=()=>{state.sunAngle = state.sunAngle+0.5; tod.textContent='Time: Day';};
+ const radarBtn=document.getElementById('radar'); radarBtn.onclick=()=>{const c=document.getElementById('radar-canvas'); c.style.opacity= c.style.opacity=='0' ? '1' : '0'; radarBtn.textContent='Radar: '+ (c.style.opacity=='1'?'On':'Off');};
+ const refl=document.getElementById('reflectivity'); refl.onclick=()=>{alert('Reflectivity view');};
+ const vel=document.getElementById('velocity'); vel.onclick=()=>{alert('Velocity view');};
+ const cam=document.getElementById('camera'); cam.onchange=()=>{ if(cam.value=='Ground') camera.position.set(0,200,500); else if(cam.value=='Aerial') camera.position.set(0,500,0); else camera.position.set(0,200,100); };
+ const phases=document.querySelectorAll('[data-phase]'); for(const b of phases){ b.onclick=()=>{state.phase=parseInt(b.dataset.phase); alert('Phase '+state.phase);}; }
+}
+
+// Cloud helper
+function makeCloudSprite(x,y,z,scale,color,alpha,group){
+ const c=document.createElement('canvas'); c.width=256; c.height=256;
+ const ctx=c.getContext('2d');
+ ctx.fillStyle=color; ctx.fillRect(0,0,256,256);
+ for(let i=0;i<8;i++){ ctx.beginPath(); ctx.arc(Math.random()*256, Math.random()*256, 20+Math.random()*40,0,Math.PI*2); ctx.fillStyle='rgba(255,255,255,0.3)'; ctx.fill(); }
+ const tex=new THREE.CanvasTexture(c);
+ const mat=new THREE.SpriteMaterial({map:tex, transparent:true, opacity:alpha==null?0.9:alpha, depthWrite:false});
+ const spr=new THREE.Sprite(mat);
+ spr.position.set(x,y,z); spr.scale.set(scale, scale*0.6, 1);
+ if(group) group.add(spr); else scene.add(spr);
+ return spr;
+}
+
+// Supercell init
+const supercellGroup = new THREE.Group();
+scene.add(supercellGroup);
+function initSupercell(){
+ supercellGroup.clear();
+ const updraft=new THREE.Group(); supercellGroup.add(updraft);
+ makeCloudSprite(-100,150,0,50,'rgba(200,220,255,0.9)',0.9,updraft);
+ makeCloudSprite(0,200,0,60,'rgba(200,220,255,0.9)',0.9,updraft);
+ makeCloudSprite(100,150,0,50,'rgba(200,220,255,0.9)',0.9,updraft);
+ const anvil=new THREE.Group(); supercellGroup.add(anvil);
+ makeCloudSprite(-150,400,0,80,'rgba(180,200,230,0.8)',0.8,anvil);
+ makeCloudSprite(0,450,0,90,'rgba(180,200,230,0.8)',0.8,anvil);
+ makeCloudSprite(150,400,0,80,'rgba(180,200,230,0.8)',0.8,anvil);
+ const wall=new THREE.Group(); supercellGroup.add(wall);
+ const wm=new THREE.Mesh(new THREE.CylinderGeometry(80,60,50,16), new THREE.MeshBasicMaterial({color:0x9999ff, transparent:true, opacity:0.5, side:THREE.DoubleSide}));
+ wm.position.y=25; wall.add(wm);
+ const rain=new THREE.Group(); supercellGroup.add(rain);
+ for(let i=0;i<5;i++) makeCloudSprite(-50+i*20,100,0,30,'rgba(100,150,255,0.9)',0.9,rain);
+ const hail=new THREE.Group(); supercellGroup.add(hail);
+ for(let i=0;i<5;i++) makeCloudSprite(-50+i*20,200,0,30,'rgba(255,255,220,0.9)',0.9,hail);
+ const outflow=new THREE.Group(); supercellGroup.add(outflow);
+ for(let i=0;i<10;i++){ const p=new THREE.Mesh(new THREE.SphereGeometry(2,4,4), new THREE.MeshBasicMaterial({color:0x888})); p.position.set(i*20,0,i*10); outflow.add(p); }
+}
+
+// Tropical
+function initTropical(){
+ // simple spiral rainbands
+ for(let i=0;i<3;i++){ const g=new THREE.Group(); scene.add(g); for(let j=0;j<5;j++){ makeCloudSprite(Math.cos(i+j)*100, 100+j*20, Math.sin(i+j)*100, 40, 'rgba(255,200,100,0.8)', 0.8, g); } }
+}
+
+// Winter
+function initWinter(){
+ // snow clouds
+ for(let i=0;i<5;i++){ const g=new THREE.Group(); scene.add(g); makeCloudSprite(i*50-100, 200, 0, 50, 'rgba(255,255,255,0.9)', 0.9, g); }
+}
+
+// Dry
+function initDry(){
+ // dust storm
+ for(let i=0;i<20;i++){ const p=new THREE.Mesh(new THREE.SphereGeometry(1+Math.random()*2,4,4), new THREE.MeshBasicMaterial({color:0x8B7355})); p.position.set(Math.random()*1000, Math.random()*100, Math.random()*1000); scene.add(p); }
+}
+
+// Transition
+function initTransition(){
+ for(let i=0;i<5;i++){ const g=new THREE.Group(); scene.add(g); makeCloudSprite(i*30-60, 100, 0, 40, 'rgba(200,220,255,0.8)', 0.8, g); }
+}
+
+// Tornado types
+const tornadoTypes = {
+ slender:{name:'Slender', height:180, baseR:8, topR:1, opacity:0.9, spin:0.3},
+ wedge:{name:'Wedge', height:90, baseR:45, topR:5, opacity:0.7, spin:0.15},
+ rainWrapped:{name:'Rain-wrapped', height:130, baseR:18, topR:1, opacity:0.8, spin:0.2},
+ multi:{name:'Multi-vortex', height:110, baseR:12, topR:2, opacity:0.9, spin:0.4}
+};
+
+function createTornado(typeName){
+ const type=tornadoTypes[typeName];
+ const group=new THREE.Group();
+ scene.add(group);
+ // surface dust ring
+ const dustMat=new THREE.MeshBasicMaterial({color:0xffcc00, transparent:true, opacity:0.6, side:THREE.DoubleSide, depthWrite:false});
+ const dust=new THREE.Mesh(new THREE.RingGeometry(type.baseR*0.8, type.baseR, 32), dustMat);
+ dust.rotation.x=-Math.PI/2; dust.position.y=1; group.add(dust);
+ // funnel
+ const geo=new THREE.ConeGeometry(type.baseR, type.height, 24);
+ const funnelMat=new THREE.MeshBasicMaterial({color:0xccccff, transparent:true, opacity:type.opacity, side:THREE.DoubleSide, depthWrite:false});
+ const funnel=new THREE.Mesh(geo, funnelMat);
+ funnel.position.y=type.height/2; group.add(funnel);
+ // debris
+ for(let i=0;i<20;i++){ const size=Math.random()*3+1; const d=new THREE.Mesh(new THREE.SphereGeometry(size,4,4), new THREE.MeshBasicMaterial({color:0x888888})); d.position.set((Math.random()-0.5)*type.baseR*2, Math.random()*2, (Math.random()-0.5)*type.baseR*2); group.add(d); }
+ if(type.multi){ for(let i=0;i<3;i++){ const v=new THREE.Mesh(new THREE.SphereGeometry(2,4,4), new THREE.MeshBasicMaterial({color:0xffffff})); v.position.set(0,50,0); group.add(v); } }
+ state.tornado=group;
+ state.tornadoType=typeName;
+}
+
+// Radar dot texture
+function makeRadarDot(color){
+ const c=document.createElement('canvas'); c.width=16; c.height=16;
+ const ctx=c.getContext('2d'); ctx.fillStyle=color; ctx.fillRect(0,0,16,16);
+ return new THREE.CanvasTexture(c);
+}
+
+// Simulation update
+let clock=new THREE.Clock();
+function update(){
+ const dt=clock.getDelta()*state.speed;
+ if(!state.paused){
+  state.time+=dt;
+  // simple state evolution
+  state.temp += Math.sin(state.time*0.1)*0.1;
+  state.windX += Math.sin(state.time*0.05)*0.5;
+  // move supercell
+  supercellGroup.position.x += state.windX*dt*0.1;
+  supercellGroup.position.z += state.windZ*dt*0.1;
+  // tornado
+  if(state.tornado){
+   state.tornado.rotation.y += dt*(tornadoTypes[state.tornadoType].spin||0.2);
+   state.tornadoPhase += dt*0.3;
+   if(state.tornadoPhase>3){
+    scene.remove(state.tornado);
+    state.tornado=null;
+   }
+  }
+  // precipitation points for radar
+  if(Math.random()<0.1){
+   const p={x:Math.random()*1000-500, y:Math.random()*1000-500, value:Math.random()};
+   state.precipPoints.push(p);
+   if(state.precipPoints.length>200) state.precipPoints.shift();
+  }
+  for(let i=0;i<state.windPoints.length;i++){ state.windPoints[i].x+=state.windX*dt*0.1; state.windPoints[i].y+=state.windY*dt*0.1; }
+ }
+ // update readings
+ const readings=document.getElementById('readings');
+ readings.innerHTML='Temp: '+state.temp.toFixed(1)+' C<br>'+
+  'Wind: '+state.windX.toFixed(1)+' m/s<br>'+
+  'Pressure: '+state.pressure.toFixed(0)+' hPa<br>'+
+  'Visibility: '+state.visibility+' m<br>'+
+  'Precip: '+state.precipPoints.length;
+ // render radar
+ radarScene.clear();
+ for(const p of state.precipPoints){
+  const colors=[0x00ff00,0x00ff00,0xffff00,0xff0000];
+  const c=colors[Math.floor(p.value*3)%colors.length];
+  const tex=makeRadarDot(c);
+  const mat=new THREE.SpriteMaterial({map:tex, transparent:true, depthWrite:false});
+  const spr=new THREE.Sprite(mat);
+  spr.position.set(p.x,p.y,0); spr.scale.set(2,2,1);
+  radarScene.add(spr);
+ }
+ for(const p of state.windPoints){
+  const angle=Math.atan2(p.y,p.x);
+  const len=Math.min(Math.hypot(p.x,p.y),5);
+  const start=new THREE.Vector3(p.x,p.y,0);
+  const end=new THREE.Vector3(p.x+Math.cos(angle)*len, p.y+Math.sin(angle)*len, 0);
+  const geo=new THREE.BufferGeometry().setFromPoints([start,end]);
+  const mat=new THREE.LineBasicMaterial({color:0x00ff00});
+  radarScene.add(new THREE.Line(geo, mat));
+ }
+ radarRenderer.render(radarScene, radarCam);
+ // render main
+ renderer.render(scene,camera);
+ requestAnimationFrame(update);
+}
+
+initUI();
+initSupercell();
+update();
+
+// Ensure page fills
+window.addEventListener('resize',()=>{ renderer.setSize(innerWidth,innerHeight); radarRenderer.setSize(radarCanvas.width, radarCanvas.height); camera.aspect=innerWidth/innerHeight; camera.updateProjectionMatrix(); });
+</script>
+</body>
+</html>
