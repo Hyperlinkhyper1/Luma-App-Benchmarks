@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html>
+<head>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+<style>
+  html,body{margin:0;padding:0;overflow:hidden;height:100%;width:100%}
+  #ui{position:fixed;top:10px;left:10px;right:10px;background:rgba(0,0,0,0.6);padding:8px;color:#fff;font-family:sans-serif;z-index:10;line-height:1.5}
+  button{margin:4px;padding:4px 8px;font-size:12px}
+  #timeDisplay{margin-left:12px}
+  #canvas{display:block;width:100%;height:100%}
+</style>
+</head>
+<body>
+<div id="ui">
+  <button id="departure">DEPARTURE</button>
+  <button id="arrival">ARRIVAL</button>
+  <input type="range" id="time" min="0" max="24" step="0.5">
+  <span id="timeDisplay">12:00</span>
+  <button id="uiToggle">Hide UI</button>
+</div>
+<canvas id="canvas"></canvas>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+
+// ----- renderer & basic setup -----
+const canvas = document.getElementById('canvas');
+const renderer = new THREE.WebGLRenderer({canvas, antialias:true});
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.autoClear = false;
+
+const scene = new THREE.Scene();
+
+// camera
+const camera = new THREE.PerspectiveCamera(60, window.innerWidth/window.innerHeight, 0.1, 2000);
+camera.position.set(0, 80, 200);
+
+// orbit controls (free orbit)
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.05;
+controls.maxPolarAngle = Math.PI/2 - 0.1; // keep above ground
+
+// walk mode state
+let walkMode = false;
+const vel = new THREE.Vector3();
+
+const keyState = {};
+window.addEventListener('keydown', e=>keyState[e.code]=true);
+window.addEventListener('keyup', e=>keyState[e.code]=false);
+
+// pointer lock for walk mouse look
+const pointerLock = new PointerLockControls(camera, renderer.domElement);
+document.body.addEventListener('click', ()=>pointerLock.requestLock());
+
+// ----- lights -----
+const ambient = new THREE.AmbientLight(0xffffff, 1.2);
+scene.add(ambient);
+
+const dirLight = new THREE.DirectionalLight(0xffffff, 1);
+scene.add(dirLight);
+
+// time of day uniform
+let timeOfDay = 12; // hours
+
+function updateLighting(){
+  const t = timeOfDay;
+  // golden hour around 6-9 and 15-18
+  let intensity = 1;
+  let color = 0xffffff;
+  if(t>=6 && t<=9){
+    intensity = 1 + (9-t)*0.05;
+    color = new THREE.Color().setHSL(0.08, 0.6, 0.5);
+  }else if(t>=15 && t<=18){
+    intensity = 1 + (t-15)*0.05;
+    color = new THREE.Color().setHSL(0.08, 0.6, 0.45);
+  }else{
+    // night
+    intensity = 0.4;
+    color = new THREE.Color().setHSL(0.0, 0, 0.1);
+    dirLight.visible = false;
+    ambient.color.setHex(0x222233);
+  }
+  dirLight.intensity = intensity*0.8;
+  dirLight.color = color;
+  dirLight.position.set(Math.sin(t*Math.PI/12)*200, 200, Math.cos(t*Math.PI/12)*200);
+  ambient.intensity = intensity*0.3;
+  ambient.color = color.clone().multiplyScalar(0.5);
+}
+updateLighting();
+
+// ----- water -----
+const waterGeom = new THREE.PlaneGeometry(800, 800, 256, 256);
+const waterNorm = new THREE.DataTexture(
+  new Uint8Array(64*64*3), 64, 64, THREE.RGBFormat, THREE.UnsignedByteType
+);
+waterNorm.needsUpdate = true;
+// fill with simple noise pattern
+for(let i=0;i<64*64;i++){
+  const v = Math.floor(Math.random()*256);
+  waterNorm.image.data[i*3]=v; waterNorm.image.data[i*3+1]=v; waterNorm.image.data[i*3+2]=v;
+}
+const waterMat = new THREE.ShaderMaterial({
+  uniforms: {
+    time: {value:0},
+    normMap: {value: waterNorm},
+    reflectionCube: {value: null}
+  },
+  vertexShader: `
+    varying vec2 vUv;
+    void main(){
+      vUv = uv;
+      vec3 pos = position;
+      float wave = sin(pos.x*0.05 + time*0.8) * 0.5 + sin(pos.z*0.05 + time*0.6)*0.3;
+      pos.y += wave;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(pos,1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform sampler2D normMap;
+    uniform float time;
+    varying vec2 vUv;
+    void main(){
+      vec3 reflect = reflect(cameraPosition, normalize(normalMatrix * normal));
+      vec3 env = textureCube(reflectionCube, reflect).rgb;
+      // simple water color blend
+      vec3 waterColor = mix(vec3(0.0,0.2,0.6), vec3(0.1,0.3,0.8), abs(sin(time*2.0)));
+      gl_FragColor = vec4(waterColor + env*0.4, 1.0);
+    }
+  `,
+  transparent: true
+});
+const water = new THREE.Mesh(waterGeom, waterMat);
+water.rotation.x = -Math.PI/2;
+water.position.y = 0;
+scene.add(water);
+
+// cube camera for reflections (low res)
+const cubeCam = new THREE.CubeCamera(0.1, 2000, 512);
+cubeCam.renderTarget.texture.format = THREE.RGBFormat;
+scene.add(cubeCam);
+waterMat.uniforms.reflectionCube.value = cubeCam.renderTarget.texture;
+
+// ----- ground / quay -----
+const groundGeom = new THREE.PlaneGeometry(800, 400, 200, 200);
+const groundMat = new THREE.MeshStandardMaterial({color:0xf0e8d0, roughness:0.7});
+const ground = new THREE.Mesh(groundGeom, groundMat);
+ground.rotation.x = -Math.PI/2;
+ground.position.y = -20; // slightly below water
+scene.add(ground);
+
+// simple hill behind quay (repeated house blocks)
+function makeHouse(x,z,width,height,depth,color){
+  const h = new THREE.Mesh(new THREE.BoxGeometry(width,height,depth), new THREE.MeshStandardMaterial({color, roughness:0.6}));
+  h.position.set(x, height/2, z);
+  scene.add(h);
+  // add simple tile texture via canvas
+  return h;
+}
+// Alfama hill row
+for(let i=0;i<12;i++){
+  const x = -300 + i*50;
+  const z = 80 + Math.random()*30;
+  makeHouse(x, z, 40, 8+Math.random()*4, 30, new THREE.Color(0xdc7e4e)); // terracotta
+}
+// some with azulejos (blue-white)
+for(let i=0;i<6;i++){
+  const x = -200 + i*50;
+  const z = 100 + Math.random()*30;
+  makeHouse(x, z, 35, 6+Math.random()*5, 28, new THREE.Color(0x87ceeb)); // sky blue
+}
+// Sé cathedral (two towers + dome)
+const cathedral = new THREE.Group();
+scene.add(cathedral);
+// tower left
+const t1 = new THREE.Mesh(new THREE.CylinderGeometry(5,5,60,8), new THREE.MeshStandardMaterial({color:0x555555}));
+t1.position.set(-150,30,0);
+t1.rotation.x = Math.PI/2;
+cathedral.add(t1);
+// tower right
+const t2 = new THREE.Mesh(new THREE.CylinderGeometry(5,5,60,8));
+t2.position.set(150,30,0);
+t2.rotation.x = Math.PI/2;
+cathedral.add(t2);
+// dome
+const dome = new THREE.Mesh(
+  new THREE.SphereGeometry(25,32,32,0,Math.PI*2,0,Math.PI),
+  new THREE.MeshStandardMaterial({color:0xffe5b4, metalness:0.2, roughness:0.7})
+);
+dome.position.set(0, 45, 0);
+dome.rotation.x = Math.PI/2;
+cathedral.add(dome);
+// base
+const base = new THREE.Mesh(new THREE.BoxGeometry(100,5,100), new THREE.MeshStandardMaterial({color:0x8b5a2b}));
+base.position.y = 2.5;
+cathedral.add(base);
+cathedral.position.set(0, 30, -100);
+
+// 25 de Abril bridge (towers and beam)
+const bridge = new THREE.Group();
+scene.add(bridge);
+// left tower
+const bT1 = new THREE.Mesh(new THREE.CylinderGeometry(10,10,190,12), new THREE.MeshStandardMaterial({color:0xff0000}));
+bT1.position.set(-350, 95, 0);
+bT1.rotation.x = Math.PI/2;
+bridge.add(bT1);
+// right tower
+const bT2 = new THREE.Mesh(new THREE.CylinderGeometry(10,10,190,12));
+bT2.position.set(350, 95, 0);
+bT2.rotation.x = Math.PI/2;
+bridge.add(bT2);
+// top beam
+const beam = new THREE.Mesh(
+  new THREE.BoxGeometry(700,30,30),
+  new THREE.MeshStandardMaterial({color:0xff0000, metalness:0.5, roughness:0.3})
+);
+beam.position.set(0, 190, 0);
+beam.rotation.x = Math.PI/2;
+bridge.add(beam);
+// cables simple lines
+for(let i=0;i<4;i++){
+  const c = new THREE.Mesh(
+    new THREE.CylinderGeometry(1,1,200,8),
+    new THREE.MeshStandardMaterial({color:0x999999})
+  );
+  c.position.set(0, 100+i*30, 0);
+  c.rotation.x = Math.PI/2;
+  bridge.add(c);
+}
+
+// Praça do Comércio arcades (yellow arch row)
+const plaza = new THREE.Group();
+scene.add(plaza);
+for(let i=-7;i<=7;i++){
+  const arch = new THREE.Mesh(
+    new THREE.TorusGeometry(12,3,8,32,Math.PI),
+    new THREE.MeshStandardMaterial({color:0xf5d6a0, metalness:0.1, roughness:0.8})
+  );
+  arch.position.set(i*30, 0, -300);
+  arch.rotation.x = Math.PI/2;
+  arch.rotation.z = Math.PI;
+  plaza.add(arch);
+}
+// arch entrance central bigger
+const bigArch = new THREE.Mesh(
+  new THREE.TorusGeometry(20,4,8,32,Math.PI),
+  new THREE.MeshStandardMaterial({color:0xf5d6a0});
+);
+bigArch.position.set(0, 0, -340);
+bigArch.rotation.x = Math.PI/2;
+bigArch.rotation.z = Math.PI;
+scene.add(bigArch);
+
+// ship - hull
+const shipLength = 300;
+const shipWidth = 38;
+const shipHeight = 60; // above waterline, draft 10 below
+
+const hull = new THREE.Group();
+scene.add(hull);
+
+// main deck base
+const deckBase = new THREE.Mesh(
+  new THREE.BoxGeometry(shipLength, shipHeight, shipWidth),
+  new THREE.MeshStandardMaterial({color:0x2a2a2a, metalness:0.3, roughness:0.7})
+);
+deckBase.position.y = shipHeight/2;
+hull.add(deckBase);
+
+// waterline color strip (paint)
+const waterlineStrip = new THREE.Mesh(
+  new THREE.BoxGeometry(shipLength-2, 2, shipWidth-2),
+  new THREE.MeshStandardMaterial({color:0xffffff});
+);
+waterlineStrip.position.y = shipHeight/2 + 1;
+hull.add(waterlineStrip);
+
+// bulbous bow (below waterline)
+const bulb = new THREE.Mesh(
+  new THREE.SphereGeometry(18,32,32,0,Math.PI*2,0,Math.PI/2),
+  new THREE.MeshStandardMaterial({color:0x8b4513});
+);
+bulb.position.set(-130, -5, 0); // below center
+hull.add(bulb);
+
+// stern shape (simplified)
+const stern = new THREE.Mesh(
+  new THREE.BoxGeometry(80, shipHeight, 40),
+  new THREE.MeshStandardMaterial({color:0x2a2a2a});
+);
+stern.position.set(110, shipHeight/2, 0);
+hull.add(stern);
+
+// superstructure (bridge block)
+const super = new THREE.Mesh(
+  new THREE.BoxGeometry(60, 30, 40),
+  new THREE.MeshStandardMaterial({color:0x3d3d3d});
+);
+super.position.set(0, 20, 0);
+hull.add(super);
+
+// funnel (cone)
+const funnel = new THREE.Mesh(
+  new THREE.ConeGeometry(15, 50, 32),
+  new THREE.MeshStandardMaterial({color:0x555555, metalness:0.6, roughness:0.5});
+);
+funnel.position.set(-20, 40, 0);
+funnel.rotation.x = Math.PI/2;
+hull.add(funnel);
+
+// radar mast (cylinder on top of super)
+const radar = new THREE.Mesh(
+  new THREE.CylinderGeometry(3,3,25,12),
+  new THREE.MeshStandardMaterial({color:0x999999});
+);
+radar.position.set(0, 45, 0);
+hull.add(radar);
+
+// bridge wings (small boxes left/right of super)
+const bwL = new THREE.Mesh(new THREE.BoxGeometry(20,12,10), new THREE.MeshStandardMaterial({color:0x3d3d3d}));
+bwL.position.set(-40, 15, 0);
+hull.add(bwL);
+const bwR = new THREE.Mesh(new THREE.BoxGeometry(20,12,10), new THREE.MeshStandardMaterial({color:0x3d3d3d}));
+bwR.position.set(40, 15, 0);
+hull.add(bwR);
+
+// lifeboats (instanced simple)
+const lifeboatProto = new THREE.Mesh(
+  new THREE.BoxGeometry(12,6,8),
+  new THREE.MeshStandardMaterial({color:0x333333});
+);
+// port side lifeboats
+for(let i=0;i<6;i++){
+  const idx = i*2;
+  const boat = lifeboatProto.clone();
+  boat.position.set(-100 + i*30, 8, -shipWidth/2 + 10);
+  boat.rotation.z = Math.PI/2;
+  hull.add(boat);
+}
+// starboard side
+for(let i=0;i<6;i++){
+  const boat = lifeboatProto.clone();
+  boat.position.set(-100 + i*30, 8, shipWidth/2 - 10);
+  boat.rotation.z = -Math.PI/2;
+  hull.add(boat);
+}
+
+// gangways (simple planks)
+const gangwayLen = 20;
+const gangway = new THREE.Mesh(
+  new THREE.BoxGeometry(gangwayLen, 3, 8),
+  new THREE.MeshStandardMaterial({color:0x8b4513});
+);
+gangway.position.set(-shipLength/2 - gangwayLen/2, 2, 0);
+gangway.rotation.z = Math.PI/2;
+hull.add(gangway);
+
+// bollards on quay (will be referenced later)
+const bollardGeo = new THREE.CylinderGeometry(2,2,8,12);
+const bollardMat = new THREE.MeshStandardMaterial({color:0x8b5a2b});
+const bollardLeft = new THREE.Mesh(bollardGeo, bollardMat);
+bollardLeft.position.set(-shipLength/2 - 30, 4, -shipWidth/2 + 20);
+scene.add(bollardLeft);
+const bollardRight = new THREE.Mesh(bollardGeo, bollardMat);
+bollardRight.position.set(-shipLength/2 - 30, 4, shipWidth/2 - 20);
+scene.add(bollardRight);
+
+// mooring lines (cylinders from ship to bollards)
+const lineMat = new THREE.MeshStandardMaterial({color:0x555555});
+const lineGeo = new THREE.CylinderGeometry(1,1,1,8,1);
+const lineLeft = new THREE.Mesh(lineGeo, lineMat);
+lineLeft.position.copy(bollardLeft.position);
+scene.add(lineLeft);
+const lineRight = new THREE.Mesh(lineGeo, lineMat);
+lineRight.position.copy(bollardRight.position);
+scene.add(lineRight);
+
+// passenger instanced figures (simple)
+const passengerProto = new THREE.Group();
+const body = new THREE.Mesh(new THREE.BoxGeometry(4,6,2), new THREE.MeshStandardMaterial({color:0x888888}));
+const head = new THREE.Mesh(new THREE.SphereGeometry(1.5,16,16), new THREE.MeshStandardMaterial({color:0xffd700}));
+head.position.y = 5;
+passengerProto.add(body);
+passengerProto.add(head);
+const passengerCount = 50;
+const passengerMesh = new THREE.InstancedMesh(new THREE.BufferGeometry(), new THREE.MeshStandardMaterial({color:0xffffff, transparent:true, opacity:0.9}), passengerCount);
+passengerMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+const dummy = new THREE.Object3D();
+for(let i=0;i<passengerCount;i++){
+  const angle = Math.random()*Math.PI*2;
+  const dist = 30 + Math.random()*50;
+  dummy.position.set(Math.cos(angle)*dist, 0, Math.sin(angle)*dist);
+  dummy.updateMatrix();
+  passengerMesh.setMatrixAt(i, dummy.matrix);
+}
+passengerMesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(passengerCount*3), false);
+scene.add(passengerPedestrian = passengerMesh);
+
+// seagulls (simple planes seagulls)
+const seagullGeo = new THREE.PlaneGeometry(4,4);
+const seagullMat = new THREE.MeshStandardMaterial({color:0xffffff, transparent:true, opacity:0.8, metalness:0, roughness:0.2});
+const seagulls = new THREE.InstancedMesh(seagullGeo, seagullMat, 20);
+seagulls.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+const seagullDummy = new THREE.Object3D();
+for(let i=0;i<20;i++){
+  const h = 50 + Math.random()*100;
+  const ang = Math.random()*Math.PI*2;
+  seagullDummy.position.set(Math.cos(ang)*h, 30 + Math.random()*20, Math.sin(ang)*h);
+  seagullDummy.updateMatrix();
+  seagulls.setMatrixAt(i, seagullDummy.matrix);
+}
+scene.add(seagulls);
+
+// time slider UI
+const timeInput = document.getElementById('time');
+const timeDisplay = document.getElementById('timeDisplay');
+timeInput.addEventListener('input', e=>{
+  timeOfDay = parseFloat(e.target.value);
+  timeDisplay.textContent = timeOfDay.toFixed(1)+':00';
+  updateLighting();
+});
+document.getElementById('uiToggle').addEventListener('click',()=>{
+  const ui = document.getElementById('ui');
+  ui.style.display = ui.style.display==='none'?'block':'none';
+});
+
+// departure / arrival animation state
+let animating = false;
+let startTime = 0;
+const anchorPos = new THREE.Vector3(0, shipHeight/2, 0); // initial ship position (center)
+// ship initial position offset
+hull.position.copy(anchorPos);
+
+// horn synthesis (Web Audio)
+let audioCtx = null;
+function initAudio(){
+  if(!audioCtx){
+    audioCtx = new (window.AudioContext||window.webkitAudioContext)();
+  }
+}
+document.body.addEventListener('click', initAudio);
+
+const depBtn = document.getElementById('departure');
+const arrBtn = document.getElementById('arrival');
+
+depBtn.addEventListener('click', ()=>{
+  if(animating) return;
+  animating = true;
+  initAudio();
+  // horn sound
+  const tone = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  tone.frequency.value = 200;
+  tone.type = 'sine';
+  tone.connect(gain).connect(audioCtx.destination);
+  gain.gain.setValueAtTime(0.3, audioCtx.currentTime);
+  tone.start();
+  setTimeout(()=>{tone.stop(); tone.disconnect();}, 1500);
+  // animate ship: move west, turn, retract lines, etc.
+  startTime = performance.now();
+});
+arrBtn.addEventListener('click', ()=>{
+  if(animating) return;
+  animating = true;
+  startTime = performance.now();
+});
+
+// animation loop
+const clock = new THREE.Clock();
+function animate(){
+  requestAnimationFrame(animate);
+  const dt = clock.getDelta();
+  const t = performance.now() - startTime;
+
+  // water time uniform
+  waterMat.uniforms.time.value = (waterMat.uniforms.time.value || 0) + dt*0.01;
+
+  // time of day update from slider already; also animate sun position
+  const hour = timeOfDay + (t/1000/60)*0.1; // slight drift
+  timeOfDay = hour % 24;
+  updateLighting();
+
+  // walk mode handling
+  if(walkMode){
+    // simple WASD movement in XZ plane
+    const speed = 10*dt;
+    if(keyState['KeyW']) camera.position.x -= speed;
+    if(keyState['KeyS']) camera.position.x += speed;
+    if(keyState['KeyA']) camera.position.z -= speed;
+    if(keyState['KeyD']) camera.position.z += speed;
+    // mouse look: yaw/pitch
+    // (PointerLockControls already handles; if not locked, we manually rotate)
+    // we'll just orbit a bit based on mouse movement captured earlier if needed
+  }
+
+  // departure/arrival ship animation
+  if(animating){
+    const elapsed = (performance.now() - startTime)/1000;
+    // simple westwards movement + rotation
+    const westDist = elapsed * 30; // 30 units per second
+    hull.position.x = anchorPos.x - westDist;
+    hull.rotation.y = THREE.MathUtils.lerp(0, Math.PI/2, Math.min(elapsed/5,1)); // turn gradually
+    // retract lines (scale down)
+    const scale = 1 - Math.min(elapsed/2,1)*0.8;
+    lineLeft.scale.z = scale;
+    lineRight.scale.z = scale;
+    // gangway retract (move inward)
+    gangway.position.x = -shipLength/2 - gangwayLen/2 + elapsed*10;
+    if(elapsed > 5){
+      // stop animation, ship "sails away"
+      animating = false;
+      depBtn.disabled = false;
+      arrBtn.disabled = true;
+    }
+  }
+
+  // seagulls flap (rotate slowly)
+  const sw = t*0.01;
+  for(let i=0;i<20;i++){
+    const m = seagulls.instanceMatrix.elements;
+    // we'll just rotate each instance's rotation (we can store rotation separately)
+  }
+
+  controls.update();
+  renderer.render(scene, camera);
+}
+animate();
+
+// handle window resize
+window.addEventListener('resize', ()=>{
+  const w = window.innerWidth, h = window.innerHeight;
+  camera.aspect = w/h; camera.updateProjectionMatrix();
+  renderer.setSize(w, h);
+});
+
+// initially disable departure button until user interaction (audio context ready)
+depBtn.disabled = true;
+</script>
+</body>
+</html>
