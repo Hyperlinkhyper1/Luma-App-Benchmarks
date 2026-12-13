@@ -1,0 +1,938 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Hyperdetailed Space Battle — Short Film</title>
+<style>
+  html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#000;font-family:system-ui,sans-serif}
+  canvas{display:block;position:absolute;top:0;left:0}
+  #ui{position:absolute;bottom:16px;left:50%;transform:translateX(-50%);display:flex;gap:12px;align-items:center;color:#eee;background:rgba(0,0,0,0.6);padding:8px 16px;border-radius:8px;opacity:0;transition:opacity .3s;pointer-events:none;z-index:10;white-space:nowrap}
+  #ui.visible{opacity:1;pointer-events:auto}
+  button{background:rgba(255,255,255,0.15);border:1px solid rgba(255,255,255,0.3);color:#fff;padding:6px 12px;border-radius:4px;cursor:pointer;font-size:13px}
+  button:hover{background:rgba(255,255,255,0.3)}
+  #timeline{width:360px;height:6px;-webkit-appearance:none;background:rgba(255,255,255,0.2);border-radius:3px;outline:none}
+  #timeline::-webkit-slider-thumb{-webkit-appearance:none;width:14px;height:14px;background:#fff;border-radius:50%;cursor:pointer;box-shadow:0 0 4px #000}
+  #markers{position:absolute;top:-18px;left:0;width:100%;height:18px;pointer-events:none}
+  .marker{position:absolute;top:0;bottom:0;width:2px;background:#ff6b6b;opacity:.8}
+  .marker::after{content:attr(data-name);position:absolute;top:-16px;left:-20px;white-space:nowrap;font-size:9px;color:#ff6b6b;transform:translateX(-50%);width:max-content}
+  #timeDisplay{min-width:85px;text-align:right;font-variant-numeric:tabular-nums;font-size:12px}
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="ui">
+  <button id="btnPlayPause">Pause</button>
+  <button id="btnRestart">Restart</button>
+  <div style="position:relative;flex:1;min-width:300px">
+    <input type="range" id="timeline" min="0" max="45" step="0.01" value="0">
+    <div id="markers"></div>
+  </div>
+  <span id="timeDisplay">0.00 / 45.00</span>
+  <button id="btnSound">Sound: Off</button>
+</div>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+import { BufferGeometryUtils } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/utils/BufferGeometryUtils.js';
+
+// ============ CONFIG ============
+const DURATION = 45; // seconds
+const ASPECT = 2.39;
+const SHIP_SCALE = 1; // 1 unit = 1 meter
+const FIGHTER_COUNT = 300; // total
+const GREEBLE_PER_MODULE = 120;
+
+// ============ GLOBAL STATE ============
+let width, height, viewport;
+let renderer, scene, camera, grainScene, grainCamera, grainMaterial, renderTarget;
+let currentTime = 0;
+let playing = true;
+let lastFrameTime = 0;
+let audioCtx, masterGain, soundEnabled = false;
+
+// Ships & objects
+let shipA, shipB, shipAModules = [], shipBModules = [];
+let fightersMeshA, fightersMeshB, fighterData = [];
+let planetMesh, starLight, ambientLight;
+let explosions = [];
+let destructionActive = false, destructionStart = 0;
+
+// Shots definition
+const shots = [
+  { start: 0,   end: 5,   name: 'Establishing' },
+  { start: 5,   end: 10,  name: 'LaunchCloseup' },
+  { start: 10,  end: 17,  name: 'TrackingB' },
+  { start: 17,  end: 22,  name: 'FighterPOV' },
+  { start: 22,  end: 27,  name: 'Broadsides' },
+  { start: 27,  end: 31,  name: 'SlowmoHit' },
+  { start: 31,  end: 36,  name: 'Destruction' },
+  { start: 36,  end: 41,  name: 'Resolution' },
+  { start: 41,  end: 45,  name: 'TitleCard' }
+];
+
+// ============ UTILITIES ============
+function hash21(p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
+function hash33(p){ const p3 = fract(vec3(p.x,p.y,p.z)*vec3(1.0,1.0,1.0)+vec3(0.0,0.0,0.0)); p3.x += dot(p3, p3.yzx+19.19); return fract(vec3((p3.x+p3.y)*p3.z, (p3.x+p3.z)*p3.y, (p3.y+p3.z)*p3.x)); }
+// GLSL-style functions for JS
+function jsHash21(x,y){ const s = Math.sin(x*127.1 + y*311.7)*43758.5453; return s - Math.floor(s); }
+function jsHash33(x,y,z){ let n = Math.sin(x*1.0 + y*1.0 + z*1.0)*43758.5453; return n - Math.floor(n); }
+function lerp(a,b,t){ return a + (b-a)*t; }
+function smoothstep(e0,e1,x){ const t = Math.max(0,Math.min(1,(x-e0)/(e1-e0))); return t*t*(3-2*t); }
+function clamp(v,min,max){ return Math.max(min,Math.min(max,v)); }
+
+// ============ RENDERER & CANVAS ============
+const canvas = document.getElementById('canvas');
+renderer = new THREE.WebGLRenderer({ canvas, antialias:true, alpha:false, powerPreference:'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.1;
+
+// ============ SCENE ============
+scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+
+// ============ CAMERA ============
+camera = new THREE.PerspectiveCamera(50, ASPECT, 0.1, 500000);
+camera.position.set(0,0,1);
+
+// ============ LIGHTING ============
+// Star (directional)
+starLight = new THREE.DirectionalLight(0xffffee, 2.5);
+starLight.position.set(100000, 50000, 20000);
+starLight.target.position.set(0,0,0);
+scene.add(starLight);
+scene.add(starLight.target);
+
+// Fill light
+ambientLight = new THREE.AmbientLight(0x223344, 0.6);
+scene.add(ambientLight);
+
+// Engine lights will be added to ships
+
+// ============ PLANET ============
+function createPlanet(){
+  const radius = 20000;
+  const geom = new THREE.SphereGeometry(radius, 128, 128);
+  // Procedural texture for planet surface
+  const texSize = 1024;
+  const canvas = document.createElement('canvas'); canvas.width=texSize; canvas.height=texSize/2;
+  const ctx = canvas.getContext('2d');
+  // Base color
+  const base = ctx.createLinearGradient(0,0,texSize,0);
+  base.addColorStop(0,'#1a2a3a'); base.addColorStop(0.5,'#2a3a4a'); base.addColorStop(1,'#1a2a3a');
+  ctx.fillStyle = base; ctx.fillRect(0,0,texSize,texSize/2);
+  // Clouds/noise
+  for(let i=0;i<20000;i++){
+    const x = Math.random()*texSize, y = Math.random()*texSize/2;
+    const r = Math.random()*3+1;
+    ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2);
+    ctx.fillStyle = `rgba(255,255,255,${Math.random()*0.05+0.01})`; ctx.fill();
+  }
+  // Terminator shadow will be done via lighting
+  const tex = new THREE.CanvasTexture(canvas); tex.colorSpace = THREE.SRGBColorSpace;
+  const mat = new THREE.MeshStandardMaterial({ map:tex, roughness:0.9, metalness:0.1 });
+  const mesh = new THREE.Mesh(geom, mat);
+  mesh.position.set(60000, -10000, -30000);
+  mesh.rotation.x = -0.2;
+  // Atmosphere glow
+  const atmGeom = new THREE.SphereGeometry(radius*1.04, 64, 64);
+  const atmMat = new THREE.MeshBasicMaterial({ color:0x4488ff, transparent:true, opacity:0.08, side:THREE.BackSide, depthWrite:false });
+  const atm = new THREE.Mesh(atmGeom, atmMat);
+  mesh.add(atm);
+  return mesh;
+}
+planetMesh = createPlanet();
+scene.add(planetMesh);
+
+// ============ HULL TEXTURE GENERATOR ============
+function createHullTexture(width=1024, height=1024, baseColor='#556677', panelColor='#334455', accentColor='#778899'){
+  const canvas = document.createElement('canvas'); canvas.width=width; canvas.height=height;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = baseColor; ctx.fillRect(0,0,width,height);
+  // Panel grid
+  ctx.strokeStyle = panelColor; ctx.lineWidth = 1;
+  const panelW = width/40, panelH = height/40;
+  for(let x=0;x<width;x+=panelW){
+    ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,height); ctx.stroke();
+  }
+  for(let y=0;y<height;y+=panelH){
+    ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(width,y); ctx.stroke();
+  }
+  // Scorch marks / dirt
+  for(let i=0;i<800;i++){
+    const x = Math.random()*width, y = Math.random()*height;
+    const r = Math.random()*30+5;
+    const grad = ctx.createRadialGradient(x,y,0,x,y,r);
+    grad.addColorStop(0, 'rgba(20,20,20,0.15)'); grad.addColorStop(1, 'rgba(20,20,20,0)');
+    ctx.fillStyle = grad; ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.fill();
+  }
+  // Accent lines
+  ctx.strokeStyle = accentColor; ctx.lineWidth = 0.5;
+  for(let i=0;i<200;i++){
+    const x = Math.random()*width, y = Math.random()*height;
+    const len = Math.random()*100+20;
+    const angle = Math.random()*Math.PI*2;
+    ctx.beginPath(); ctx.moveTo(x,y); ctx.lineTo(x+Math.cos(angle)*len, y+Math.sin(angle)*len); ctx.stroke();
+  }
+  const tex = new THREE.CanvasTexture(canvas); tex.colorSpace = THREE.SRGBColorSpace; tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  return tex;
+}
+
+// ============ MEGA SHIP MODULES ============
+function createModule(name, size, baseColor, panelColor, accentColor){
+  const group = new THREE.Group();
+  group.name = name;
+  // Base geometry (box)
+  const geom = new THREE.BoxGeometry(size.x, size.y, size.z);
+  // UV scaling for panel lines
+  const uvAttr = geom.attributes.uv;
+  for(let i=0;i<uvAttr.count;i++){
+    uvAttr.setXY(i, uvAttr.getX(i)*40, uvAttr.getY(i)*40);
+  }
+  const tex = createHullTexture(1024,1024, baseColor, panelColor, accentColor);
+  const mat = new THREE.MeshStandardMaterial({ map:tex, roughness:0.7, metalness:0.4 });
+  const mesh = new THREE.Mesh(geom, mat);
+  mesh.castShadow = true; mesh.receiveShadow = true;
+  group.add(mesh);
+  // Greebles as InstancedMesh
+  const greebleGeom = new THREE.BoxGeometry(1,1,1); // will be scaled per instance
+  const greebleMat = new THREE.MeshStandardMaterial({ color:0x445566, roughness:0.6, metalness:0.5 });
+  const greebleMesh = new THREE.InstancedMesh(greebleGeom, greebleMat, GREEBLE_PER_MODULE);
+  greebleMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  greebleMesh.castShadow = true; greebleMesh.receiveShadow = true;
+  // Distribute greebles on surface of the box
+  const dummy = new THREE.Object3D();
+  const half = new THREE.Vector3(size.x/2, size.y/2, size.z/2);
+  for(let i=0;i<GREEBLE_PER_MODULE;i++){
+    // Pick a face
+    const face = Math.floor(Math.random()*6);
+    let x,y,z, rx=0,ry=0,rz=0;
+    const scale = new THREE.Vector3(
+      5 + Math.random()*15,
+      3 + Math.random()*10,
+      5 + Math.random()*15
+    );
+    switch(face){
+      case 0: x = -half.x; y = (Math.random()-0.5)*size.y; z = (Math.random()-0.5)*size.z; ry = -Math.PI/2; break;
+      case 1: x = half.x; y = (Math.random()-0.5)*size.y; z = (Math.random()-0.5)*size.z; ry = Math.PI/2; break;
+      case 2: x = (Math.random()-0.5)*size.x; y = -half.y; z = (Math.random()-0.5)*size.z; rx = Math.PI/2; break;
+      case 3: x = (Math.random()-0.5)*size.x; y = half.y; z = (Math.random()-0.5)*size.z; rx = -Math.PI/2; break;
+      case 4: x = (Math.random()-0.5)*size.x; y = (Math.random()-0.5)*size.y; z = -half.z; break;
+      case 5: x = (Math.random()-0.5)*size.x; y = (Math.random()-0.5)*size.y; z = half.z; rz = Math.PI; break;
+    }
+    // Offset slightly outward
+    const offset = scale.clone().multiplyScalar(0.5).applyEuler(new THREE.Euler(rx,ry,rz));
+    dummy.position.set(x+offset.x, y+offset.y, z+offset.z);
+    dummy.rotation.set(rx,ry,rz);
+    dummy.scale.copy(scale);
+    dummy.updateMatrix();
+    greebleMesh.setMatrixAt(i, dummy.matrix);
+  }
+  greebleMesh.instanceMatrix.needsUpdate = true;
+  group.add(greebleMesh);
+  // Engine lights (if rear module)
+  if(name.includes('Engine')){
+    const lightGeom = new THREE.SphereGeometry(50,16,16);
+    const lightMat = new THREE.MeshBasicMaterial({ color:0xffaa44, transparent:true, opacity:0.8 });
+    for(let i=0;i<3;i++){
+      const lightMesh = new THREE.Mesh(lightGeom, lightMat);
+      lightMesh.position.set(0, (i-1)*80, -size.z/2 - 30);
+      group.add(lightMesh);
+      const pl = new THREE.PointLight(0xffaa44, 2, 2000);
+      pl.position.copy(lightMesh.position);
+      group.add(pl);
+    }
+  }
+  return group;
+}
+
+function buildShipA(){
+  const ship = new THREE.Group();
+  ship.name = 'Aegis';
+  // Modules: Fore, Mid, Aft, Engine, Bridge
+  const modules = [
+    { name:'Fore', size:new THREE.Vector3(800,400,600), pos:new THREE.Vector3(0,0,1100), col:'#667788', pan:'#445566', acc:'#8899aa' },
+    { name:'Mid', size:new THREE.Vector3(1000,350,800), pos:new THREE.Vector3(0,0,100), col:'#556677', pan:'#334455', acc:'#778899' },
+    { name:'Aft', size:new THREE.Vector3(900,400,700), pos:new THREE.Vector3(0,0,-900), col:'#556677', pan:'#334455', acc:'#778899' },
+    { name:'Engine', size:new THREE.Vector3(600,500,500), pos:new THREE.Vector3(0,-100,-1900), col:'#334455', pan:'#223344', acc:'#556677' },
+    { name:'Bridge', size:new THREE.Vector3(300,200,200), pos:new THREE.Vector3(0,350,1300), col:'#445566', pan:'#223344', acc:'#667788' }
+  ];
+  modules.forEach(m=>{
+    const mod = createModule(m.name, m.size, m.col, m.pan, m.acc);
+    mod.position.copy(m.pos);
+    ship.add(mod);
+    shipAModules.push(mod);
+  });
+  // Hangar bay openings (glow)
+  const hangarGeom = new THREE.PlaneGeometry(400,200);
+  const hangarMat = new THREE.MeshBasicMaterial({ color:0x00ff88, transparent:true, opacity:0.3, side:THREE.DoubleSide, depthWrite:false });
+  const hangar = new THREE.Mesh(hangarGeom, hangarMat);
+  hangar.position.set(0,-150,800); hangar.rotation.x = -Math.PI/2;
+  ship.add(hangar);
+  return ship;
+}
+
+function buildShipB(){
+  const ship = new THREE.Group();
+  ship.name = 'Voidborn';
+  // Organic tapered cylinder sections
+  const sections = [
+    { name:'Fore', radTop:200, radBot:350, height:1000, pos:new THREE.Vector3(0,0,1100), col:'#223344', pan:'#112233', acc:'#335577' },
+    { name:'Mid1', radTop:350, radBot:400, height:800, pos:new THREE.Vector3(0,0,200), col:'#223344', pan:'#112233', acc:'#335577' },
+    { name:'Mid2', radTop:400, radBot:380, height:800, pos:new THREE.Vector3(0,0,-600), col:'#223344', pan:'#112233', acc:'#335577' },
+    { name:'Aft', radTop:380, radBot:300, height:1000, pos:new THREE.Vector3(0,0,-1400), col:'#223344', pan:'#112233', acc:'#335577' },
+    { name:'Engine', radTop:300, radBot:250, height:600, pos:new THREE.Vector3(0,0,-2100), col:'#112233', pan:'#001122', acc:'#224466' }
+  ];
+  sections.forEach(s=>{
+    // Create a cylinder geometry for the section
+    const geom = new THREE.CylinderGeometry(s.radTop, s.radBot, s.height, 24, 1, true);
+    // Scale UV for panel lines
+    const uv = geom.attributes.uv;
+    for(let i=0;i<uv.count;i++){
+      uv.setXY(i, uv.getX(i)*30, uv.getY(i)*30);
+    }
+    const tex = createHullTexture(1024,1024, s.col, s.pan, s.acc);
+    const mat = new THREE.MeshStandardMaterial({ map:tex, roughness:0.6, metalness:0.5 });
+    const mesh = new THREE.Mesh(geom, mat);
+    mesh.castShadow = true; mesh.receiveShadow = true;
+    mesh.position.copy(s.pos);
+    ship.add(mesh);
+    shipBModules.push(mesh);
+    // Greebles on cylinder surface (instanced)
+    const greebleGeom = new THREE.BoxGeometry(1,1,1);
+    const greebleMat = new THREE.MeshStandardMaterial({ color:0x223344, roughness:0.5, metalness:0.6 });
+    const greebleMesh = new THREE.InstancedMesh(greebleGeom, greebleMat, GREEBLE_PER_MODULE);
+    greebleMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    greebleMesh.castShadow = true; greebleMesh.receiveShadow = true;
+    const dummy = new THREE.Object3D();
+    for(let i=0;i<GREEBLE_PER_MODULE;i++){
+      const h = (Math.random()-0.5)*s.height;
+      const angle = Math.random()*Math.PI*2;
+      const rad = lerp(s.radBot, s.radTop, (h+s.height/2)/s.height) + 5 + Math.random()*10;
+      const x = Math.cos(angle)*rad;
+      const z = Math.sin(angle)*rad;
+      const y = h;
+      // Normal pointing outward
+      const nx = Math.cos(angle), nz = Math.sin(angle);
+      const rotY = Math.atan2(nz, nx) + Math.PI/2;
+      const scale = new THREE.Vector3(6+Math.random()*12, 4+Math.random()*8, 6+Math.random()*12);
+      dummy.position.set(x, y, z);
+      dummy.rotation.set(0, rotY, 0);
+      dummy.scale.copy(scale);
+      dummy.updateMatrix();
+      greebleMesh.setMatrixAt(i, dummy.matrix);
+    }
+    greebleMesh.instanceMatrix.needsUpdate = true;
+    mesh.add(greebleMesh);
+    // Engine glow on last section
+    if(s.name==='Engine'){
+      for(let i=0;i<6;i++){
+        const angle = i*Math.PI/3;
+        const gl = new THREE.PointLight(0x44ffaa, 1.5, 1500);
+        gl.position.set(Math.cos(angle)*200, 0, s.pos.z - s.height/2 - 50);
+        ship.add(gl);
+        const glowGeom = new THREE.SphereGeometry(40,16,16);
+        const glowMat = new THREE.MeshBasicMaterial({ color:0x44ffaa, transparent:true, opacity:0.6 });
+        const glow = new THREE.Mesh(glowGeom, glowMat);
+        glow.position.copy(gl.position);
+        ship.add(glow);
+      }
+    }
+  });
+  // Hangar
+  const hangarGeom = new THREE.RingGeometry(100,180,32);
+  const hangarMat = new THREE.MeshBasicMaterial({ color:0x44ffaa, transparent:true, opacity:0.2, side:THREE.DoubleSide, depthWrite:false });
+  const hangar = new THREE.Mesh(hangarGeom, hangarMat);
+  hangar.position.set(0,0,1500); hangar.rotation.x = -Math.PI/2;
+  ship.add(hangar);
+  return ship;
+}
+
+// ============ FIGHTERS ============
+function createFighterGeometry(faction){
+  // Faction A: Arrowhead (triangular)
+  // Faction B: Diamond (two triangles)
+  const geom = new THREE.BufferGeometry();
+  if(faction===0){
+    const positions = new Float32Array([
+      0,0,30,   -12,0,-15,   12,0,-15,   // top
+      0,4,0,    -12,0,-15,   12,0,-15,   // upper side
+      0,-4,0,   12,0,-15,    -12,0,-15   // lower side
+    ]);
+    geom.setAttribute('position', new THREE.BufferAttribute(positions,3));
+  }else{
+    const positions = new Float32Array([
+      0,0,25,   -10,0,0,   10,0,0,   // front top
+      0,0,-25,  -10,0,0,   10,0,0,   // rear top
+      0,0,25,   0,8,0,     0,-8,0,   // front sides
+      0,0,-25,  0,8,0,     0,-8,0    // rear sides
+    ]);
+    geom.setAttribute('position', new THREE.BufferAttribute(positions,3));
+  }
+  geom.computeVertexNormals();
+  return geom;
+}
+
+function initFighters(){
+  const geomA = createFighterGeometry(0);
+  const geomB = createFighterGeometry(1);
+  const matA = new THREE.MeshStandardMaterial({ color:0x88aacc, roughness:0.4, metalness:0.6 });
+  const matB = new THREE.MeshStandardMaterial({ color:0xcc8844, roughness:0.4, metalness:0.6 });
+  fightersMeshA = new THREE.InstancedMesh(geomA, matA, FIGHTER_COUNT/2);
+  fightersMeshB = new THREE.InstancedMesh(geomB, matB, FIGHTER_COUNT/2);
+  fightersMeshA.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  fightersMeshB.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  fightersMeshA.castShadow = true; fightersMeshB.castShadow = true;
+  scene.add(fightersMeshA); scene.add(fightersMeshB);
+  // Initialize fighter data
+  for(let i=0;i<FIGHTER_COUNT/2;i++){
+    fighterData.push({ faction:0, id:i, home:0, phase:0, orbitAngle:Math.random()*Math.PI*2, orbitRadius:800+Math.random()*1200, orbitHeight:(Math.random()-0.5)*600, speed:0.5+Math.random()*0.5, targetOffset:new THREE.Vector3() });
+  }
+  for(let i=0;i<FIGHTER_COUNT/2;i++){
+    fighterData.push({ faction:1, id:i, home:1, phase:0, orbitAngle:Math.random()*Math.PI*2, orbitRadius:800+Math.random()*1200, orbitHeight:(Math.random()-0.5)*600, speed:0.5+Math.random()*0.5, targetOffset:new THREE.Vector3() });
+  }
+  const dummy = new THREE.Object3D();
+  // Set initial matrices (will be updated in updateFighters)
+  for(let i=0;i<FIGHTER_COUNT;i++){
+    dummy.position.set(0,0,0); dummy.rotation.set(0,0,0); dummy.scale.set(1,1,1); dummy.updateMatrix();
+    if(i<FIGHTER_COUNT/2) fightersMeshA.setMatrixAt(i, dummy.matrix);
+    else fightersMeshB.setMatrixAt(i-FIGHTER_COUNT/2, dummy.matrix);
+  }
+  fightersMeshA.instanceMatrix.needsUpdate = true;
+  fightersMeshB.instanceMatrix.needsUpdate = true;
+}
+
+// ============ EXPLOSIONS ============
+function createExplosionTexture(){
+  const size = 64;
+  const canvas = document.createElement('canvas'); canvas.width=size; canvas.height=size;
+  const ctx = canvas.getContext('2d');
+  const grad = ctx.createRadialGradient(size/2,size/2,0,size/2,size/2,size/2);
+  grad.addColorStop(0,'rgba(255,255,255,1)'); grad.addColorStop(0.2,'rgba(255,200,50,0.8)'); grad.addColorStop(0.5,'rgba(255,100,0,0.4)'); grad.addColorStop(1,'rgba(255,50,0,0)');
+  ctx.fillStyle = grad; ctx.fillRect(0,0,size,size);
+  return new THREE.CanvasTexture(canvas);
+}
+const explosionTex = createExplosionTexture();
+
+function spawnExplosion(position, scale=1, duration=1.5){
+  const geom = new THREE.BufferGeometry();
+  const count = 200;
+  const positions = new Float32Array(count*3);
+  const sizes = new Float32Array(count);
+  const colors = new Float32Array(count*3);
+  const velocities = [];
+  for(let i=0;i<count;i++){
+    const dir = new THREE.Vector3(
+      (Math.random()-0.5)*2,
+      (Math.random()-0.5)*2,
+      (Math.random()-0.5)*2
+    ).normalize();
+    const speed = 50 + Math.random()*200;
+    velocities.push(dir.multiplyScalar(speed));
+    positions[i*3]=0; positions[i*3+1]=0; positions[i*3+2]=0;
+    sizes[i] = 5 + Math.random()*20;
+    colors[i*3] = 1; colors[i*3+1] = 0.8; colors[i*3+2] = 0.3;
+  }
+  geom.setAttribute('position', new THREE.BufferAttribute(positions,3));
+  geom.setAttribute('size', new THREE.BufferAttribute(sizes,1));
+  geom.setAttribute('color', new THREE.BufferAttribute(colors,3));
+  const mat = new THREE.PointsMaterial({ size:1, map:explosionTex, transparent:true, vertexColors:true, depthWrite:false, blending:THREE.AdditiveBlending, sizeAttenuation:true });
+  const points = new THREE.Points(geom, mat);
+  points.userData = { velocities, life:0, duration, scale, basePos:position.clone() };
+  scene.add(points);
+  explosions.push(points);
+  // Flash
+  const flashGeom = new THREE.SphereGeometry(scale*200,16,16);
+  const flashMat = new THREE.MeshBasicMaterial({ color:0xffffee, transparent:true, opacity:1, depthWrite:false, blending:THREE.AdditiveBlending });
+  const flash = new THREE.Mesh(flashGeom, flashMat);
+  flash.position.copy(position);
+  flash.userData = { life:0, duration:0.3, scale:scale*200 };
+  scene.add(flash);
+  explosions.push(flash);
+}
+
+function updateExplosions(dt){
+  for(let i=explosions.length-1;i>=0;i--){
+    const exp = explosions[i];
+    exp.userData.life += dt;
+    const prog = exp.userData.life / exp.userData.duration;
+    if(prog >= 1){
+      scene.remove(exp);
+      exp.geometry.dispose(); exp.material.dispose();
+      explosions.splice(i,1);
+      continue;
+    }
+    if(exp.isPoints){
+      const posAttr = exp.geometry.attributes.position;
+      const vel = exp.userData.velocities;
+      for(let j=0;j<vel.length;j++){
+        const v = vel[j];
+        posAttr.setXYZ(j,
+          exp.userData.basePos.x + v.x*exp.userData.life,
+          exp.userData.basePos.y + v.y*exp.userData.life,
+          exp.userData.basePos.z + v.z*exp.userData.life
+        );
+      }
+      posAttr.needsUpdate = true;
+      exp.material.opacity = 1 - prog;
+      exp.material.size = exp.userData.scale * (1 + prog*5);
+    }else if(exp.isMesh){
+      exp.material.opacity = (1 - prog) * 0.8;
+      exp.scale.setScalar(1 + prog*3);
+    }
+  }
+}
+
+// ============ SHIP ANIMATION ============
+let shipAPos = new THREE.Vector3(-25000, 0, 0);
+let shipBPos = new THREE.Vector3(25000, 0, 0);
+let shipAVel = new THREE.Vector3(30, 0, 0); // moving toward each other
+let shipBVel = new THREE.Vector3(-30, 0, 0);
+
+function updateShips(dt, time){
+  // Slow approach
+  if(time < 30){
+    shipAPos.addScaledVector(shipAVel, dt);
+    shipBPos.addScaledVector(shipBVel, dt);
+  }
+  shipA.position.copy(shipAPos);
+  shipB.position.copy(shipBPos);
+  // Engine flicker
+  shipAModules.forEach(m=>{ m.children.forEach(c=>{ if(c.isPointLight) c.intensity = 2 + Math.sin(time*10 + m.position.x)*0.3; }); });
+  shipBModules.forEach(m=>{ m.children.forEach(c=>{ if(c.isPointLight) c.intensity = 1.5 + Math.sin(time*8 + m.position.x)*0.2; }); });
+}
+
+// ============ FIGHTER ANIMATION ============
+const dummyF = new THREE.Object3D();
+function updateFighters(time){
+  // Phases:
+  // 0-10: orbit home ship
+  // 10-25: attack runs
+  // 25-35: dogfight near capital ships
+  // 35+: regroup
+  const shipAPos = shipA.position;
+  const shipBPos = shipB.position;
+  for(let i=0;i<fighterData.length;i++){
+    const fd = fighterData[i];
+    const mesh = fd.faction===0 ? fightersMeshA : fightersMeshB;
+    const idx = fd.faction===0 ? fd.id : fd.id;
+    let pos, rot;
+    if(time < 10){
+      // Orbit home
+      const homePos = fd.home===0 ? shipAPos : shipBPos;
+      fd.orbitAngle += fd.speed * 0.01;
+      const radius = fd.orbitRadius;
+      pos = new THREE.Vector3(
+        homePos.x + Math.cos(fd.orbitAngle)*radius,
+        homePos.y + fd.orbitHeight + Math.sin(fd.orbitAngle*0.7)*200,
+        homePos.z + Math.sin(fd.orbitAngle)*radius
+      );
+      // Look roughly forward along orbit
+      const nextAngle = fd.orbitAngle + 0.01;
+      const nextPos = new THREE.Vector3(
+        homePos.x + Math.cos(nextAngle)*radius,
+        homePos.y + fd.orbitHeight + Math.sin(nextAngle*0.7)*200,
+        homePos.z + Math.sin(nextAngle)*radius
+      );
+      rot = new THREE.Vector3().subVectors(nextPos, pos).normalize();
+    }else if(time < 25){
+      // Attack runs: move toward enemy ship, then break
+      const homePos = fd.home===0 ? shipAPos : shipBPos;
+      const enemyPos = fd.home===0 ? shipBPos : shipAPos;
+      const prog = (time-10)/15;
+      // Approach
+      pos = new THREE.Vector3().lerpVectors(homePos, enemyPos, Math.min(1, prog*1.2));
+      // Add some noise
+      pos.x += Math.sin(time*fd.speed + fd.id)*300;
+      pos.y += Math.cos(time*fd.speed*0.7 + fd.id)*200;
+      pos.z += Math.sin(time*fd.speed*1.3 + fd.id)*300;
+      // Look at enemy
+      rot = new THREE.Vector3().subVectors(enemyPos, pos).normalize();
+    }else if(time < 35){
+      // Dogfight near capital ships
+      const center = fd.home===0 ? shipAPos : shipBPos;
+      const t = time*0.5 + fd.id;
+      pos = new THREE.Vector3(
+        center.x + Math.sin(t)*1500,
+        center.y + Math.cos(t*0.8)*800,
+        center.z + Math.cos(t*1.2)*1500
+      );
+      rot = new THREE.Vector3(Math.cos(t), 0, Math.sin(t));
+    }else{
+      // Regroup behind surviving capital ship
+      const survivor = destructionActive ? shipB : (shipA.position.x < shipB.position.x ? shipA : shipB);
+      const t = time*0.3 + fd.id;
+      pos = new THREE.Vector3(
+        survivor.x + Math.cos(t)*3000,
+        survivor.y + Math.sin(t*0.5)*1000,
+        survivor.z + Math.sin(t)*3000
+      );
+      rot = new THREE.Vector3().subVectors(survivor.position, pos).normalize();
+    }
+    // Build matrix
+    dummyF.position.copy(pos);
+    dummyF.lookAt(pos.clone().add(rot));
+    dummyF.scale.set(1,1,1);
+    dummyF.updateMatrix();
+    mesh.setMatrixAt(idx, dummyF.matrix);
+  }
+  fightersMeshA.instanceMatrix.needsUpdate = true;
+  fightersMeshB.instanceMatrix.needsUpdate = true;
+}
+
+// ============ DESTRUCTION SEQUENCE ============
+function triggerDestruction(){
+  if(destructionActive) return;
+  destructionActive = true;
+  destructionStart = currentTime;
+  // Detach modules of shipA and give them physics
+  shipAModules.forEach((mod, i)=>{
+    // Remove from shipA group, add to scene directly
+    shipA.remove(mod);
+    scene.add(mod);
+    // Initial velocity: outward from center + some spin
+    const dir = new THREE.Vector3().subVectors(mod.position, shipA.position).normalize();
+    mod.userData.vel = dir.clone().multiplyScalar(5 + Math.random()*10);
+    mod.userData.vel.add(new THREE.Vector3((Math.random()-0.5)*5, (Math.random()-0.5)*5, (Math.random()-0.5)*5));
+    mod.userData.angVel = new THREE.Vector3((Math.random()-0.5)*0.02, (Math.random()-0.5)*0.02, (Math.random()-0.5)*0.02);
+    mod.userData.gravity = new THREE.Vector3(0, -0.5, 0); // planet gravity simplified
+  });
+  // Spawn big explosions
+  for(let i=0;i<5;i++){
+    setTimeout(()=>{
+      if(currentTime < DURATION) spawnExplosion(
+        new THREE.Vector3(shipA.position.x + (Math.random()-0.5)*1000, shipA.position.y + (Math.random()-0.5)*500, shipA.position.z + (Math.random()-0.5)*1000),
+        2, 3
+      );
+    }, i*200);
+  }
+}
+
+function updateDestruction(dt){
+  if(!destructionActive) return;
+  shipAModules.forEach(mod=>{
+    // Apply gravity toward planet (simplified: planet at (60000, -10000, -30000))
+    const toPlanet = new THREE.Vector3().subVectors(planetMesh.position, mod.position).normalize();
+    mod.userData.vel.addScaledVector(toPlanet, 0.1 * dt);
+    mod.position.addScaledVector(mod.userData.vel, dt);
+    mod.rotation.x += mod.userData.angVel.x * dt;
+    mod.rotation.y += mod.userData.angVel.y * dt;
+    mod.rotation.z += mod.userData.angVel.z * dt;
+    // Fade out after a while
+    if(currentTime - destructionStart > 10){
+      mod.traverse(obj=>{ if(obj.isMesh) obj.material.opacity = Math.max(0, 1 - (currentTime - destructionStart - 10)/5); obj.material.transparent = true; obj.material.depthWrite = false; });
+    }
+  });
+}
+
+// ============ CAMERA SHOTS ============
+function getCameraState(time){
+  let shot = shots.find(s => time >= s.start && time < s.end);
+  if(!shot) shot = shots[shots.length-1];
+  const local = (time - shot.start) / (shot.end - shot.start);
+  const s = smoothstep(0,1,local);
+  let pos, target, fov = 50;
+  const shipA = shipA.position, shipB = shipB.position;
+  switch(shot.name){
+    case 'Establishing':
+      // Wide shot from above, showing both ships and planet
+      pos = new THREE.Vector3(lerp(-30000, -20000, s), lerp(15000, 10000, s), lerp(20000, 15000, s));
+      target = new THREE.Vector3(lerp(-5000, 0, s), 0, 0);
+      fov = lerp(60, 45, s);
+      break;
+    case 'LaunchCloseup':
+      // Close to ship A hangar, fighters launching
+      pos = new THREE.Vector3(shipA.x - 800, shipA.y + 200, shipA.z + 1200);
+      target = new THREE.Vector3(shipA.x, shipA.y, shipA.z + 800);
+      // slight handheld shake
+      pos.x += Math.sin(time*30)*2; pos.y += Math.cos(time*25)*1.5;
+      fov = 40;
+      break;
+    case 'TrackingB':
+      // Tracking shot along ship B's port side
+      const trackProg = s;
+      pos = new THREE.Vector3(
+        shipB.x + Math.cos(trackProg*Math.PI*0.5)*3000,
+        shipB.y + 500 + trackProg*500,
+        shipB.z - 1000 + trackProg*2000
+      );
+      target = new THREE.Vector3(shipB.x, shipB.y, shipB.z);
+      fov = 35;
+      break;
+    case 'FighterPOV':
+      // POV from a faction A fighter (pick first fighter)
+      const fd = fighterData[0];
+      const mesh = fightersMeshA;
+      const mat = new THREE.Matrix4();
+      mesh.getMatrixAt(0, mat);
+      pos = new THREE.Vector3().setFromMatrixPosition(mat);
+      const forward = new THREE.Vector3(0,0,-1).applyMatrix4(mat);
+      target = pos.clone().add(forward);
+      // Add slight head movement
+      pos.x += Math.sin(time*5)*0.5; pos.y += Math.cos(time*3)*0.3;
+      fov = 55;
+      break;
+    case 'Broadsides':
+      // Medium shot between ships, showing broadside fire
+      pos = new THREE.Vector3(0, 2000, 5000);
+      target = new THREE.Vector3(0,0,0);
+      fov = 45;
+      break;
+    case 'SlowmoHit':
+      // Slow motion: camera pushes in on ship A reactor hit
+      pos = new THREE.Vector3(shipA.x - 500, shipA.y + 100, shipA.z - 1500);
+      target = new THREE.Vector3(shipA.x, shipA.y, shipA.z - 1000);
+      fov = lerp(40, 20, s);
+      break;
+    case 'Destruction':
+      // Wide low angle watching ship A break apart and fall
+      pos = new THREE.Vector3(shipA.x - 15000, 2000, shipA.z + 5000);
+      target = shipA.position.clone();
+      fov = 40;
+      break;
+    case 'Resolution':
+      // Ship B victorious, fighters regroup, pull back
+      pos = new THREE.Vector3(shipB.x + 10000, 5000, shipB.z + 10000);
+      target = shipB.position.clone();
+      fov = 50;
+      break;
+    case 'TitleCard':
+      // Hold on final composition
+      pos = new THREE.Vector3(shipB.x + 12000, 6000, shipB.z + 12000);
+      target = shipB.position.clone();
+      fov = 55;
+      break;
+  }
+  return { position:pos, target, fov };
+}
+
+function updateCamera(time){
+  const state = getCameraState(time);
+  camera.position.copy(state.position);
+  camera.lookAt(state.target);
+  camera.fov = state.fov;
+  camera.updateProjectionMatrix();
+}
+
+// ============ POST PROCESS: FILM GRAIN ============
+function initPost(){
+  // Render target for main scene (letterbox size)
+  renderTarget = new THREE.WebGLRenderTarget(1,1, { minFilter:THREE.LinearFilter, magFilter:THREE.LinearFilter, type:THREE.HalfFloatType });
+  // Grain pass
+  const grainVertex = `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`;
+  const grainFragment = `
+    uniform sampler2D tDiffuse; uniform float time; uniform float intensity;
+    varying vec2 vUv;
+    float hash(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
+    void main(){
+      vec4 color = texture2D(tDiffuse, vUv);
+      float grain = (hash(vUv*100.0 + time) - 0.5) * intensity;
+      gl_FragColor = vec4(color.rgb + grain, color.a);
+    }
+  `;
+  grainMaterial = new THREE.ShaderMaterial({
+    uniforms: { tDiffuse:{value:null}, time:{value:0}, intensity:{value:0.015} },
+    vertexShader: grainVertex, fragmentShader: grainFragment, depthWrite:false, depthTest:false
+  });
+  const quadGeom = new THREE.PlaneGeometry(2,2);
+  const quad = new THREE.Mesh(quadGeom, grainMaterial);
+  grainScene = new THREE.Scene(); grainScene.add(quad);
+  grainCamera = new THREE.OrthographicCamera(-1,1,1,-1,0,1);
+}
+
+function renderFrame(){
+  // Update render target size to match viewport
+  if(viewport && (renderTarget.width !== viewport.width || renderTarget.height !== viewport.height)){
+    renderTarget.setSize(viewport.width, viewport.height);
+  }
+  // 1. Render scene to RT
+  renderer.setRenderTarget(renderTarget);
+  renderer.clear();
+  renderer.render(scene, camera);
+  // 2. Render grain pass to screen (letterbox viewport)
+  renderer.setRenderTarget(null);
+  renderer.setViewport(viewport.x, viewport.y, viewport.width, viewport.height);
+  renderer.setScissor(viewport.x, viewport.y, viewport.width, viewport.height);
+  renderer.setScissorTest(true);
+  // Clear whole canvas black first frame? We'll clear only once per frame at start of render loop.
+  grainMaterial.uniforms.tDiffuse.value = renderTarget.texture;
+  grainMaterial.uniforms.time.value = currentTime * 8;
+  renderer.render(grainScene, grainCamera);
+  renderer.setScissorTest(false);
+}
+
+// ============ MAIN LOOP ============
+function animate(now){
+  if(lastFrameTime===0) lastFrameTime = now;
+  const dt = Math.min(0.1, (now - lastFrameTime)/1000); // cap dt
+  lastFrameTime = now;
+  if(playing){
+    currentTime += dt;
+    if(currentTime > DURATION) currentTime = DURATION;
+  }
+  // Update simulations
+  updateShips(dt, currentTime);
+  updateFighters(currentTime);
+  updateExplosions(dt);
+  updateDestruction(dt);
+  // Trigger destruction at 31s
+  if(currentTime >= 31 && !destructionActive) triggerDestruction();
+  // Camera
+  updateCamera(currentTime);
+  // Render
+  renderFrame();
+  // Update UI
+  updateUI();
+  requestAnimationFrame(animate);
+}
+
+// ============ UI & CONTROLS ============
+const ui = document.getElementById('ui');
+const timeline = document.getElementById('timeline');
+const markers = document.getElementById('markers');
+const timeDisplay = document.getElementById('timeDisplay');
+const btnPlayPause = document.getElementById('btnPlayPause');
+const btnRestart = document.getElementById('btnRestart');
+const btnSound = document.getElementById('btnSound');
+
+let uiHideTimer;
+function showUI(){ ui.classList.add('visible'); clearTimeout(uiHideTimer); uiHideTimer = setTimeout(()=>ui.classList.remove('visible'), 3000); }
+document.addEventListener('mousemove', showUI);
+document.addEventListener('touchstart', showUI);
+
+function updateUI(){
+  timeline.value = currentTime;
+  timeDisplay.textContent = `${currentTime.toFixed(2)} / ${DURATION.toFixed(2)}`;
+  btnPlayPause.textContent = playing ? 'Pause' : 'Play';
+}
+
+function buildMarkers(){
+  markers.innerHTML = '';
+  shots.forEach(s=>{
+    const m = document.createElement('div');
+    m.className = 'marker';
+    m.style.left = `${(s.start/DURATION)*100}%`;
+    m.dataset.name = s.name;
+    markers.appendChild(m);
+  });
+}
+
+timeline.addEventListener('input', e=>{
+  if(playing) { playing=false; updateUI(); }
+  seek(parseFloat(e.target.value));
+});
+timeline.addEventListener('change', ()=>{ /* optional */ });
+
+btnPlayPause.addEventListener('click', ()=>{ playing = !playing; if(!playing) lastFrameTime = performance.now(); updateUI(); });
+btnRestart.addEventListener('click', ()=>{ seek(0); playing=true; lastFrameTime=performance.now(); updateUI(); });
+
+// Sound toggle (placeholder)
+btnSound.addEventListener('click', ()=>{
+  soundEnabled = !soundEnabled;
+  btnSound.textContent = `Sound: ${soundEnabled?'On':'Off'}`;
+  if(soundEnabled && !audioCtx) initAudio();
+  if(audioCtx) audioCtx.resume();
+});
+
+// ============ AUDIO (Simple) ============
+function initAudio(){
+  audioCtx = new (window.AudioContext||window.webkitAudioContext)();
+  masterGain = audioCtx.createGain(); masterGain.gain.value = 0.3; masterGain.connect(audioCtx.destination);
+  // Low drone
+  const osc = audioCtx.createOscillator(); osc.type='sawtooth'; osc.frequency.value=55;
+  const gain = audioCtx.createGain(); gain.gain.value=0.02;
+  osc.connect(gain); gain.connect(masterGain); osc.start();
+  // We'll trigger explosion sounds via noise bursts
+  window.playExplosionSound = ()=>{
+    if(!audioCtx) return;
+    const bufferSize = audioCtx.sampleRate * 0.5;
+    const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for(let i=0;i<bufferSize;i++) data[i] = (Math.random()*2-1) * Math.pow(1 - i/bufferSize, 2);
+    const src = audioCtx.createBufferSource(); src.buffer = buffer;
+    const g = audioCtx.createGain(); g.gain.value=0.2;
+    src.connect(g); g.connect(masterGain); src.start();
+  };
+}
+
+// ============ SEEK & FILM API ============
+function seek(t){
+  currentTime = clamp(t, 0, DURATION);
+  // Reset any state that depends on time? Since everything is deterministic from currentTime, just update.
+  // But destruction modules have physics state; we need to reset them if seeking back before destruction.
+  if(currentTime < 31 && destructionActive){
+    // Rewind: rebuild shipA
+    destructionActive = false;
+    shipAModules.forEach(mod=>{
+      scene.remove(mod);
+      shipA.add(mod);
+      mod.position.set(0,0,0); mod.rotation.set(0,0,0);
+      mod.traverse(obj=>{ if(obj.isMesh){ obj.material.opacity=1; obj.material.transparent=false; obj.material.depthWrite=true; } });
+    });
+    shipAModules = []; // will be rebuilt? Actually they are the same objects, just reparented.
+    // Clear explosions
+    explosions.forEach(e=>{ scene.remove(e); e.geometry.dispose(); e.material.dispose(); });
+    explosions = [];
+  }
+  // If seeking forward past 31, trigger destruction immediately? Better to let update loop handle it.
+  // But if seeking to 35, we need destruction to have simulated. Since we don't simulate backwards, we can't easily fast-forward physics.
+  // For simplicity, we'll only allow seeking to currentTime and let the simulation run from there if playing.
+  // For paused scrubbing, we just update positions based on currentTime (which works for ships/fighters but not for destruction physics).
+  // Acceptable limitation.
+  updateShips(0, currentTime);
+  updateFighters(currentTime);
+  updateCamera(currentTime);
+  renderFrame();
+  updateUI();
+}
+
+window.FILM = {
+  get duration(){ return DURATION; },
+  get time(){ return currentTime; },
+  play(){ playing=true; lastFrameTime=performance.now(); updateUI(); },
+  pause(){ playing=false; updateUI(); },
+  seek,
+  shots: shots.map(s=>({ start:s.start, end:s.end, name:s.name }))
+};
+
+// ============ INIT ============
+function init(){
+  // Resize handler
+  function resize(){
+    width = window.innerWidth; height = window.innerHeight;
+    const canvasAspect = width/height;
+    if(canvasAspect > ASPECT){
+      viewport = { x:0, y:(height - width/ASPECT)/2, width:width, height:width/ASPECT };
+    }else{
+      viewport = { x:(width - height*ASPECT)/2, y:0, width:height*ASPECT, height:height };
+    }
+    renderer.setSize(width, height);
+    camera.aspect = ASPECT;
+    camera.updateProjectionMatrix();
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // Build scene objects
+  shipA = buildShipA();
+  shipB = buildShipB();
+  shipA.position.copy(shipAPos);
+  shipB.position.copy(shipBPos);
+  scene.add(shipA);
+  scene.add(shipB);
+
+  initFighters();
+  initPost();
+  buildMarkers();
+
+  // Start loop
+  lastFrameTime = performance.now();
+  requestAnimationFrame(animate);
+  showUI();
+}
+
+init();
+
+</script>
+</body>
+</html>
