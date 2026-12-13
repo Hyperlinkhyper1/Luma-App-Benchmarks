@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>XF-99 WRAITH - 6th Gen Simulator</title>
+    <style>
+        body, html { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; font-family: 'Courier New', Courier, monospace; color: #0f0; }
+        #canvas-container { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+        #ui { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; padding: 20px; box-sizing: border-box; display: flex; flex-direction: column; justify-content: space-between; }
+        .hud-text { text-shadow: 1px 1px 2px #000; font-weight: bold; }
+        #hud-top { display: flex; justify-content: space-between; }
+        #hud-bottom { display: flex; justify-content: space-between; align-items: flex-end; }
+        #controls-hint { pointer-events: auto; background: rgba(0,20,0,0.7); padding: 10px; border: 1px solid #0f0; }
+        .button { cursor: pointer; pointer-events: auto; padding: 5px 10px; border: 1px solid #0f0; background: #000; color: #0f0; margin-top: 5px; }
+        .button:hover { background: #0f0; color: #000; }
+    </style>
+</head>
+<body>
+
+<div id="canvas-container"></div>
+<div id="ui">
+    <div id="hud-top">
+        <div>
+            <div>AS: <span id="val-speed">0</span> KTS</div>
+            <div>ALT: <span id="val-alt">0</span> FT</div>
+            <div>HDG: <span id="val-hdg">0</span>&deg;</div>
+        </div>
+        <div id="exercise-box">
+            <div>EXERCISE: TARGET TAGGING</div>
+            <div>STATUS: <span id="val-status">WAITING</span></div>
+            <div>SCORE: <span id="val-score">0</span></div>
+        </div>
+    </div>
+    <div id="hud-bottom">
+        <div id="controls-hint">
+            W/S: Pitch | A/D: Roll | Q/E: Yaw | SHIFT/CTRL: Throttle<br>
+            G: Gear | V: View | SPACE: Tag Target | R: Reset<br>
+            <div id="gear-status">GEAR: DOWN</div>
+            <button class="button" onclick="resetFlight()">RESET POSITION</button>
+            <button class="button" onclick="startExercise()">START EXERCISE</button>
+        </div>
+        <div id="attitude-indicator">
+            PITCH: <span id="val-pitch">0</span><br>
+            ROLL: <span id="val-roll">0</span>
+        </div>
+    </div>
+</div>
+
+<script type="importmap">
+    {
+        "imports": {
+            "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"
+        }
+    }
+</script>
+
+<script type="module">
+    import * as THREE from 'three';
+
+    // --- PHYSICS CONSTANTS ---
+    const GRAVITY = 9.81;
+    const THRUST_MAX = 1500;
+    const DRAG_COEFF = 0.02;
+    const LIFT_COEFF = 0.08;
+    const ROTATION_SPEED = 0.03;
+    const DT = 0.016;
+
+    // --- STATE ---
+    const keys = {};
+    let cameraMode = 0; // 0: Chase, 1: Cockpit
+    let droneExercise = { active: false, targets: [], score: 0, timer: 0 };
+    let gearDown = true;
+    let throttle = 0;
+    let position = new THREE.Vector3(0, 0, 0);
+    let velocity = new THREE.Vector3(0, 0, 0);
+    let rotation = new THREE.Euler(0, 0, 0, 'YXZ');
+    let groundHeight = 0;
+
+    // --- SETUP ---
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x050508);
+    scene.fog = new THREE.Fog(0x888899, 100, 2000);
+    const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 10000);
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    document.getElementById('canvas-container').appendChild(renderer.domElement);
+
+    const light = new THREE.DirectionalLight(0xffffff, 1);
+    light.position.set(100, 100, 100);
+    scene.add(light);
+    scene.add(new THREE.AmbientLight(0x404040));
+
+    // --- GEOMETRY ---
+    function createJet() {
+        const group = new THREE.Group();
+        const mat = new THREE.MeshStandardMaterial({ color: 0x222222, metalness: 0.8, roughness: 0.2 });
+        
+        // Fuselage
+        const fusGeom = new THREE.ConeGeometry(2, 10, 4);
+        fusGeom.rotateX(Math.PI / 2);
+        const fuselage = new THREE.Mesh(fusGeom, mat);
+        group.add(fuselage);
+
+        // Wings
+        const wingGeom = new THREE.BoxGeometry(12, 0.2, 4);
+        const wings = new THREE.Mesh(wingGeom, mat);
+        group.add(wings);
+
+        // Cockpit
+        const cockpit = new THREE.Mesh(new THREE.SphereGeometry(1.5, 8, 8), new THREE.MeshPhongMaterial({ color: 0x444466, transparent: true, opacity: 0.8 }));
+        cockpit.position.z = -1;
+        cockpit.scale.z = 1.5;
+        group.add(cockpit);
+
+        // Surfaces (Animation targets)
+        const flap = new THREE.Mesh(new THREE.BoxGeometry(2, 0.1, 1), new THREE.MeshBasicMaterial({ color: 0xff0000 }));
+        flap.position.set(4, 0, 3);
+        group.add(flap);
+        
+        group.userData = { flap };
+        return group;
+    }
+
+    const jet = createJet();
+    scene.add(jet);
+
+    // Runway
+    const runway = new THREE.Mesh(new THREE.PlaneGeometry(50, 2000), new THREE.MeshBasicMaterial({ color: 0x333333 }));
+    runway.rotation.x = -Math.PI / 2;
+    scene.add(runway);
+
+    // --- DRONES ---
+    function spawnDrone() {
+        const d = new THREE.Mesh(new THREE.TetrahedronGeometry(1), new THREE.MeshBasicMaterial({ color: 0xff0000 }));
+        d.position.set(Math.random() * 200 - 100, 100 + Math.random() * 100, -1000 - Math.random() * 500);
+        scene.add(d);
+        droneExercise.targets.push(d);
+    }
+
+    // --- LOGIC ---
+    function updatePhysics() {
+        // Inputs
+        if (keys['w']) rotation.x += ROTATION_SPEED * (velocity.length() / 100);
+        if (keys['s']) rotation.x -= ROTATION_SPEED * (velocity.length() / 100);
+        if (keys['a']) rotation.z += ROTATION_SPEED;
+        if (keys['d']) rotation.z -= ROTATION_SPEED;
+        if (keys['q']) rotation.y += ROTATION_SPEED;
+        if (keys['e']) rotation.y -= ROTATION_SPEED;
+
+        // Thrust/Throttle
+        if (keys['shift']) throttle = Math.min(throttle + 0.01, 1);
+        if (keys['control']) throttle = Math.max(throttle - 0.01, 0);
+
+        // Aerodynamics
+        const speed = velocity.length();
+        const forward = new THREE.Vector3(0, 0, -1).applyEuler(rotation);
+        
+        // Thrust
+        const thrustVec = forward.clone().multiplyScalar(throttle * THRUST_MAX * DT);
+        velocity.add(thrustVec);
+
+        // Lift & Drag
+        const lift = (speed * speed * LIFT_COEFF) * DT;
+        const drag = (speed * speed * DRAG_COEFF) * DT;
+        
+        velocity.multiplyScalar(1 - drag / 1000); // Simple drag
+
+        // Gravity
+        if (position.y > groundHeight) {
+            velocity.y -= GRAVITY * DT;
+        } else {
+            // Ground handling
+            velocity.y = 0;
+            position.y = groundHeight;
+            if (speed > 0) velocity.multiplyScalar(0.95); // Friction
+        }
+
+        // Lift vector
+        if (speed > 10) {
+             velocity.y += Math.cos(rotation.x) * lift;
+        }
+
+        // Apply position
+        position.add(velocity.clone().multiplyScalar(DT));
+        jet.position.copy(position);
+        jet.rotation.copy(rotation);
+    }
+
+    function updateCamera() {
+        if (cameraMode === 0) {
+            const offset = new THREE.Vector3(0, 5, 20).applyEuler(rotation);
+            camera.position.copy(position).add(offset);
+            camera.lookAt(position);
+        } else {
+            const offset = new THREE.Vector3(0, 1, 0).applyEuler(rotation);
+            camera.position.copy(position).add(offset);
+            camera.lookAt(position.clone().add(new THREE.Vector3(0, 0, -50).applyEuler(rotation)));
+        }
+    }
+
+    function updateHUD() {
+        document.getElementById('val-speed').innerText = Math.floor(velocity.length());
+        document.getElementById('val-alt').innerText = Math.floor(position.y);
+        document.getElementById('val-hdg').innerText = Math.floor(rotation.y * 180 / Math.PI) % 360;
+        document.getElementById('val-pitch').innerText = (rotation.x * 57).toFixed(1);
+        document.getElementById('val-roll').innerText = (rotation.z * 57).toFixed(1);
+        document.getElementById('gear-status').innerText = gearDown ? "GEAR: DOWN" : "GEAR: UP";
+    }
+
+    // --- LOOP ---
+    function animate() {
+        requestAnimationFrame(animate);
+        updatePhysics();
+        updateCamera();
+        updateHUD();
+        
+        // Animate Control Surfaces
+        jet.userData.flap.rotation.x = keys['w'] ? -0.5 : keys['s'] ? 0.5 : 0;
+        
+        if (droneExercise.active) {
+            droneExercise.targets.forEach(t => t.position.z += 0.5);
+        }
+
+        renderer.render(scene, camera);
+    }
+
+    // --- INPUTS ---
+    window.addEventListener('keydown', (e) => {
+        keys[e.key.toLowerCase()] = true;
+        if (e.key === 'v') cameraMode = (cameraMode + 1) % 2;
+        if (e.key === 'g') gearDown = !gearDown;
+        if (e.key === ' ') tagDrone();
+    });
+    window.addEventListener('keyup', (e) => keys[e.key.toLowerCase()] = false);
+
+    function tagDrone() {
+        if (!droneExercise.active) return;
+        const ray = new THREE.Ray(position, new THREE.Vector3(0, 0, -1).applyEuler(rotation));
+        droneExercise.targets.forEach((t, i) => {
+            if (t.position.distanceTo(position) < 500) {
+                scene.remove(t);
+                droneExercise.targets.splice(i, 1);
+                droneExercise.score += 100;
+                document.getElementById('val-score').innerText = droneExercise.score;
+            }
+        });
+    }
+
+    window.resetFlight = () => {
+        position.set(0, 0, 0);
+        velocity.set(0, 0, 0);
+        rotation.set(0, 0, 0);
+        throttle = 0;
+    };
+
+    window.startExercise = () => {
+        droneExercise.active = true;
+        droneExercise.score = 0;
+        document.getElementById('val-status').innerText = "RUNNING";
+        for(let i=0; i<5; i++) spawnDrone();
+    };
+
+    animate();
+</script>
+</body>
+</html>
