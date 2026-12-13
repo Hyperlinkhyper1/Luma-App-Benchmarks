@@ -44,6 +44,8 @@
     line-height: 1.4;
   }
 
+  .hidden { display: none !important; }
+
   #viewport {
     position: fixed;
     inset: 0;
@@ -1545,6 +1547,17 @@ function tagInteractive(obj, info) {
   obj.traverse(child => {
     if (child.isMesh) {
       child.userData.componentInfo = info;
+      if (info && typeof info === 'object') {
+        child.userData.componentName = info.name || '';
+        child.userData.componentRole = info.role || info.category || '';
+        child.userData.componentDetails = info.details || '';
+        child.userData.componentPower = info.power || '';
+      } else {
+        child.userData.componentName = String(info || '');
+        child.userData.componentRole = '';
+        child.userData.componentDetails = '';
+        child.userData.componentPower = '';
+      }
     }
   });
   return obj;
@@ -2448,13 +2461,18 @@ class RackBuilder {
 // ============================================================================
 class ServerInstance {
   constructor(meta, index, mats, builder) {
+    if (!builder && index && typeof index.createCPURegion === 'function') { builder = index; index = 0; }
+    if (meta && meta.archetype === 'compute') meta = Object.assign({}, meta, { archetype: 'general' });
     this.meta = meta;
+    this.def = meta;
     this.index = index;
-    this.arch = ARCHETYPES[meta.archetype];
+    this.arch = ARCHETYPES[meta.archetype] || ARCHETYPES.general;
     this.mats = mats;
     this.builder = builder;
 
-    this.uHeight = meta.uHeight;
+    this.uHeight = meta.uHeight || meta.uCount || this.arch.formU || 1;
+    meta.uHeight = this.uHeight;
+    meta.uCount = this.uHeight;
     this.chassisH = this.uHeight * U_HEIGHT - 0.0025;
     this.chassisW = CHASSIS_W;
     this.chassisD = this.arch.depth;
@@ -2466,13 +2484,15 @@ class ServerInstance {
     this.restPos = new THREE.Vector3(0, yBase, zCenter);
     this.root.position.copy(this.restPos);
 
-    // Telescopic slide rails (stationary outer rail anchored to rack, inner rail tracks server)
-    this.railGroup = new THREE.Group();
-    this.buildSlideRails();
-
-    // Moving chassis assembly
+    this.group = this.root;
+    this.rackY = yBase;
+    this.root.userData.serverInstance = this;
     this.chassisGroup = new THREE.Group();
     this.root.add(this.chassisGroup);
+    this.railGroup = new THREE.Group();
+    this.railGroup.position.set(0, -this.restPos.y, -this.restPos.z);
+    this.root.add(this.railGroup);
+    this.buildSlideRails();
 
     // Subgroups
     this.exteriorGroup = new THREE.Group();
@@ -2490,6 +2510,20 @@ class ServerInstance {
     this.earLatches = [];
     this.uidLed = null;
     this.selectionOutline = null;
+    this.failures = new Set();
+    this.coverAnim = 0;
+    this.targetCoverOpen = 0;
+    this.explodeAnim = 0;
+    this.targetExplode = 0;
+    this.airflowParticles = [];
+    this.airflowGroup = new THREE.Group();
+    this.powerGroup = new THREE.Group();
+    this.dataGroup = new THREE.Group();
+    this.airflowGroup.visible = false;
+    this.powerGroup.visible = false;
+    this.dataGroup.visible = false;
+    this._overlaysBuilt = false;
+    this.internalGroup.add(this.airflowGroup, this.powerGroup, this.dataGroup);
 
     // Flow spline specs
     this.airflowPaths = [];
@@ -2500,6 +2534,8 @@ class ServerInstance {
 
     this.buildExteriorLOD();
     this.buildSelectionHighlight();
+    this.topCover = this.coverGroup;
+    this.highlightBox = this.selectionOutline;
     this.chassisGroup.add(this.exteriorGroup, this.coverGroup, this.internalGroup);
     this.internalGroup.visible = false; // Performance: hidden until Slice inspection
   }
@@ -3072,7 +3108,7 @@ class ServerInstance {
     this.psuLeds.push(...psus.psuLeds);
 
     // High-Current 54V DC Busbar linking PSUs to GPU Baseboard
-    const busbar = makeScaledBox(0.18, 0.014, 0.18, this.mats.copper);
+    const busbar = makeScaledBox(0.18, 0.014, 0.18, this.mats.heatsinkCu);
     busbar.position.set(0.08, 0.095, -0.25);
     tagInteractive(busbar, '54V DC Power Distribution Busbar', 'High-Current GPU Power', 'Delivers up to 12 kW from 4x 3000W PSUs to the 8-GPU baseboard.', 'Up to 12,000 W');
     this.internalGroup.add(busbar);
@@ -3285,7 +3321,7 @@ class ServerInstance {
 
     // Front 16x SFP28 / QSFP28 High-Speed Port Cage
     const portGroup = new THREE.Group();
-    const cage = makeScaledBox(0.34, 0.026, 0.055, this.mats.steelLight);
+    const cage = makeScaledBox(0.34, 0.026, 0.055, this.mats.chassisSteel);
     cage.position.set(-0.02, 0.018, D * 0.5 - 0.03);
     tagInteractive(cage, '16x 25G/100G SFP28/QSFP28 Port Array', 'Front Network I/O', 'Line-rate optical transceiver cages for spine/leaf routing and firewalling.', '45 W');
     portGroup.add(cage);
@@ -3344,6 +3380,17 @@ class ServerInstance {
   // OVERLAYS (AIRFLOW, POWER PATHS, DATA PATHS)
   // --------------------------------------------------------------------------
   buildOverlays() {
+    if (this._overlaysBuilt) return;
+    this._overlaysBuilt = true;
+    if (!this.mats.airflowMat) this.mats.airflowMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.75 });
+    if (!this.mats.powerMatA) this.mats.powerMatA = new THREE.MeshBasicMaterial({ color: 0xf59e0b, transparent: true, opacity: 0.8 });
+    if (!this.mats.powerMatB) this.mats.powerMatB = new THREE.MeshBasicMaterial({ color: 0xef4444, transparent: true, opacity: 0.8 });
+    if (!this.mats.dataMat) this.mats.dataMat = new THREE.MeshBasicMaterial({ color: 0x22c55e, transparent: true, opacity: 0.8 });
+    if (!this.airflowGroup) { this.airflowGroup = new THREE.Group(); this.powerGroup = new THREE.Group(); this.dataGroup = new THREE.Group(); }
+    if (this.airflowGroup.parent !== this.internalGroup) this.internalGroup.add(this.airflowGroup);
+    if (this.powerGroup.parent !== this.internalGroup) this.internalGroup.add(this.powerGroup);
+    if (this.dataGroup.parent !== this.internalGroup) this.internalGroup.add(this.dataGroup);
+    if (!this.airflowParticles) this.airflowParticles = [];
     // Airflow
     this.airflowPaths.forEach(pts => {
       const curve = new THREE.CatmullRomCurve3(pts);
@@ -3374,6 +3421,10 @@ class ServerInstance {
   }
 
   setMode(isSlice) {
+    if (isSlice) {
+      this.ensureHighDetailInternals();
+      if (!this._overlaysBuilt) this.buildOverlays();
+    }
     this.internalGroup.visible = isSlice;
     if (!isSlice) {
       this.setCoverOpen(false);
@@ -3392,11 +3443,12 @@ class ServerInstance {
   }
 
   setCutaway(cutaway) {
-    this.cutawayGroup.traverse(obj => {
-      if (obj.isMesh && obj.userData.cutaway) {
-        if (!obj.userData.origMat) obj.userData.origMat = obj.material;
-        obj.material = cutaway ? this.mats.chassisCutaway : obj.userData.origMat;
-      }
+    const ghost = this.mats.cutawayGhost || this.mats.chassisCutaway || this.mats.airShroud;
+    const targets = [];
+    this.chassisGroup.traverse(o => { if (o.isMesh && (o.userData.isCutawayTarget || o.userData.cutaway)) targets.push(o); });
+    targets.forEach(obj => {
+      if (!obj.userData.origMat) obj.userData.origMat = obj.material;
+      obj.material = cutaway ? ghost : obj.userData.origMat;
     });
   }
 
@@ -3407,36 +3459,44 @@ class ServerInstance {
   }
 
   setHighlight(selected, hovered) {
+    const o = this.highlightBox || this.selectionOutline;
+    if (!o) return;
     if (selected) {
-      this.highlightBox.material.opacity = 0.22;
-      this.highlightBox.material.color.setHex(0x38bdf8);
-      this.highlightBox.visible = true;
+      o.material.color.setHex(0x38bdf8);
+      o.material.opacity = 0.95;
     } else if (hovered) {
-      this.highlightBox.material.opacity = 0.12;
-      this.highlightBox.material.color.setHex(0x94a3b8);
-      this.highlightBox.visible = true;
+      o.material.color.setHex(0x7dd3fc);
+      o.material.opacity = 0.5;
     } else {
-      this.highlightBox.visible = false;
+      o.material.opacity = 0;
     }
+    o.visible = true;
   }
 
   applyFailure(type) {
-    this.failures.add(type);
-    if (type === 'FAN' && this.fanLeds.length > 0) {
-      this.fanLeds[0].material = this.mats.ledRed;
-    }
-    if (type === 'PSU' && this.psuLeds.length > 0) {
-      this.psuLeds[0].material = this.mats.ledRed;
-    }
-    if (type === 'DRIVE' && this.driveLeds.length > 0) {
-      this.driveLeds[0].material = this.mats.ledRed;
-    }
-    if (type === 'NIC' && this.nicLeds.length > 0) {
-      this.nicLeds[0].material = this.mats.ledOff;
+    if (!this.failures) this.failures = new Set();
+    const t = String(type || '').toUpperCase();
+    if (t.includes('FAN')) {
+      this.failures.add('FAN');
+      if (this.fanLeds.length > 0) this.fanLeds[0].material = this.mats.ledRed;
+    } else if (t.includes('PSU')) {
+      this.failures.add('PSU');
+      if (this.psuLeds.length > 0) this.psuLeds[0].material = this.mats.ledRed;
+    } else if (t.includes('DRIVE')) {
+      this.failures.add('DRIVE');
+      if (this.driveLeds.length > 0) this.driveLeds[0].material = this.mats.ledRed;
+    } else if (t.includes('GPU') || t.includes('OVERHEAT') || t.includes('THERMAL')) {
+      this.failures.add('GPU_TEMP');
+    } else if (t.includes('NIC') || t.includes('NETWORK')) {
+      this.failures.add('NIC');
+      if (this.nicLeds.length > 0) this.nicLeds[0].material = this.mats.ledOff;
+    } else {
+      this.failures.add(t);
     }
   }
 
   clearFailures() {
+    if (!this.failures) this.failures = new Set();
     this.failures.clear();
     this.fanLeds.forEach(l => l.material = this.mats.ledGreen);
     this.psuLeds.forEach(l => l.material = this.mats.ledGreen);
@@ -3445,11 +3505,19 @@ class ServerInstance {
   }
 
   update(dt, elapsed) {
+    if (this.coverAnim === undefined) this.coverAnim = 0;
+    if (this.targetCoverOpen === undefined) this.targetCoverOpen = 0;
+    if (this.explodeAnim === undefined) this.explodeAnim = 0;
+    if (this.targetExplode === undefined) this.targetExplode = 0;
+    if (!this.failures) this.failures = new Set();
     // Cover animation
     this.coverAnim += (this.targetCoverOpen - this.coverAnim) * Math.min(1, dt * 8);
-    this.topCover.position.y = this.chassisH + this.coverAnim * 0.18;
-    this.topCover.position.z = -this.coverAnim * 0.22;
-    this.topCover.visible = this.coverAnim < 0.95;
+    const cover = this.topCover || this.coverGroup;
+    if (cover) {
+      cover.position.y = this.coverAnim * (this.chassisH + 0.14);
+      cover.position.z = -this.coverAnim * 0.22;
+      cover.visible = true;
+    }
 
     // Explode animation
     this.explodeAnim += (this.targetExplode - this.explodeAnim) * Math.min(1, dt * 7);
@@ -3461,6 +3529,7 @@ class ServerInstance {
     });
 
     // Fan rotation
+    if (!this.failures) this.failures = new Set();
     const fanSpeed = this.failures.has('GPU_TEMP') || this.failures.has('FAN') ? 26 : 14;
     this.rotors.forEach((r, idx) => {
       if (idx === 0 && this.failures.has('FAN')) return; // Failed fan stops
@@ -3468,7 +3537,7 @@ class ServerInstance {
     });
 
     // Airflow particles
-    if (this.airflowGroup.visible) {
+    if (this.airflowGroup && this.airflowGroup.visible && this.airflowParticles) {
       this.airflowParticles.forEach(p => {
         const t = (elapsed * 0.45 + p.userData.offset) % 1;
         p.position.copy(p.userData.curve.getPointAt(t));
@@ -3674,7 +3743,7 @@ function returnToRack() {
   if (isTransitioning) return;
   appMode = 'RACK';
   selectedServer.setMode(false);
-  selectedServer.group.position.set(0, selectedServer.rackY, 0);
+  selectedServer.group.position.copy(selectedServer.restPos);
   rack.group.add(selectedServer.group);
   rack.group.visible = true;
 
@@ -3697,7 +3766,7 @@ function switchSliceServer(delta) {
 
   // Return current to rack
   selectedServer.setMode(false);
-  selectedServer.group.position.set(0, selectedServer.rackY, 0);
+  selectedServer.group.position.copy(selectedServer.restPos);
   rack.group.add(selectedServer.group);
 
   // Isolate next
@@ -3741,7 +3810,7 @@ function updateUI() {
   document.getElementById('mode-badge').textContent = isSlice ? 'SINGLE SLICE MODE' : 'FULL RACK MODE';
   document.getElementById('rack-presets').classList.toggle('hidden', isSlice);
   document.getElementById('slice-presets').classList.toggle('hidden', !isSlice);
-  document.getElementById('slice-nav-bar').classList.toggle('hidden', !isSlice);
+  document.getElementById('slice-nav-bar').classList.toggle('visible', isSlice);
   document.getElementById('left-rack-content').classList.toggle('hidden', isSlice);
   document.getElementById('left-slice-content').classList.toggle('hidden', !isSlice);
   document.getElementById('left-panel-title').textContent = isSlice ? 'Archetype Architecture' : '42U Rack Overview';
@@ -3907,7 +3976,7 @@ document.getElementById('tb-data').onclick = () => {
   updateUI();
 };
 document.getElementById('tb-failures').onclick = () => {
-  document.getElementById('failure-menu').classList.toggle('hidden');
+  document.getElementById('failure-menu').classList.toggle('open');
   document.getElementById('tb-failures').classList.toggle('active');
 };
 document.getElementById('tb-reset').onclick = () => {
@@ -3930,7 +3999,7 @@ document.getElementById('tb-reset').onclick = () => {
   updateUI();
 };
 
-document.querySelectorAll('.fail-btn').forEach(btn => {
+document.querySelectorAll('.fail-opt-btn').forEach(btn => {
   btn.onclick = () => {
     selectedServer.applyFailure(btn.dataset.fail);
     updateUI();
@@ -3941,19 +4010,25 @@ document.getElementById('btn-clear-failures').onclick = () => {
   updateUI();
 };
 
-document.getElementById('toggle-front-door').onchange = e => rack.frontDoor.visible = e.target.checked;
-document.getElementById('toggle-rear-doors').onchange = e => rack.rearDoor.visible = e.target.checked;
-document.getElementById('toggle-side-panels').onchange = e => rack.sidePanels.visible = e.target.checked;
+document.getElementById('toggle-front-door').onclick = e => { rack.frontDoorGroup.visible = !rack.frontDoorGroup.visible; e.currentTarget.classList.toggle('active', rack.frontDoorGroup.visible); };
+document.getElementById('toggle-rear-doors').onclick = e => { rack.rearDoorsGroup.visible = !rack.rearDoorsGroup.visible; e.currentTarget.classList.toggle('active', rack.rearDoorsGroup.visible); };
+document.getElementById('toggle-side-panels').onclick = e => { rack.sidePanelsGroup.visible = !rack.sidePanelsGroup.visible; e.currentTarget.classList.toggle('active', rack.sidePanelsGroup.visible); };
 
 document.querySelectorAll('#rack-presets .preset-btn').forEach(b => {
-  b.onclick = () => setRackCameraPreset(b.dataset.cam);
+  b.onclick = () => {
+    const m = { rack_front: 'FRONT', rack_34: '3/4', rack_side: 'SIDE', rack_rear: 'REAR' };
+    setRackCameraPreset(m[b.dataset.cam] || b.dataset.cam);
+  };
 });
 document.querySelectorAll('#slice-presets .preset-btn').forEach(b => {
-  b.onclick = () => setSliceCameraPreset(b.dataset.cam);
+  b.onclick = () => {
+    const m = { slice_whole: 'WHOLE', slice_top: 'TOP', slice_34: '3/4', slice_front: 'FRONT', slice_rear: 'REAR', slice_cpu: 'CPU', slice_gpu: 'GPU', slice_storage: 'STORAGE' };
+    setSliceCameraPreset(m[b.dataset.cam] || b.dataset.cam);
+  };
 });
 
-document.getElementById('btn-compare').onclick = () => document.getElementById('compare-modal').classList.remove('hidden');
-document.getElementById('btn-close-compare').onclick = () => document.getElementById('compare-modal').classList.add('hidden');
+document.getElementById('btn-compare').onclick = () => document.getElementById('compare-modal').classList.add('open');
+document.getElementById('btn-close-compare').onclick = () => document.getElementById('compare-modal').classList.remove('open');
 
 // ============================================================================
 // RAYCASTING (HOVER & CLICK)
