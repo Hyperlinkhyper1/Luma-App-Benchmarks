@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>3D Fluid Simulation Benchmark</title>
+<style>
+html,body{margin:0;padding:0;overflow:hidden;height:100%;}
+#ui{position:absolute;top:10px;left:10px;background:rgba(0,0,0,0.6);color:#fff;padding:10px;border-radius:6px;backdrop-filter:blur(4px);z-index:100;}
+#ui h1{margin:0 0 6px;font-size:14px;}
+#ui .group{margin-bottom:8px;}
+#ui label{display:block;margin-bottom 4px;font-size:12px;}
+#ui input, #ui select, #ui button{width:100%;margin:2px 0;padding:4px;font-size:12px;}
+#ui .btn{cursor:pointer;}
+#toggle-ui{position:absolute;top:10px;right:10px;background:#fff;color:#000;padding:6px 10px;border:none;border-radius:4px;cursor:pointer;font-size:12px;}
+#info{position:absolute;bottom:10px;left:10px;right:10px;background:rgba(0,0,0,0.6);color:#fff;padding:8px;font-size:12px;text-align:center;}
+</style>
+</head>
+<body>
+<div id="toggle-ui">Hide UI</div>
+<div id="ui">
+<h1>Fluid Simulation</h1>
+<div class="group">
+  <label>Scenario: 
+    <select id="scenario">
+      <option value="dam_break">Dam Break</option>
+      <option value="double_dam">Double Dam</option>
+      <option value="drop">Drop</option>
+      <option value="faucet">Faucet</option>
+      <option value="wave_machine">Wave Machine</option>
+    </select>
+  </label>
+</div>
+<div class="group">
+  <label>Particles: <span id="particle-count">20000</span></label>
+  <input type="range" id="particle-slider" min="1000" max="100000" step="1000">
+</div>
+<div class="group">
+  <label>Gravity (Y): <span id="gravity-y">-9.81</span></label>
+  <input type="range" id="gravity-slider" min="-20" max="20" step="0.1">
+</div>
+<div class="group">
+  <label>Time Step: <span id="dt">0.016</span></label>
+  <input type="range" id="dt-slider" min="0.001" max="0.1" step="0.001">
+</div>
+<button id="reset">Reset</button>
+<button id="pause">Pause</button>
+<div class="group">
+  <label>Render Mode: 
+    <select id="render-mode">
+      <option value="points">Points (speed color)</option>
+      <option value "fluid">Fluid (depth+Fresnel)</option>
+    </select>
+  </label>
+</div>
+</div>
+<div id="info"></div>
+
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+/* ----- Global vars ----- */
+let scene, camera, renderer, controls;
+let particleCount = 20000;
+let dt = 0.016;
+let gravity = new THREE.Vector3(0, -9.81, 0);
+let paused = false;
+let renderMode = 'points';
+let floatSupport = false;
+
+// UI refs
+const ui = { particleCount: document.getElementById('particle-count'),
+             particleSlider: document.getElementById('particle-slider'),
+             gravityY: document.getElementById('gravity-y'),
+             gravitySlider: document.getElementById('gravity-slider'),
+             dtDisplay: document.getElementById('dt'),
+             dtSlider: document.getElementById('dt-slider'),
+             reset: document.getElementById('reset'),
+             pause: document.getElementById('pause'),
+             renderModeSel: document.getElementById('render-mode'),
+             info: document.getElementById('info') };
+
+/* ----- Init three.js ----- */
+function initThree(){
+  const dpr = Math.min(window.devicePixelRatio, 2);
+  renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
+  renderer.setPixelRatio(dpr);
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  document.body.appendChild(renderer.domElement);
+
+  floatSupport = renderer.extensions.get('EXT_color_buffer_float');
+  ui.info.textContent += floatSupport ? '' : ' (fallback CPU, no float textures)';
+
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x87ceeb);
+  scene.fog = new THREE.Fog(0x87ceeb, 20, 80);
+
+  camera = new THREE.PerspectiveCamera(45, window.innerWidth/window.innerHeight, 0.1, 200);
+  camera.position.set(0, 5, 12);
+
+  controls = new OrbitControls(camera, renderer.domElement);
+  controls.target.set(0, 1, 0);
+  controls.update();
+
+  /* ----- Ground / Tank ----- */
+  const tankSize = 4;
+  const glassMat = new THREE.MeshPhysicalMaterial({
+    color: 0xaaaaaa,
+    transmission: 0.9,
+    thickness: 0.2,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+    depthTest: true,
+    roughness: 0.1,
+    metalness: 0.0
+  });
+
+  // tank outer box
+  const tankGeo = new THREE.BoxGeometry(tankSize, tankSize*1.5, tankSize*1.2);
+  const tank = new THREE.Mesh(tankGeo, glassMat);
+  tank.position.set(0, tankSize*0.75, 0);
+  scene.add(tank);
+
+  // tank floor (visible)
+  const floorGeo = new THREE.PlaneGeometry(tankSize*1.2, tankSize*1.2);
+  const floorMat = new THREE.MeshPhysicalMaterial({color: 0xdeb887, side: THREE.DoubleSide, roughness: 0.8});
+  const floor = new THREE.Mesh(floorGeo, floorMat);
+  floor.rotation.x = -Math.PI/2;
+  floor.position.set(0, -0.1, 0);
+  scene.add(floor);
+
+  // back wall (so we see inside)
+  const backWallGeo = new THREE.PlaneGeometry(tankSize, tankSize*1.2);
+  const backWall = new THREE.Mesh(backWallGeo, glassMat);
+  backWall.position.set(0, tankSize*0.75, -tankSize/2);
+  backWall.rotation.y = Math.PI/2;
+  scene.add(backWall);
+
+  /* ----- Fluid simulation ----- */
+  initFluid();
+
+  /* ----- Postprocessing ----- */
+  const composer = new EffectComposer(renderer);
+  composer.addPass(new RenderPass(scene, camera));
+  const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.4, 0.8, 0.2);
+  composer.addPass(new ShaderPass(bloom));
+
+  /* ----- UI handlers ----- */
+  ui.particleSlider.addEventListener('input', e=>{
+    particleCount = Math.max(1000, Math.min(100000, Number(e.target.value)));
+    ui.particleCount.textContent = particleCount;
+    resetFluid();
+  });
+  ui.gravitySlider.addEventListener('input', e=>{
+    gravity.y = Number(e.target.value);
+    ui.gravityY.textContent = Number(e.target.value).toFixed(2);
+    if(fluid&&fluid.particlePosTexture) fluid.particlePosTexture.needsUpdate = true;
+  });
+  ui.dtSlider.addEventListener('input', e=>{
+    dt = Math.max(0.001, Math.min(0.1, Number(e.target.value)));
+    ui.dtDisplay.textContent = dt.toFixed(3);
+  });
+  ui.scenario.addEventListener('change', e=>{
+    resetFluid(e.target.value);
+  });
+  ui.reset.addEventListener('click', ()=>{ resetFluid(ui.scenario.value); });
+  ui.pause.addEventListener('click', ()=>{ paused = !paused; ui.pause.textContent = paused?'Resume':'Pause'; });
+  ui.renderModeSel.addEventListener('change', e=>{
+    renderMode = e.target.value;
+  });
+  window.addEventListener('resize', onWindowResize);
+  document.getElementById('toggle-ui').addEventListener('click', toggleUI);
+
+  /* ----- Mouse stir ----- */
+  const mouse = new THREE.Vector2();
+  let isStirring = false;
+  renderer.domElement.addEventListener('pointerdown', ()=>{ isStirring = true; });
+  renderer.domElement.addEventListener('pointerup', ()=>{ isStirring = false; });
+  renderer.domElement.addEventListener('pointermove', (e)=>{
+    if(!isStirring) return;
+    mouse.set((e.clientX / window.innerWidth) * 2 - 1, -(e.clientY / window.innerHeight) * 2 + 1);
+    raycaster.setFromCamera(mouse, camera);
+    // apply force to nearby particles
+    if(fluid) fluid.applyStirForce(raycaster);
+  });
+
+  animate();
+}
+
+function onWindowResize(){
+  const dpr = Math.min(window.devicePixelRatio, 2);
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setPixelRatio(dpr);
+  if(composer) composer.setSize(window.innerWidth, window.innerHeight);
+}
+
+function toggleUI(){
+  const visible = document.getElementById('ui').style.display !== 'none';
+  document.getElementById('ui').style.display = visible ? 'none' : '';
+  document.getElementById('toggle-ui').textContent = visible? 'Show UI': 'Hide UI';
+}
+
+/* ----- Fluid SPH GPU part ----- */
+class FluidSim {
+  constructor(targetCount){
+    this.count = targetCount;
+    this.particlePosTexture = null;
+    this.particleVelTexture = null;
+    this.prevPosTexture = null;
+    this.tmpPosTexture = null;
+    this.densityTexture = null;
+    this.gridSize = 64; // simple grid for pressure
+    this.invGridSize = 1/this.gridSize;
+    this.binCount = this.gridSize*this.gridSize*this.gridSize;
+    this.bins = new Uint32Array(this.binCount);
+    this.particleProps = { mass: 0.001, restDensity: 1000, gasConst: 0.01, h: 0.3, viscosity: 0.01 };
+    this.dt = dt;
+    this.gravity = gravity.clone();
+    this.init();
+  }
+  init(){
+    // create textures: width*height >= count
+    const texSize = Math.ceil(Math.sqrt(this.count));
+    const texWidth = texSize;
+    const texHeight = texSize;
+
+    // position texture RGBA32F
+    this.particlePosTexture = new THREE.DataTexture(new Float32Array(this.count*4), texWidth, texHeight, THREE.RGBAFormat, THREE.FloatType);
+    this.particlePosTexture.format = THREE.RGBAFormat;
+    this.particlePosTexture.minFilter = THREE.NearestFilter;
+    this.particlePosTexture.magFilter = THREE.NearestFilter;
+    this.particlePosTexture.wrapS = THREE.ClampToEdgeWrapping;
+    this.particlePosTexture.wrapT = THREE.ClampToEdgeWrapping;
+
+    // velocity texture RGB32F (we don't need alpha)
+    this.particleVelTexture = new THREE.DataTexture(new Float32Array(this.count*3), texWidth, texHeight, THREE.RGBFormat, THREE.FloatType);
+    this.particleVelTexture.format = THREE.RGBFormat;
+    this.particleVelTexture.minFilter = THREE.NearestFilter;
+    this.particleVelTexture.magFilter = THREE.NearestFilter;
+    this.particleVelTexture.wrapS = THREE.ClampToEdgeWrapping;
+    this.particleVelTexture.wrapT = THREE.ClampToEdgeWrapping;
+
+    // prevPosTexture for position integration
+    this.prevPosTexture = new THREE.DataTexture(new Float32Array(this.count*4), texWidth, texHeight, THREE.RGBAFormat, THREE.FloatType);
+    this.prevPosTexture.format = THREE.RGBAFormat;
+    this.prevPosTexture.minFilter = THREE.NearestFilter;
+    this.prevPosTexture.magFilter = THREE.NearestFilter;
+
+    // init particles
+    this.initParticles();
+    this.uploadPos();
+    this.uploadVel();
+
+    // shader materials
+    this.advectMaterial = this.makeAdvectMaterial();
+    this.densityMaterial = this.makeDensityMaterial();
+    this.pressureMaterial = this.makePressureMaterial();
+    this.colorMaterial = this.makeColorMaterial();
+
+    // fullscreen quad for passes
+    const quadGeo = new THREE.PlaneGeometry(2,2);
+    this.advectPass = new ShaderPass(this.advectMaterial);
+    this.densityPass = new ShaderPass(this.densityMaterial);
+    this.pressurePass = new ShaderPass(this.pressureMaterial);
+    this.colorPass = new ShaderPass(this.colorMaterial);
+
+    composer.addPass(this.advectPass);
+    composer.addPass(this.densityPass);
+    composer.addPass(this.pressurePass);
+    composer.addPass(this.colorPass);
+  }
+  initParticles(){
+    // fill position and velocity arrays
+    const posArray = this.particlePosTexture.image.data;
+    const velArray = this.particleVelTexture.image.data;
+    const prevArray = this.prevPosTexture.image.data;
+    for(let i=0; i<this.count; i++){
+      const i4 = i*4;
+      const i3 = i*3;
+      // random small spread inside a column or depending on scenario later
+      const x = (Math.random()-0.5)*2;
+      const y = Math.random()*2 + 1; // start above floor
+      const z = (Math.random()-0.5)*2;
+      posArray[i4] = x; posArray[i4+1] = y; posArray[i4+2] = z; posArray[i4+3] = 1; // w=1
+      velArray[i3] = 0; velArray[i3+1] = 0; velArray[i3+2] = 0;
+      prevArray[i4] = posArray[i4]; prevArray[i4+1]=posArray[i4+1]; prevArray[i4+2]=posArray[i4+2]; prevArray[i4+3]=1;
+    }
+    // mark textures as updated
+    this.particlePosTexture.needsUpdate = true;
+    this.particleVelTexture.needsUpdate = true;
+    this.prevPosTexture.needsUpdate = true;
+  }
+  uploadPos(){ /* already in texture */ }
+  uploadVel(){ /* already in texture */ }
+
+  makeAdvectMaterial(){
+    const vertex = /* glsl */ `
+      varying vec2 vUv;
+      void main(){
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0);
+      }
+    `;
+    const fragment = /* glsl */ `
+      uniform sampler2D posTex;
+      uniform sampler2D velTex;
+      uniform sampler2D prevPosTex;
+      uniform float dt;
+      uniform vec3 gravity;
+      uniform int totalCount;
+      varying vec2 vUv;
+
+      void main(){
+        // map uv to particle index
+        vec2 texSize = textureSize(posTex,0);
+        int idx = int(vUv.x * totalCount); // simplified: assumes 1D mapping
+        // fetch position and velocity
+        vec4 pos = texelFetch(posTex, ivec2(idx % int(texSize.x), idx / int(texSize.x)), 0);
+        vec3 vel = texture(velTex, vUv).rgb; // simplified
+        // simple Euler integration
+        vec3 newPos = pos.xyz + vel * dt + gravity * dt * dt * 0.5;
+        // collision with tank walls (simple AABB)
+        const float half = 2.0; // tank half-size
+        if(newPos.x < -half) newPos.x = -half;
+        if(newPos.x >  half) newPos.x =  half;
+        if(newPos.y < -half) newPos.y = -half; // floor
+        if(newPos.y >  half) newPos.y =  half;
+        if(newPos.z < -half) newPos.z = -half;
+        if(newPos.z >  half) newPos.z =  half;
+        // write new position and velocity (velocity unchanged for now)
+        gl_FragColor = vec4(newPos, 1.0);
+        // also output new velocity (same as old for now)
+      }
+    `;
+    return new THREE.ShaderMaterial({ vertexShader: vertex, fragmentShader: fragment, transparent: false });
+  }
+  makeDensityMaterial(){ /* placeholder */ }
+  makePressureMaterial(){ /* placeholder */ }
+  makeColorMaterial(){
+    const frag = /* glsl */ `
+      uniform sampler2D posTex;
+      uniform float time;
+      varying vec2 vUv;
+      void main(){
+        vec4 pos = texelFetch(posTex, ivec2(vUv.x*200.0, vUv.y*200.0), 0);
+        // simple color based on height
+        float h = pos.y;
+        vec3 col = mix(vec3(0.0,0.4,1.0), vec3(0.0,0.7,1.0), h);
+        gl_FragColor = vec4(col, 0.8);
+      }
+    `;
+    return new THREE.ShaderMaterial({ vertexShader: /* minimal */ `void main(){gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0);}`, fragmentShader: frag, transparent: true });
+  }
+  applyStirForce(ray){
+    // very simple: add impulse to particles near ray origin
+    // we just offset a few particles - not physically accurate but demonstrates interaction
+    const dir = new THREE.Vector3(
+      (Math.random()-0.5)*2,
+      (Math.random()-0.5)*2,
+      (Math.random()-0.5)*2
+    ).normalize().multiplyScalar(5);
+    const affected = Math.min(20, this.count);
+    for(let i=0; i<affected; i++){
+      const i3 = i*3;
+      const vel = this.particleVelTexture.image.data.slice(i3, i3+3);
+      vel[0]+=dir.x; vel[1]+=dir.y; vel[2]+=dir.z;
+      // wrap back into texture? we'll just mark needsUpdate
+    }
+    this.particleVelTexture.needsUpdate = true;
+  }
+  step(){
+    if(paused) return;
+    const start = performance.now();
+    // 1) advect positions
+    this.adectPass.render();
+    // 2) density estimation (skip full SPH for now)
+    // 3) pressure solve (skip)
+    // 4) color pass
+    this.colorPass.render();
+    const end = performance.now();
+    ui.info.textContent = `FPS: ~${(1000/(end-start)).toFixed(1)} | Particles: ${this.count} | Sim time: ${(end-start).toFixed(2)}ms`;
+  }
+}
+const fluid = null; // will init after three.js ready
+
+function initFluid(){
+  // destroy previous if any
+  if(window.fluid){
+    // textures etc will be garbage collected
+  }
+  window.fluid = new FluidSim(particleCount);
+}
+function resetFluid(scenario){
+  if(window.fluid){
+    // just reinitialize
+    window.fluid = new FluidSim(particleCount);
+    // scenario specific init could be added here
+  }
+}
+function animate(){
+  requestAnimationFrame(animate);
+  if(!paused){
+    fluid.step();
+  }
+  controls.update();
+  renderer.render(scene, camera);
+}
+initThree();
+</script>
+</body>
+</html>
