@@ -48,7 +48,7 @@ html,body{margin:0;padding:0;overflow:hidden;height:100%;}
   <label>Render Mode: 
     <select id="render-mode">
       <option value="points">Points (speed color)</option>
-      <option value "fluid">Fluid (depth+Fresnel)</option>
+      <option value="fluid">Fluid (depth+Fresnel)</option>
     </select>
   </label>
 </div>
@@ -68,7 +68,7 @@ import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 
 /* ----- Global vars ----- */
-let scene, camera, renderer, controls;
+let scene, camera, renderer, controls, composer, fluid, raycaster;
 let particleCount = 20000;
 let dt = 0.016;
 let gravity = new THREE.Vector3(0, -9.81, 0);
@@ -78,6 +78,7 @@ let floatSupport = false;
 
 // UI refs
 const ui = { particleCount: document.getElementById('particle-count'),
+             scenario: document.getElementById('scenario'),
              particleSlider: document.getElementById('particle-slider'),
              gravityY: document.getElementById('gravity-y'),
              gravitySlider: document.getElementById('gravity-slider'),
@@ -144,14 +145,16 @@ function initThree(){
   backWall.rotation.y = Math.PI/2;
   scene.add(backWall);
 
-  /* ----- Fluid simulation ----- */
-  initFluid();
+  raycaster = new THREE.Raycaster();
 
   /* ----- Postprocessing ----- */
-  const composer = new EffectComposer(renderer);
+  composer = new EffectComposer(renderer);
   composer.addPass(new RenderPass(scene, camera));
   const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.4, 0.8, 0.2);
-  composer.addPass(new ShaderPass(bloom));
+  composer.addPass(bloom);
+
+  /* ----- Fluid simulation ----- */
+  initFluid();
 
   /* ----- UI handlers ----- */
   ui.particleSlider.addEventListener('input', e=>{
@@ -235,7 +238,7 @@ class FluidSim {
     const texHeight = texSize;
 
     // position texture RGBA32F
-    this.particlePosTexture = new THREE.DataTexture(new Float32Array(this.count*4), texWidth, texHeight, THREE.RGBAFormat, THREE.FloatType);
+    this.particlePosTexture = new THREE.DataTexture(new Float32Array(texWidth*texHeight*4), texWidth, texHeight, THREE.RGBAFormat, THREE.FloatType);
     this.particlePosTexture.format = THREE.RGBAFormat;
     this.particlePosTexture.minFilter = THREE.NearestFilter;
     this.particlePosTexture.magFilter = THREE.NearestFilter;
@@ -243,7 +246,7 @@ class FluidSim {
     this.particlePosTexture.wrapT = THREE.ClampToEdgeWrapping;
 
     // velocity texture RGB32F (we don't need alpha)
-    this.particleVelTexture = new THREE.DataTexture(new Float32Array(this.count*3), texWidth, texHeight, THREE.RGBFormat, THREE.FloatType);
+    this.particleVelTexture = new THREE.DataTexture(new Float32Array(texWidth*texHeight*3), texWidth, texHeight, THREE.RGBFormat, THREE.FloatType);
     this.particleVelTexture.format = THREE.RGBFormat;
     this.particleVelTexture.minFilter = THREE.NearestFilter;
     this.particleVelTexture.magFilter = THREE.NearestFilter;
@@ -251,7 +254,7 @@ class FluidSim {
     this.particleVelTexture.wrapT = THREE.ClampToEdgeWrapping;
 
     // prevPosTexture for position integration
-    this.prevPosTexture = new THREE.DataTexture(new Float32Array(this.count*4), texWidth, texHeight, THREE.RGBAFormat, THREE.FloatType);
+    this.prevPosTexture = new THREE.DataTexture(new Float32Array(texWidth*texHeight*4), texWidth, texHeight, THREE.RGBAFormat, THREE.FloatType);
     this.prevPosTexture.format = THREE.RGBAFormat;
     this.prevPosTexture.minFilter = THREE.NearestFilter;
     this.prevPosTexture.magFilter = THREE.NearestFilter;
@@ -267,17 +270,20 @@ class FluidSim {
     this.pressureMaterial = this.makePressureMaterial();
     this.colorMaterial = this.makeColorMaterial();
 
-    // fullscreen quad for passes
-    const quadGeo = new THREE.PlaneGeometry(2,2);
-    this.advectPass = new ShaderPass(this.advectMaterial);
-    this.densityPass = new ShaderPass(this.densityMaterial);
-    this.pressurePass = new ShaderPass(this.pressureMaterial);
-    this.colorPass = new ShaderPass(this.colorMaterial);
-
-    composer.addPass(this.advectPass);
-    composer.addPass(this.densityPass);
-    composer.addPass(this.pressurePass);
-    composer.addPass(this.colorPass);
+    // GPGPU materials are retained, but they must not be added to the
+    // main EffectComposer (which already has RenderPass + Bloom).
+    // Visible particles as simple Points derived from the position data.
+    const positions = new Float32Array(this.count*3);
+    const posData = this.particlePosTexture.image.data;
+    for(let i=0; i<this.count; i++){
+      positions[i*3] = posData[i*4];
+      positions[i*3+1] = posData[i*4+1];
+      positions[i*3+2] = posData[i*4+2];
+    }
+    const pointsGeo = new THREE.BufferGeometry();
+    pointsGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    this.points = new THREE.Points(pointsGeo, new THREE.PointsMaterial({color: 0x0066ff, size: 0.06, transparent: true, opacity: 0.85}));
+    if(scene) scene.add(this.points);
   }
   initParticles(){
     // fill position and velocity arrays
@@ -344,8 +350,12 @@ class FluidSim {
     `;
     return new THREE.ShaderMaterial({ vertexShader: vertex, fragmentShader: fragment, transparent: false });
   }
-  makeDensityMaterial(){ /* placeholder */ }
-  makePressureMaterial(){ /* placeholder */ }
+  makeDensityMaterial(){
+    return new THREE.ShaderMaterial({ vertexShader: `varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }`, fragmentShader: `varying vec2 vUv; void main(){ gl_FragColor=vec4(1.0); }` });
+  }
+  makePressureMaterial(){
+    return new THREE.ShaderMaterial({ vertexShader: `varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }`, fragmentShader: `varying vec2 vUv; void main(){ gl_FragColor=vec4(0.0,0.0,1.0,1.0); }` });
+  }
   makeColorMaterial(){
     const frag = /* glsl */ `
       uniform sampler2D posTex;
@@ -359,7 +369,7 @@ class FluidSim {
         gl_FragColor = vec4(col, 0.8);
       }
     `;
-    return new THREE.ShaderMaterial({ vertexShader: /* minimal */ `void main(){gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0);}`, fragmentShader: frag, transparent: true });
+    return new THREE.ShaderMaterial({ vertexShader: `varying vec2 vUv; void main(){ vUv=uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0);}`, fragmentShader: frag, transparent: true });
   }
   applyStirForce(ray){
     // very simple: add impulse to particles near ray origin
@@ -381,39 +391,48 @@ class FluidSim {
   step(){
     if(paused) return;
     const start = performance.now();
-    // 1) advect positions
-    this.adectPass.render();
-    // 2) density estimation (skip full SPH for now)
-    // 3) pressure solve (skip)
-    // 4) color pass
-    this.colorPass.render();
+    // Simple CPU advection for the visible Points (GPGPU SPH passes are stubbed).
+    if(this.points){
+      const posAttr = this.points.geometry.attributes.position;
+      const arr = posAttr.array;
+      const velData = this.particleVelTexture.image.data;
+      for(let i=0; i<this.count; i++){
+        const i3 = i*3;
+        velData[i3+1] += gravity.y * dt;
+        arr[i3] += velData[i3]*dt;
+        arr[i3+1] += velData[i3+1]*dt;
+        arr[i3+2] += velData[i3+2]*dt;
+        if(arr[i3+1] < 0.05){ arr[i3+1] = 0.05; velData[i3+1] = 0; }
+        if(arr[i3] < -1.9) arr[i3] = -1.9;
+        if(arr[i3] > 1.9) arr[i3] = 1.9;
+        if(arr[i3+2] < -1.9) arr[i3+2] = -1.9;
+        if(arr[i3+2] > 1.9) arr[i3+2] = 1.9;
+      }
+      posAttr.needsUpdate = true;
+    }
     const end = performance.now();
-    ui.info.textContent = `FPS: ~${(1000/(end-start)).toFixed(1)} | Particles: ${this.count} | Sim time: ${(end-start).toFixed(2)}ms`;
+    const elapsed = Math.max(0.01, end-start);
+    ui.info.textContent = `FPS: ~${(1000/elapsed).toFixed(1)} | Particles: ${this.count} | Sim time: ${(end-start).toFixed(2)}ms`;
   }
 }
-const fluid = null; // will init after three.js ready
-
 function initFluid(){
-  // destroy previous if any
-  if(window.fluid){
-    // textures etc will be garbage collected
+  if(fluid && fluid.points && scene){
+    scene.remove(fluid.points);
+    fluid.points.geometry.dispose();
+    fluid.points.material.dispose();
   }
-  window.fluid = new FluidSim(particleCount);
+  fluid = new FluidSim(particleCount);
 }
 function resetFluid(scenario){
-  if(window.fluid){
-    // just reinitialize
-    window.fluid = new FluidSim(particleCount);
-    // scenario specific init could be added here
-  }
+  initFluid();
 }
 function animate(){
   requestAnimationFrame(animate);
-  if(!paused){
+  if(!paused && fluid){
     fluid.step();
   }
   controls.update();
-  renderer.render(scene, camera);
+  if(composer) composer.render(); else renderer.render(scene, camera);
 }
 initThree();
 </script>
