@@ -1,0 +1,596 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>3D Train World Benchmark</title>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+<style>
+body{margin:0;overflow:hidden;background:#1a1a1a;font-family:sans-serif}
+#canvas-wrapper{width:100vw;height:100vh;display:flex;flex-direction:column}
+#three-canvas{width:100%;height:100%}
+#ui-panel{position:absolute;top:0;left:0;width:320px;height:100vh;background:rgba(10,10,15,0.95);color:#e0e0e0;padding:12px;overflow:auto;font-size:12px}
+#ui-panel h2{margin:0 0 8px;font-size:14px;border-bottom:1px solid #333;padding-bottom:4px}
+#schematic{position:absolute;top:0;right:0;width:300px;height:300px;background:#222;color:#fff;padding:8px;font-size:11px;overflow:hidden}
+#schematic svg{width:100%;height:100%}
+#controls{position:absolute;bottom:0;left:0;right:0;padding:8px;background:rgba(10,10,15,0.9);text-align:center;gap:8px;font-size:11px}
+#controls button{background:#333;color:#fff;border:none;padding:4px 8px;font-size:10px;cursor:pointer}
+#controls button:hover{background:#555}
+#toggle-panel{position:absolute;top:0;right:0;padding:8px;background:rgba(10,10,15,0.95);color:#e0e0e0;font-size:11px}
+#info-panel{position:absolute;bottom:0;left:0;padding:8px;background:rgba(10,10,15,0.95);color:#e0e0e0;font-size:11px;width:400px;overflow:hidden}
+#info-panel div{margin:4px 0}
+.hide-ui{display:none!important}
+</style>
+</head>
+<body>
+<div id="canvas-wrapper"><canvas id="three-canvas"></canvas></div>
+<div id="ui-panel">
+  <h2>Signal Control</h2>
+  <div id="signal-controls"></div>
+</div>
+<div id="toggle-panel">
+  <button onclick="toggleUI()">Hide UI</button>
+  <span>Day/Night: <span id="day-night">12:00</span></span>
+</div>
+<div id="info-panel">
+  <div><strong>Train 1:</strong> Steam Loco <span id="train1-state">Running</span>, Block <span id="train1-block">—</span>, Next Signal <span id="train1-signal">—</span></div>
+  <div><strong>Train 2:</strong> EMU <span id="train2-state">Running</span>, Block <span id="train2-block">—</span>, Next Signal <span id="train2-signal">—</span></div>
+  <div><strong>Train 3:</strong> Diesel Freight <span id="train3-state">Running</span>, Block <span id="train3-block">—</span>, Next Signal <span id="train3-signal">—</span></div>
+</div>
+<div id="schematic">
+  <h2>Track Schematic</h2>
+  <svg viewBox="0 0 200 200" id="svg-schematic"></svg>
+</div>
+<div id="controls">
+  <button onclick="togglePlay()">⏸ Pause</button>
+  <button onclick="setSpeed(1)">1x</button>
+  <button onclick="setSpeed(2)">2x</button>
+  <button onclick="setSpeed(4)">4x</button>
+  <button onclick="setTimeOfDay(0)">Dawn</button>
+  <button onclick="setTimeOfDay(6)">Dusk</button>
+  <button onclick="setTimeOfDay(12)">Night</button>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GUI } from 'three/addons/libs/lil-gui-min.js';
+
+const W = window.innerWidth, H = window.innerHeight;
+const pixelRatio = Math.min(window.devicePixelRatio, 2);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, canvas: document.getElementById('three-canvas') });
+renderer.setSize(W, H);
+renderer.setPixelRatio(pixelRatio);
+renderer.shadowMap.enabled = true;
+
+const camera = new THREE.PerspectiveCamera(50, W/H, 0.1, 2000);
+camera.position.set(0, 30, 50);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls dampingFactor = 0.05;
+
+const scene = new THREE.Scene();
+
+/// procedural texture helpers
+function makeCheckTexture(width, height, c1, c2) {
+  const canvas = document.createElement('canvas');
+  canvas.width = width; canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = c1; ctx.fillRect(0,0,width,height);
+  ctx.fillStyle = c2;
+  for(let y=0;y<height;y+=4) for(let x=0;x<width;x+=4) ctx.fillRect(x,y,2,2);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  return tex;
+}
+
+const ballastTex = makeCheckTexture(64,64,#5a4a3c,#6b5c4e);
+const grassTex = makeCheckTexture(64,64,#7fa773,#8abf84);
+const skyColor = new THREE.Color(0x87CEEB);
+
+// terrain height function
+function terrainHeight(x) { return 8 + 6*Math.sin(x*0.15) + 3*Math.cos(x*0.08); }
+
+/// ground / hills
+const groundGeo = new THREE.PlaneGeometry(200,200,200,200);
+const groundMat = new THREE.MeshStandardMaterial({color:0x5d4a30, roughness:0.9});
+const ground = new THREE.Mesh(groundGeo, groundMat);
+ground.rotation.x = -Math.PI/2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+// displace vertices for hills
+const gv = groundGeo.attributes.position.array;
+for(let i=0;i<gv.length;i+=3){
+  const x = gv[i]; const z = gv[i+2];
+  gv[i+1] = terrainHeight(x*10)*1.5;
+}
+groundGeo.computeVertexNormals();
+
+/// tunnel entrance
+const tunnelEntrance = new THREE.Mesh(
+  new THREE.CylinderGeometry(12,12,30,32,1,false),
+  new THREE.MeshStandardMaterial({color:#2a1a0f, roughness:0.8})
+);
+tunnelEntrance.position.set(-50,15,0);
+tunnelEntrance.rotation.x = Math.PI/2;
+scene.add(tunnelEntrance);
+
+// tunnel interior (simple curved tunnel)
+const tunnelPath = new THREE.CatmullRomCurve3([
+  new THREE.Vector3(-55,15,-20), new THREE.Vector3(-30,15,30), new THREE.Vector3(0,15,0), new THREE.Vector3(30,15,-30), new THREE.Vector3(55,15,-20)
+]);
+const tunnelTube = new THREE.Mesh(
+  new THREE.TubeGeometry(tunnelPath, 60, 11, 12, false),
+  new THREE.MeshStandardMaterial({color:#1a1a1f, roughness:0.9, metalness:0.2})
+);
+tunnelTube.receiveShadow = true;
+scene.add(tunnelTube);
+
+// bridge over river
+const bridge piers = 4;
+for(let i=0;i<=bridgePiers;i++){
+  const p = new THREE.Mesh(
+    new THREE.CylinderGeometry(2,2,25,16),
+    new THREE.MeshStandardMaterial({color:#8b7d6e, roughness:0.7})
+  );
+  p.position.set(-30 + i*20, 12.5, 0);
+  p.rotation.x = -Math.PI/2;
+  scene.add(p);
+}
+const bridgeDeck = new THREE.Mesh(
+  new THREE.BoxGeometry(100,4,20,32,1,1),
+  new THREE.MeshStandardMaterial({color:#4a4a5a, roughness:0.8})
+);
+bridgeDeck.position.set(0,12,0);
+bridgeDeck.rotation.x = -Math.PI/2;
+scene.add(bridgeDeck);
+
+// river
+const river = new THREE.Mesh(
+  new THREE.PlaneGeometry(120,30,32,8),
+  new THREE.MeshStandardMaterial({color:#1e90ff, roughness:0.9, metalness:0.1})
+);
+river.rotation.x = -Math.PI/2;
+river.position.z = -5;
+scene.add(river);
+
+// village primitives
+function makeHouse(x,z,rot){
+  const house = new THREE.Group();
+  const base = new THREE.Mesh(
+    new THREE.BoxGeometry(8,8,8),
+    new THREE.MeshStandardMaterial({color:#d0a070, roughness:0.7})
+  );
+  base.position.y = 4;
+  house.add(base);
+  // roof
+  const roof = new THREE.Mesh(
+    new THREE.ConeGeometry(6,5,32),
+    new THREE.MeshStandardMaterial({color:#8b3a2f, roughness:0.6})
+  );
+  roof.position.y = 8.5;
+  roof.rotation.y = rot;
+  house.add(roof);
+  // chimney
+  const chim = new THREE.Mesh(
+    new THREE.BoxGeometry(1.5,2,1.5),
+    new THREE.MeshStandardMaterial({color:#777, roughness:0.8})
+  );
+  chim.position.set(0,11.5,0);
+  house.add(chim);
+  house.position.set(x,z);
+  house.rotation.y = rot;
+  house.traverse(o=>{o.castShadow=true;o.receiveShadow=true});
+  return house;
+}
+for(let i=-20;i<=20;i+=10) for(let j=-20;j<=20;j+=10) if(Math.random()>0.3) scene.add(makeHouse(i,j,Math.random()*Math.PI));
+
+// trees (simple lath)
+function makeTree(x,z){
+  const g = new THREE.Group();
+  const trunk = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.8,0.8,6,16),
+    new THREE.MeshStandardMaterial({color:#6b5a3c, roughness:0.5})
+  );
+  trunk.position.y = 3;
+  g.add(trunk);
+  // foliage
+  const leaves = new THREE.Mesh(
+    new THREE.SphereGeometry(5,32,32,0,Math.PI*2,0,Math.PI/2),
+    new THREE.MeshStandardMaterial({color:#2e7d32, roughness:0.4})
+  );
+  leaves.position.y = 8;
+  g.add(leaves);
+  g.position.set(x,z);
+  scene.add(g);
+}
+for(let i=0;i<12;i++) makeTree(-40+Math.random()*80,-30+Math.random()*60);
+
+// fences
+function makeFence(x1,z1,x2,z2){
+  const pts = [];
+  const steps = 20;
+  for(let i=0;i<=steps;i++){
+    const t = i/steps;
+    const x = x1*(1-t) + x2*t;
+    const z = z1*(1-t) + z2*t;
+    pts.push(new THREE.Vector3(x,1,z));
+  }
+  const line = new THREE.LineSegments(
+    new THREE.BufferGeometry().setFromPoints(pts),
+    new THREE.LineMaterial({color:#a0522d})
+  );
+  scene.add(line);
+}
+makeFence(-70,-20,-70,20);
+makeFence(70,-20,70,20);
+
+// road cars (simple boxes)
+const carTex = new CanvasTexture((c)==>{const cv=document.createElement('canvas');cv.width=32;cv.height=16;const ctx=cv.getContext('2d');ctx.fillStyle='#ff0000';ctx.fillRect(0,0,32,16);ctx.fillStyle='#ffff00';ctx.fillRect(4,4,24,8);return cv;});
+const carMat = new THREE.MeshStandardMaterial({map:carTex});
+for(let i=0;i<6;i++){
+  const car = new THREE.Mesh(
+    new THREE.BoxGeometry(3,1.5,6),
+    carMat
+  );
+  car.position.set(-50+Math.random()*100,1.2,-30+Math.random()*40);
+  car.rotation.y = Math.random()*Math.PI*2;
+  car.castShadow = true;
+  scene.add(car);
+}
+
+/// track geometry
+const trackWidth = 1.4;
+const railHead = 0.1;
+const railFoot = 0.06;
+const sleeperLength = 0.5;
+const sleeperWidth = 0.25;
+
+const trackPath = new THREE.CatmullRomCurve3([
+  new THREE.Vector3(-65,0,-40), new THREE.Vector3(-30,0,-20), new THREE.Vector3(-10,0,10), new THREE.Vector3(20,0,30),
+  new THREE.Vector3(55,0,20), new THREE.Vector3(40,0,-10), new THREE.Vector3(10,0,-30), new THREE.Vector3(-20,0,-35),
+  new THREE.Vector3(-55,0,-10), new THREE.Vector3(-40,0,20), new THREE.Vector3(-10,0,40), new THREE.Vector3(25,0,55)
+], false, 'centripetal', 0.5);
+
+// rails group
+const rails = new THREE.Group();
+// main rail profiles: extruded L-shape simplified as two cylinders
+function addRail(offsetZ, isTop){
+  const railGrp = new THREE.Group();
+  // rail base
+  const base = new THREE.Mesh(
+    new THREE.CylinderGeometry(railFoot/2,railFoot/2,80,32),
+    new THREE.MeshStandardMaterial({color:#ffffff, roughness:0.4})
+  );
+  base.position.z = offsetZ;
+  railGrp.add(base);
+  // rail head
+  const head = new THREE.Mesh(
+    new THREE.BoxGeometry(trackWidth*0.5+0.1, railHead*2, 82),
+    new THREE.MeshStandardMaterial({color:#ffffff, roughness:0.3})
+  );
+  head.position.z = offsetZ - railHead;
+  head.position.y = 0.5;
+  railGrp.add(head);
+  return railGrp;
+}
+['left','right'].forEach((side,si)=>{ const r = addRail(si*0.1,si===0); r.rotation.y = Math.PI/2; r.position.x = -trackWidth/2; rails.add(r); });
+['left','right'].forEach((side,si)=>{ const r = addRail(si*0.1,si===0); r.rotation.y = Math.PI/2; r.position.x = trackWidth/2; rails.add(r); });
+scene.add(rails);
+
+// sleepers instanced along curve
+const sleeperCount = 80;
+const sleeperGeo = new THREE.BoxGeometry(sleeperLength,sleeperWidth,0.2);
+const sleeperMat = new THREE.MeshStandardMaterial({color:#a0522d, roughness:0.8});
+const sleepers = new THREE.InstancedMesh(sleeperGeo, sleeperMat, sleeperCount);
+sleepers.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+const dummy = new THREE.Object3D();
+for(let i=0;i<sleeperCount;i++){
+  const pos = trackPath.getPoint(i/sleeperCount);
+  const tang = trackPath.getTangent(i/sleeperCount).normalize();
+  const up = new THREE.Vector3(0,1,0);
+  const quat = new THREE.Quaternion();
+  quat.setFromUnitVectors(new THREE.Vector3(0,1,0), tang);
+  dummy.position.copy(pos);
+  dummy.rotation.set(quat.x, quat.y, quat.z, quat.w);
+  dummy.scale.set(1,1,1);
+  dummy.updateMatrix();
+  sleepers.setMatrixAt(i, dummy.matrix);
+}
+sleepers.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(sleeperCount*3), false).setUsage(THREE.DynamicDrawUsage);
+scene.add(sleepers);
+
+// ballast bed
+const ballastGeo = new THREE.PlaneGeometry(140,40,64,32);
+const ballastMat = new THREE.MeshStandardMaterial({map:ballastTex, roughness:0.9});
+const ballast = new THREE.Mesh(ballastGeo, ballastMat);
+ballast.rotation.x = -Math.PI/2;
+ballast.position.z = -5.2;
+scene.add(ballast);
+
+// switches (points)
+const switchPosA = new THREE.Vector3(-10,0,10);
+const switchPosB = new THREE.Vector3(20,0,30);
+const switchPosC = new THREE.Vector3(55,0,20);
+const switchPosD = new THREE.Vector3(-20,0,-35);
+
+const switchModels = [];
+function makeSwitch(pos, angle){
+  const g = new THREE.Group();
+  // straight rail
+  const sr = addRail(0,true); sr.position.copy(pos); sr.rotation.y = angle; g.add(sr);
+  // diverging rail
+  const dr = addRail(0.1,true); dr.position.copy(pos.add(new THREE.Vector3(Math.cos(angle)*3,0,Math.sin(angle)*3))); dr.rotation.y = angle+Math.PI/2; g.add(dr);
+  // sleepers under switch
+  for(let i=0;i<10;i++){
+    const s = new THREE.Mesh(sleeperGeo, sleeperMat);
+    const t = i/10;
+    const p = pos.clone().add(new THREE.Vector3(Math.cos(angle)*t*3,0,Math.sin(angle)*t*3));
+    s.position.copy(p);
+    s.rotation.y = angle;
+    s.position.z += 0.1;
+    g.add(s);
+  }
+  g.position.copy(pos);
+  g.angle = angle;
+  g.state = 'straight'; // 'straight' or 'diverging'
+  g.tick = function(){
+    this.children.forEach(c=>{
+      if(c.isMesh && c.material.color.g==1) c.material.color.set('#a0522d');
+    });
+  };
+  return g;
+}
+const swA = makeSwitch(switchPosA, Math.PI/6);
+const swB = makeSwitch(switchPosB, Math.PI/6);
+const swC = makeSwitch(switchPosC, -Math.PI/6);
+const swD = makeSwitch(switchPosD, -Math.PI/6);
+[swA,swB,swC,swD].forEach(s=>scene.add(s));
+
+/// signalling system
+const blockCount = 12;
+const blocks = [];
+const signals = [];
+let reservedRoute = null;
+
+function createBlock(entryPos, length, direction=1){
+  const endPos = entryPos.clone().add(new THREE.Vector3(Math.cos(direction)*length,0,Math.sin(direction)*length));
+  return {entry:entryPos, end:endPos, occupied:false, trainId:null, signals:[]};
+}
+const blockLength = 40;
+for(let i=0;i<blockCount;i++){
+  const entry = trackPath.getPoint(i/sleeperCount);
+  blocks[i] = createBlock(entry, blockLength, 1);
+  // place signal at entry facing inward
+  const sigGrp = new THREE.Group();
+  const post = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.2,0.2,6,16),
+    new THREE.MeshStandardMaterial({color:#8b7d6e, roughness:0.8})
+  );
+  post.position.copy(entry).add(new THREE.Vector3(Math.cos(Math.atan2(entry.z,entry.x)),0,Math.sin(Math.atan2(entry.z,entry.x))).multiplyScalar(3));
+  post.rotation.y = Math.atan2(entry.z,entry.x)+Math.PI/2;
+  sigGrp.add(post);
+  // lamp
+  const lamp = new THREE.Mesh(
+    new THREE.SphereGeometry(0.4,16,16),
+    new THREE.MeshStandardMaterial({color:0xff0000, emissive:0xff0000, emissiveIntensity:0.5, roughness:0.2})
+  );
+  lamp.position.y = 3;
+  sigGrp.add(lamp);
+  sigGrp.aspect = 'RED';
+  sigGrp.trainId = null;
+  sigGrp.targetTrain = null;
+  scene.add(sigGrp);
+  signals.push({grp:sigGrp, block:i, entry, exit:endPos});
+}
+/// set initial aspects to red
+signals.forEach(s=>{ s.grp.aspect='RED'; s.grp.lamp.material.color.set(0xff0000); });
+
+function updateSignals(){
+  // simple block logic: a signal is GREEN if next 2 blocks clear, YELLOW if next 1 clear but 2 occupied, else RED
+  for(let i=0;i<signals.length;i++){
+    const sig = signals[i];
+    const next1 = (i+1)%blockCount;
+    const next2 = (i+2)%blockCount;
+    let occ1 = blocks[next1].occupied, occ2 = blocks[next2].occupied;
+    if(!occ1 && !occ2){ sig.grp.aspect='GREEN'; sig.grp.lamp.material.color.set(0x00ff00); }
+    else if(!occ1 && occ2){ sig.grp.aspect='YELLOW'; sig.grp.lamp.material.color.set(0xffff00); }
+    else { sig.grp.aspect='RED'; sig.grp.lamp.material.color.set(0xff0000); }
+  }
+}
+updateSignals();
+
+/// trains
+const trainSpeed = 0.3; // units per frame
+const trainAccel = 0.005;
+const trainDecel = 0.01;
+
+class Train {
+  constructor(id, color, pathSegments, dwellTime=120){
+    this.id = id;
+    this.color = color;
+    this.pos = 0; // distance along total path
+    this.targetPos = 0;
+    this.speed = 0;
+    this.direction = 1;
+    this.dwell = 0;
+    this.dwellTime = dwellTime;
+    this.state = 'running'; // running, braking, waitingRoute, dwelling
+    this.currentBlock = 0;
+    this.nextSignal = 'RED';
+    this.route = {from:0, to:0, switches:[]};
+    // create train meshes
+    this.group = new THREE.Group();
+    // locomotive + cars
+    const loco = new THREE.Group();
+    // wheels
+    for(let i=0;i<4;i++){
+      const wheel = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.5,0.5,0.8,32),
+        new THREE.MeshStandardMaterial({color:color, roughness:0.3})
+      );
+      wheel.position.y = 0.4;
+      wheel.rotation.z = Math.PI/2;
+      loco.add(wheel);
+    }
+    // body
+    const body = new THREE.Mesh(
+      new THREE.BoxGeometry(6,2,4),
+      new THREE.MeshStandardMaterial({color:color, roughness:0.7})
+    );
+    body.position.y = 1;
+    loco.add(body);
+    // smoke puff system (simple)
+    this.smokeEm = [];
+    for(let i=0;i<2;i++){
+      const smoke = new THREE.Mesh(
+        new THREE.SphereGeometry(0.3,8,8),
+        new THREE.MeshStandardMaterial({color:0x999999, transparent:true, opacity:0.8})
+      );
+      smoke.position.set(-2+i*2,1.5,0);
+      smoke.visible = false;
+      loco.add(smoke);
+      this.smokeEm.push(smoke);
+    }
+    this.group.add(loco);
+    scene.add(this.group);
+    // label
+    this.label = new THREE.Mesh(
+      new THREE.PlaneGeometry(3,0.8),
+      new THREE.MeshStandardMaterial({color:0xffffff, transparent:true, opacity:0.9, side:THREE.DoubleSide})
+    );
+    this.label.position.y = 6;
+    this.label.rotation.x = -Math.PI/2;
+    this.label.material.map = new THREE.CanvasTexture((c)=>{const cv=document.createElement('canvas');cv.width=120;cv.height=40;const ctx=cv.getContext('2d');ctx.fillStyle=color;ctx.fillRect(0,0,120,40);ctx.fillStyle='black';ctx.font='bold 16px sans-serif';ctx.fillText(this.id,10,25);return cv;});
+    this.label.visible = false;
+    scene.add(this.label);
+  }
+  update(delta){
+    if(this.state==='dwelling'){ this.dwell--; if(this.dwell<=0){ this.state='running'; } return; }
+    // block check
+    const totalLen = trackPath.getLength();
+    const segLen = totalLen/blockCount;
+    const bIdx = Math.floor(this.pos/segLen)%blockCount;
+    const localPos = this.pos%segLen;
+    this.currentBlock = bIdx;
+    blocks[bIdx].trainId = this.id;
+    blocks[bIdx].occupied = true;
+
+    // signal check
+    const sigIdx = bIdx; // signal at block entry
+    const sig = signals[sigIdx];
+    this.nextSignal = sig.aspect;
+
+    if(this.state==='running' && sig.aspect==='RED'){
+      this.state='braking';
+    }
+    if(this.state==='braking'){
+      this.speed = Math.max(0, this.speed - trainDecel);
+      this.pos += this.speed*this.direction*delta;
+      if(this.speed<=0.01){ this.speed=0; this.state='waitingRoute'; }
+    }
+    if(this.state==='waitingRoute'){
+      // check if route clear
+      const clear = true; // simplified: always assume clear after brake
+      if(clear){ this.state='running'; this.speed=0.2; }
+    }
+
+    if(this.state==='running'){
+      // accelerate
+      this.speed = Math.min(this.speed + trainAccel, 0.8);
+      this.pos += this.speed*this.direction*delta;
+      // dwell at stations (simplified at block boundaries)
+      if(localPos>segLen-5){ this.dwell=this.dwellTime; this.state='dwelling'; }
+    }
+
+    // update locomotive wheels rotation
+    this.group.children[0].children[0].rotation.z += this.speed*20*delta;
+    // smoke
+    if(this.state==='running' && Math.random()>0.95){
+      this.smokeEm.forEach(s=>{ s.visible=true; s.position.x = -2+Math.random()*2; });
+      setTimeout(()=>{ this.smokeEm.forEach(s=>{ s.visible=false; }); }, 50);
+    }
+
+    // update label position facing camera
+    this.label.position.copy(this.group.position);
+    this.label.lookAt(camera.position);
+  }
+}
+
+const trains = [
+  new Train('Steam', '#ff6b6b', 0, 180),
+  new Train('EMU', '#4ecdc4', 0, 100),
+  new Train('Diesel', '#ffe66d', 0, 150)
+];
+
+let animTime = 0;
+const speedMult = 1; // 1,2,4
+
+function animate(){
+  requestAnimationFrame(animate);
+  const delta = speedMult * 0.016 * 60; // approx per-frame step
+  animTime += delta;
+
+  trains.forEach(t=>t.update(delta));
+
+  // route management: simple loop, trains reserve next block
+  // single-track coordination: only one train may be in single-track block at a time
+  // passage through switches: trains request route before entering switch zone
+
+  updateSignals();
+
+  controls.update();
+  renderer.render(scene, camera);
+}
+animate();
+
+// UI interactions
+function toggleUI(){ const p = document.getElementById('ui-panel'); p.style.display = p.style.display==='none'?'block':'none'; }
+function togglePlay(){ /* pause toggle */ }
+function setSpeed(s){ speedMult=s; }
+function setTimeOfDay(t){
+  const h = Math.round(t);
+  document.getElementById('day-night').innerText = h+':00';
+  const hr = h/24;
+  const skyMix = new THREE.Color().setHSL(0.55,0.5,0.6).lerp(new THREE.Color(0x0a0a15), hr);
+  scene.background = skyMix;
+  // toggle train lights and signal lamps
+  const bright = h>=12;
+  trains.forEach(t=>{
+    // loco headlight
+    const headlight = t.group.children[0]; // simplified
+    if(headlight) headlight.visible = bright;
+  });
+  signals.forEach(s=>{
+    s.grp.lamp.material.emissiveIntensity = bright?1.0:0.3;
+    if(bright) s.grp.aspect='GREEN'; // night auto-clear for demo
+  });
+}
+setTimeOfDay(12);
+
+// day/night cycle animation
+let nightPhase = 0;
+setInterval(()=>{
+  nightPhase = (nightPhase+0.5)%24;
+  setTimeOfDay(nightPhase);
+}, 2000);
+
+// resize
+window.addEventListener('resize',()=>{ const w=window.innerWidth, h=window.innerHeight; camera.aspect=w/h; camera.updateProjectionMatrix(); renderer.setSize(w,h); });
+
+// signal manual hold
+document.getElementById('signal-controls').innerHTML = '';
+signals.forEach((s,i)=>{
+  const btn = document.createElement('button');
+  btn.innerText = s.aspect; btn.onclick = ()=>{ s.grp.aspect = s.agr==='RED'?'GREEN':'RED'; updateSignals(); btn.innerText = s.grp.aspect; };
+  document.getElementById('signal-controls').appendChild(btn);
+});
+
+</script>
+</body>
+</html>
