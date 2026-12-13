@@ -1194,6 +1194,14 @@ class AtmosphereEngine {
     this.phase = 0.58;
     this.tod = this.preset.tod;
     this.sunDir = new THREE.Vector3(0.4, 0.5, 0.4).normalize();
+    this.sunColor = new THREE.Color(1, 0.96, 0.88);
+    this.skyZenith = new THREE.Color(0.14, 0.34, 0.68);
+    this.skyHorizon = new THREE.Color(0.55, 0.72, 0.88);
+    this.fogColor = new THREE.Color(0.65, 0.72, 0.78);
+    this.paused = false;
+    this.timeSpeed = 1;
+    this.reducedFlash = false;
+    this.lightningIntensity = 0;
 
     // Spatial 64x64 grid fields
     const len = GRID_N * GRID_N;
@@ -1263,6 +1271,8 @@ class AtmosphereEngine {
 
   setPreset(id, customPhase = null) {
     this.preset = PRESET_MAP[id] || PRESET_MAP['tornadic_supercell'];
+    this.preset.hasTimeline = this.preset.hasLifecycle;
+    this.preset.duration = this.preset.lifecycleDuration;
     this.tod = this.preset.tod;
     this.phase = customPhase !== null ? customPhase : this.preset.defaultPhase;
     this.simTime = this.phase * this.preset.lifecycleDuration;
@@ -1284,6 +1294,8 @@ class AtmosphereEngine {
 
     this.step(0.016, true);
   }
+
+  loadPreset(id) { this.setPreset(id); }
 
   jumpToPhase(p) {
     this.phase = clamp(p, 0, 1);
@@ -1643,6 +1655,33 @@ class AtmosphereEngine {
     this._populateGrid(pid, ph, baseRain, baseHail, baseSnow);
     // Sample local ground camera reading near (-120, 420)
     this._sampleLocalReadings(-120, 420, baseRain, baseHail, baseSnow);
+
+    // Compatibility aliases used by UI / particles / tornado visuals
+    this.tempC = this.localTemp;
+    this.dewpointC = this.localDew;
+    this.pressureHpa = this.localPressure;
+    this.windSpeed = Math.hypot(this.localWindX, this.localWindZ);
+    this.windGust = this.localGust;
+    this.windShear = this.preset.shear || 0;
+    this.precipRate = clamp(this.precipRateMmHr / 90, 0, 1);
+    this.precipType = this.preset.id === 'blizzard' ? 'Blizzard' : this.preset.precipType === 'snow' ? 'Snow' : this.preset.precipType === 'hail' ? 'Hail' : this.preset.precipType === 'dust' ? 'Dust' : 'Rain';
+    this.sunVis = this.sunVisibility;
+    this.iceAccum = this.iceGlaze * 12;
+    this.tornadoIntensity = this.vortexCirculation * (0.25 + 0.75 * this.funnelReach);
+    this.funnelCondensation = this.funnelReach;
+    this.ropeOut = this.vortexRopeFactor;
+    this.groundRotation = this.funnelReach > 0.9 ? this.vortexCirculation : 0;
+    const sunElevC = clamp(this.sunDir.y, -0.15, 1);
+    const dayAmt = clamp((sunElevC + 0.12) / 0.55, 0, 1);
+    this.sunColor.setRGB(1, lerp(0.55, 0.97, dayAmt), lerp(0.28, 0.90, dayAmt));
+    this.skyZenith.setRGB(lerp(0.02, 0.14, dayAmt), lerp(0.04, 0.34, dayAmt), lerp(0.10, 0.68, dayAmt));
+    this.skyHorizon.setRGB(lerp(0.08, 0.55, dayAmt), lerp(0.10, 0.72, dayAmt), lerp(0.16, 0.88, dayAmt));
+    this.fogColor.copy(this.skyHorizon).lerp(new THREE.Color(0.62, 0.65, 0.68), 0.35);
+    if (pid === 'dust_storm') this.fogColor.lerp(new THREE.Color(0.72, 0.52, 0.31), 0.55);
+    this.lightningIntensity *= 0.82;
+    if (this.lightningRate > 0 && Math.random() < this.lightningRate * dt * 2.5) {
+      this.lightningIntensity = (0.55 + Math.random() * 0.45) * (this.reducedFlash ? 0.35 : 1);
+    }
   }
 
   _populateGrid(pid, ph, baseRain, baseHail, baseSnow) {
@@ -3424,8 +3463,8 @@ function updateLocalParticles(dt, atmo, camPos) {
   }
 
   const fallSpeed = isDust ? 1.5 : (ptype === 'Snow' || ptype === 'Blizzard' ? 6.5 : ptype === 'Hail' ? 32.0 : 22.0);
-  const wx = atmo.windX * 0.85;
-  const wz = atmo.windZ * 0.85;
+  const wx = atmo.localWindX * 0.85;
+  const wz = atmo.localWindZ * 0.85;
 
   for (let i = 0; i < PARTICLE_COUNT; i++) {
     const i3 = i * 3;
@@ -3737,7 +3776,7 @@ function updateRadar(atmo) {
       const wz = (py - h / 2) * scale;
 
       let dbz = 0;
-      let vel = atmo.windX * 0.7;
+      let vel = atmo.localWindX * 0.7;
 
       if (pid === 'tornadic_supercell' || pid === 'nontornadic_supercell') {
         const dx = wx - (atmo.stormX - 180);
@@ -3855,7 +3894,6 @@ function updateCamera() {
 // ============================================================================
 // 8. UI WIRING & TELEMETRY
 // ============================================================================
-const atmo = new AtmosphereEngine();
 const ui = {
   catBadge: document.getElementById('active-cat-badge'),
   presetName: document.getElementById('active-preset-name'),
@@ -3942,11 +3980,11 @@ function selectPreset(pid) {
 
 ui.btnLib.addEventListener('click', () => ui.drawer.classList.toggle('open'));
 
-document.querySelectorAll('.var-chip').forEach(ch => {
+document.querySelectorAll('[data-variant]').forEach(ch => {
   ch.addEventListener('click', () => {
-    document.querySelectorAll('.var-chip').forEach(x => x.classList.remove('active'));
+    document.querySelectorAll('[data-variant]').forEach(x => x.classList.remove('active'));
     ch.classList.add('active');
-    atmo.tornadoVariant = ch.dataset.var;
+    atmo.tornadoVariant = ch.dataset.variant;
   });
 });
 
@@ -3974,9 +4012,9 @@ ui.btnSpeed.addEventListener('click', () => {
 });
 
 ui.todSlider.addEventListener('input', (e) => {
-  atmo.timeOfDay = parseFloat(e.target.value);
-  const hrs = Math.floor(atmo.timeOfDay);
-  const mins = Math.floor((atmo.timeOfDay - hrs) * 60);
+  atmo.tod = parseFloat(e.target.value);
+  const hrs = Math.floor(atmo.tod);
+  const mins = Math.floor((atmo.tod - hrs) * 60);
   ui.todLabel.textContent = `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}`;
 });
 
@@ -4031,9 +4069,9 @@ function updateTelemetryUI() {
   document.getElementById('tel-shear').textContent = `${atmo.windShear.toFixed(1)} m/s`;
   document.getElementById('tel-vis').textContent = `${atmo.visibilityKm.toFixed(1)} km`;
   document.getElementById('tel-cloud').textContent = `${Math.round(atmo.cloudCover * 100)}%`;
-  document.getElementById('tel-precip').textContent = `${Math.round(atmo.precipRate * 100)} mm/h`;
-  document.getElementById('tel-ptype').textContent = atmo.precipType;
-  document.getElementById('tel-accum').textContent = `${atmo.snowAccum.toFixed(1)} cm / ${atmo.iceAccum.toFixed(1)} mm`;
+  document.getElementById('tel-precip').textContent = `${Math.round(atmo.precipRateMmHr)} mm/h`;
+  document.getElementById('tel-ptype').textContent = atmo.precipTypeLabel;
+  document.getElementById('tel-accum').textContent = `${Math.round(atmo.snowAccum * 18)} cm / ${Math.round(atmo.iceGlaze * 12)} mm`;
   document.getElementById('tel-water').textContent = `+${atmo.waterLevel.toFixed(2)} m`;
 
   if (atmo.preset.hasTimeline) {
@@ -4063,7 +4101,7 @@ function animate(now) {
   const dt = Math.min((now - lastTime) / 1000, 0.05);
   lastTime = now;
 
-  atmo.step(dt);
+  if (!atmo.paused) atmo.step(dt * (atmo.timeSpeed || 1));
 
   // Update shared shader uniforms
   sharedUniforms.uTime.value = atmo.simTime;
@@ -4077,11 +4115,17 @@ function animate(now) {
   sharedUniforms.uCloudCover.value = atmo.cloudCover;
   sharedUniforms.uLightningIntensity.value = atmo.lightningIntensity;
   sharedUniforms.uSnowAccum.value = atmo.snowAccum;
-  sharedUniforms.uIceAccum.value = atmo.iceAccum;
+  sharedUniforms.uIceGlaze.value = atmo.iceGlaze;
   sharedUniforms.uWetness.value = atmo.wetness;
-  sharedUniforms.uWind.value.set(atmo.windX, atmo.windZ);
-  sharedUniforms.uStormCenter.value.set(atmo.stormX, atmo.stormZ);
-  sharedUniforms.uVortexCenter.value.set(atmo.vortexX, atmo.vortexZ);
+  sharedUniforms.uWaterLevel.value = atmo.waterLevel;
+  sharedUniforms.uHeatHaze.value = atmo.heatHaze;
+  sharedUniforms.uDustMix.value = atmo.preset.id === 'dust_storm' ? clamp(atmo.fogDensity, 0, 1) : 0;
+  sharedUniforms.uWindVec.value.set(atmo.localWindX, atmo.localWindZ);
+  sharedUniforms.uVortexPos.value.set(atmo.vortexX, atmo.vortexZ);
+  sharedUniforms.uVortexStrength.value = atmo.vortexCirculation;
+  sharedUniforms.uVortexRadius.value = atmo.vortexRadius;
+  sharedUniforms.uCirrus.value = atmo.preset.id === 'high_cirrus' ? 0.85 : 0;
+  sharedUniforms.uOvercast.value = atmo.preset.id === 'overcast' ? 0.95 : (atmo.cloudCover > 0.9 ? 0.45 : 0);
 
   // Lighting
   sunLight.position.copy(atmo.sunDir).multiplyScalar(1200);
