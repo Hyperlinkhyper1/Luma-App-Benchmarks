@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html>
+<head>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+<style>
+  body { margin:0; overflow:hidden; font-family:sans-serif; }
+  #ui { position:absolute; top:0; left:0; right:0; height:50px; background:rgba(0,0,0,0.5); color:#fff; display:flex; align-items:center; padding:5px; z-index:10; }
+  #stats { position:absolute; top:10px; left:10px; background:rgba(0,0,0,0.5); color:#fff; padding:5px; font-size:14px; border-radius:5px; pointer-events:none; }
+</style>
+</head>
+<body>
+<div id="ui">
+  <select id="scenario"><option value="default">Default</option></select>
+  <input id="count" type="number" min="1000" max="100000" value="20000">
+  <input id="gravity" type="number" step="0.1" value="9.81">
+  <input id="visc" type="number" step="0.01" value="0.1">
+  <button id="pause">Pause</button>
+  <button id="reset">Reset</button>
+  <button id="hideui">Hide UI</button>
+  <button id="pointerlock">Enter Pointer Lock</button>
+  <button id="dropball">Drop Ball</button>
+  <button id="dropcrate">Drop Crate</button>
+  <button id="dropduck">Drop Duck</button>
+</div>
+<div id="stats"></div>
+
+<script type="module">
+// globals
+let initRenderer, initScene, initCamera, initControls, initPoints, initUI, initPointerLock, animate, simulate, onResize, onPointerLockChange, handleKey, updateBuffers;
+let renderer, scene, camera, controls, points, particles, restDensity, gravity, timeStep, viscosity, isPaused, lastTime, simTime, fps, scenarioSelect, countInput, gravityInput, viscInput, pauseBtn, resetBtn, hideUiBtn, statsDiv, vertexShader, fragmentShader, floor, wallSize, wallMat, w, makeWall, g, m;
+
+// init renderer
+initRenderer = function() {
+  renderer = new THREE.WebGLRenderer({ antialias:true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  document.body.appendChild(renderer.domElement);
+};
+
+// init scene
+initScene = function() {
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x87ceeb);
+};
+
+// init camera
+initCamera = function() {
+  camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+  camera.position.set(0, 2, 8);
+};
+
+// init controls
+initControls = function() {
+  controls = new THREE.OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+};
+
+// init points (particles)
+initPoints = function() {
+  const count = parseFloat(countInput.value);
+  particles = new THREE.Group();
+  scene.add(particles);
+  createParticles(count);
+};
+
+// create particle geometry and buffers
+function createParticles(count) {
+  // dispose old
+  particles.children.forEach(p => p.geometry.dispose());
+  particles.clear();
+  const geo = new THREE.BufferGeometry();
+  const positions = new Float32Array(count * 3);
+  const velocities = new Float32Array(count * 3);
+  for (let i = 0; i < count; i++) {
+    const i3 = i * 3;
+    positions[i3]   = (Math.random() - 0.5) * 18;
+    positions[i3+1] = 0.5 + Math.random() * 18;
+    positions[i3+2] = (Math.random() - 0.5) * 20;
+    velocities[i3]   = 0;
+    velocities[i3+1] = 0;
+    velocities[i3+2] = 0;
+  }
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('velocity', new THREE.BufferAttribute(velocities, 3));
+  const mat = new THREE.PointsMaterial({ color: 0x00aaff, size: 0.05, sizeAttenuation:true, transparent:true, opacity:0.8 });
+  const pts = new THREE.Points(geo, mat);
+  particles.add(pts);
+}
+
+// init UI
+initUI = function() {
+  const ui = document.getElementById('ui');
+  countInput = document.getElementById('count');
+  countInput.addEventListener('input', () => {
+    const cnt = parseFloat(countInput.value);
+    createParticles(cnt);
+  });
+  gravityInput = document.getElementById('gravity');
+  gravityInput.addEventListener('input', e => {
+    gravity = parseFloat(e.target.value);
+  });
+  viscInput = document.getElementById('visc');
+  viscInput.addEventListener('input', e => {
+    viscosity = parseFloat(e.target.value);
+  });
+  pauseBtn = document.getElementById('pause');
+  pauseBtn.addEventListener('click', () => {
+    isPaused = !isPaused;
+  });
+  resetBtn = document.getElementById('reset');
+  resetBtn.addEventListener('click', () => {
+    isPaused = false;
+    const cnt = parseFloat(countInput.value);
+    createParticles(cnt);
+  });
+  hideUiBtn = document.getElementById('hideui');
+  hideUiBtn.addEventListener('click', () => {
+    ui.style.display = (ui.style.display === 'none') ? 'flex' : 'none';
+  });
+  scenarioSelect = document.getElementById('scenario');
+  // scenarioSelect.addEventListener('change', ...); // not needed for now
+  // drop object buttons
+  document.getElementById('dropball').addEventListener('click', () => createDropObject('ball'));
+  document.getElementById('dropcrate').addEventListener('click', () => createDropObject('crate'));
+  document.getElementById('dropduck').addEventListener('click', () => createDropObject('duck'));
+  // pointer lock
+  const plBtn = document.getElementById('pointerlock');
+  plBtn.addEventListener('click', () => {
+    if (isPointerLock) {
+      pointerLockElement.exitPointerLock();
+    } else {
+      pointerLockElement.requestPointerLock();
+    }
+  });
+  pointerLockElement = document.body;
+  pointerLockElement.addEventListener('pointerlockchange', onPointerLockChange);
+  pointerLockElement.addEventListener('pointerlockchange', onPointerLockChange);
+  // mouse move for stirring
+  const mouseMove = e => {
+    if (!isPointerLock) return;
+    const rect = renderer.domElement.getBoundingClientRect();
+    mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+    mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+  };
+  pointerLockElement.addEventListener('mousemove', mouseMove);
+  // keyboard tilt
+  document.addEventListener('keydown', e => {
+    const step = 0.05;
+    switch (e.key) {
+      case 'ArrowUp':    camera.position.y += step; break;
+      case 'ArrowDown':  camera.position.y -= step; break;
+      case 'ArrowLeft':  camera.position.x -= step; break;
+      case 'ArrowRight': camera.position.x += step; break;
+    }
+  });
+  // raycast for stirring
+  const raycaster = new THREE.Raycaster();
+  const mouse = new THREE.Vector2();
+  function applyStirringForce() {
+    raycaster.setFromCamera(mouse, camera);
+    const intersects = raycaster.intersectObject(floor, true);
+    if (intersects.length > 0) {
+      const pt = intersects[0].point;
+      const dir = new THREE.Vector3();
+      // simple push particles away from click point
+      for (const p of particles.children) {
+        const posArr = p.geometry.attributes.position.array;
+        for (let i = 0; i < posArr.length; i += 3) {
+          const dx = pt.x - posArr[i];
+          const dy = pt.y - posArr[i+1];
+          const dz = pt.z - posArr[i+2];
+          const dist2 = dx*dx + dy*dy + dz*dz;
+          if (dist2 < 1) {
+            const strength = 0.5 / (dist2 + 0.01);
+            const vx = dx * strength;
+            const vy = dy * strength;
+            const vz = dz * strength;
+            const vi = i;
+            velocities[vi]   += vx;
+            velocities[vi+1] += vy;
+            velocities[vi+2] += vz;
+          }
+        }
+      }
+    }
+  }
+  // update buffers each frame
+  updateBuffers = function(dt) {
+    const posArr = particles.geometry.attributes.position.array;
+    const velArr = particles.geometry.attributes.velocity.array;
+    // gravity (tilt handled via camera rotation)
+    for (let i = 0; i < posArr.length; i += 3) {
+      // simple gravity downwards in world space (camera forward direction)
+      const gx = -camera.getWorldDirection(new THREE.Vector3()).x * gravity * dt;
+      const gy = -camera.getWorldDirection(new THREE.Vector3()).y * gravity * dt;
+      const gz = -camera.getWorldDirection(new THREE.Vector3()).z * gravity * dt;
+      velArr[i]   += gx;
+      velArr[i+1] += gy;
+      velArr[i+2] += gz;
+      // neighbor pressure (simple SPH)
+      for (let j = i+3; j < posArr.length; j += 3) {
+        const dx = posArr[i]   - posArr[j];
+        const dy = posArr[i+1] - posArr[j+1];
+        const dz = posArr[i+2] - posArr[j+2];
+        const dist2 = dx*dx + dy*dy + dz*dz;
+        const rad = 0.5;
+        if (dist2 < rad*rad) {
+          const r = Math.sqrt(dist2) + 0.001;
+          const pressure = (posArr[i] - posArr[j]) / r;
+          const force = pressure * dt * viscosity;
+          velArr[i]     -= force * dx / r;
+          velArr[i+1] -= force * dy / r;
+          velArr[i+2] -= force * dz / r;
+          velArr[j]   += force * dx / r;
+          velArr[j+1] += force * dy / r;
+          velArr[j+2] += force * dz / r;
+        }
+      }
+      // integrate
+      posArr[i]   += velArr[i]   * dt;
+      posArr[i+1] += velArr[i+1] * dt;
+      posArr[i+2] += velArr[i+2] * dt;
+    }
+    particles.geometry.attributes.position.needsUpdate = true;
+    particles.geometry.attributes.velocity.needsUpdate = true;
+  };
+  // animation loop
+  animate = function() {
+    requestAnimationFrame(animate);
+    const delta = clock.getElapsedTime() - lastTime;
+    lastTime = clock.getElapsedTime();
+    if (!isPaused) {
+      updateBuffers(delta * 0.01);
+      simTime += delta;
+    }
+    controls.update();
+    renderer.render(scene, camera);
+    // stats
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    const fps = 1000 / (delta * 1000);
+    statsDiv.textContent = `FPS: ${fps.toFixed(0)}<br>Particles: ${parseInt(countInput.value)}<br>Sim time: ${simTime.toFixed(1)} ms`;
+    // handle resize
+    if (window.innerWidth !== w || window.innerHeight !== h) {
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+    }
+  };
+  const clock = new THREE.Clock();
+  animate();
+};
+
+// init pointer lock handling
+initPointerLock = function() {
+  // already handled in initUI
+};
+
+// start everything
+initRenderer();
+initScene();
+initCamera();
+initControls();
+initPoints();
+initUI();
+initPointerLock();
+onResize = function() {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+};
+window.addEventListener('resize', onResize);
+</script>
+</body>
+</html>
