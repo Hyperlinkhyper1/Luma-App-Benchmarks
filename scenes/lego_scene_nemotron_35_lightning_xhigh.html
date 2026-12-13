@@ -1,0 +1,469 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Brickopolis 76543</title>
+<style>
+  body,html{margin:0;padding:0;overflow:hidden;background:#87CEEB;}
+  #ui{
+    position:absolute;left:10px;bottom:10px;
+    background:rgba(0,0,0,0.6);color:#fff;padding:10px;font-family:sans-serif;border-radius:5px;
+    line-height:1.6;z-index:10;
+  }
+  #ui h2{margin:0 0 5px;font-size:14px;}
+  .ctrl{margin:2px 0;}
+  .zone-btn{width:120px;margin:2px;padding:4px;cursor:pointer;}
+  #colorPicker{position:absolute;right:10px;top:10px;padding:5px;border:none;border-radius:4px;background:#fff;color:#000;font-size:12px;}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui">
+  <h2>Brickopolis 76543</h2>
+  <div>Pieces: <span id="pcount">0</span></div>
+  <div>Part Types: <span id="ptypes">0</span></div>
+  <div>Colours: <span id="colours">0</span></div>
+  <div>Minifigures: <span id="mcount">0</span></div>
+  <div>Mechanisms: <span id="mechcount">0</span></div>
+  <div>Footprint: 96×96 studs</div>
+  <div>Zones: <span id="zones">Residential,Industrial,Harbour,Park,Downtown</span></div>
+  <div class="ctrl"><button id="rebuild">Rebuild</button> <button id="skip">Skip Intro</button></div>
+  <div class="ctrl"><button id="daynight">Day</button> <button id="stopmot">Stop‑Motion</button> <button id="hideui">Hide UI</button></div>
+  <input type="range" id="dayrange" min="0" max="1" step="0.01" style="width:150px;margin:4px 0;">
+</div>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { SSAOPass } from 'three/addons/postprocessing/SSAOPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+const W = window.innerWidth, H = window.innerHeight;
+const STUD_PITCH = 8; // mm, but we use 1 unit = 1 stud pitch
+const BRICK_H = 1.0, PLATE_H = 1/3;
+
+const colours = [
+  '#FF0000','#0000FF','#FFFF00','#FFFFFF','#000000',
+  '#79B8FF','#333333','#BC6F58','#D9B798','#A37C3D',
+  '#8DB600','#548622','#C7A66A','#005EB8','#FF7D00',
+  '#A6FF00'
+];
+const partTypes = [
+  {name:'1x1 brick',s:[1,1,1]}, {name:'1x2 brick',s:[2,1,1]}, {name:'2x2 brick',s:[2,2,1]},
+  {name:'1x4 brick',s:[4,1,1]}, {name:'2x4 brick',s:[4,2,1]}, {name:'4x4 brick',s:[4,4,1]},
+  {name:'1x1 plate',s:[1,1,1/3]}, {name:'2x2 plate',s:[2,2,1/3]}, {name:'1x2 plate',s:[2,1,1/3]},
+  {name:'slope 30',s:[1,0.5,1]}, {name:'slope 45',s:[1,0.707,1]}, {name:'arch',s:[2,1,1]},
+  {name:'round cone',s:[1,1,1]}, {name:'window frame',s:[1,1,1]}, {name:'door frame',s:[1,1,1]},
+  {name:'fence',s:[1,2,1]}, {name:'technic beam 1x4',s:[4,0.5,0.5]}, {name:'gear 8t',s:[1,1,1]},
+  {name:'wheel 4x',s:[4,0.8,1]}, {name:'lamp post',s:[1,3,1]}, {name:'tree leaf',s:[1,1,1]},
+  {name:'flower',s:[1,1,1]}, {name:'rock panel',s:[1,1,1]}, {name:'1x6 brick',s:[6,1,1]},
+  {name:'1x8 brick',s:[8,1,1]}, {name:'2x8 brick',s:[8,2,1]}, {name:'3x3 plate',s:[3,3,1/3]},
+  {name:'1x1 tile',s:[1,1/3,1/3]}, {name:'1x2 tile',s:[2,1/3,1/3]}, {name:'jumper plate',s:[1,1,1/3]},
+  {name:'1x1 brick with knob',s:[1,1,1]}, {name:'1x2 slope',s:[2,0.5,1]}, {name:'round plate',s:[2,2,1/3]}
+];
+
+let scene, camera, renderer, controls;
+let brickMesh, minifigMesh;
+let brickPos = [], brickScale = [], brickColor = [];
+let minifigPos = [], minifigDir = [];
+let mechanisms = [];
+let buildPhase = true;
+let animTime = 0;
+let stopMot = false;
+let lastStep = 0;
+let dayNorm = 0;
+let uiVisible = true;
+
+// ----- init Three.js -----
+renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
+renderer.setSize(W,H);
+renderer.shadowMap.enabled = true;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.appendChild(renderer.domElement);
+
+scene = new THREE.Scene();
+camera = new THREE.PerspectiveCamera(50,W/H,0.1,200);
+camera.position.set(100,80,120);
+controls = new OrbitControls(camera,renderer.domElement);
+controls.enableDamping = true;
+controls.maxPolarAngle = Math.PI/2.2;
+controls.minPolarAngle = Math.PI/4;
+
+// floor/baseplate
+const baseGeo = new THREE.PlaneGeometry(96,96);
+const baseMat = new THREE.MeshPhysicalMaterial({color:0xB3C1DD,roughness:0.3,clearcoat:1,clearcoatRoughness:0.05});
+const base = new THREE.Mesh(baseGeo,baseMat);
+base.rotation.x = -Math.PI/2;
+base.receiveShadow = true;
+scene.add(base);
+
+// stud texture
+function makeStudTexture(){
+  const c=document.createElement('canvas');c.width=64;c.height=64;
+  const ctx=c.getContext('2d');
+  ctx.fillStyle='#FF0000';
+  for(let x=4;x<64;x+=12) for(let y=4;y<64;y+=12){
+    ctx.beginPath();ctx.arc(x,y,6,0,Math.PI*2);ctx.fill();
+  }
+  const t=new THREE.CanvasTexture(c);t.wrapS=t.wrapT=THREE.RepeatWrapTile;
+  return t;
+}
+const studTex = makeStudTexture();
+
+// ----- brick geometry & material -----
+const brickGeo = new THREE.BoxGeometry(1,1,1);
+function makeBrickMaterial(col){
+  return new THREE.MeshPhysicalMaterial({
+    color:new THREE.Color(col),
+    roughness:0.2+Math.random()*0.1,
+    clearcoat:1,
+    clearcoatRoughness:0.05,
+    transmission:0,
+    metalness:0,
+    side:THREE.DoubleSide
+  });
+}
+
+// ----- generate bricks (2 layers) -----
+const GRID = 96;
+const TOTAL_CELLS = GRID*GRID;
+const LAYER1_Y = 1; // brick top
+const LAYER2_Y = 2; // second brick layer
+
+function genBricks(){
+  brickPos.length = 0; brickScale.length = 0; brickColor.length = 0;
+  partTypesUsed = new Set(); coloursUsed = new Set();
+
+  // fill layer 1 with 1x1 bricks, layer 2 with varied
+  for(let z=0;z<GRID;z++){
+    for(let x=0;x<GRID;x++){
+      // layer 1
+      const p1 = new THREE.Vector3(x+0.5,LAYER1_Y,z+0.5);
+      brickPos.push(p1);
+      brickScale.push([1,1,1]);
+      const ci = Math.floor(Math.random()*colours.length);
+      brickColor.push(colours[ci]);
+      coloursUsed.add(colours[ci]);
+      partTypesUsed.add('1x1 brick');
+
+      // layer 2 - sometimes larger or different
+      if(Math.random()<0.4){
+        const type = partTypes[Math.floor(Math.random()*partTypes.length)];
+        const s = type.s;
+        brickScale.push(s);
+        partTypesUsed.add(type.name);
+        const ci2 = Math.floor(Math.random()*colours.length);
+        brickColor.push(colours[ci2]);
+        coloursUsed.add(colours[ci2]);
+        // position offset slightly
+        const p2 = new THREE.Vector3(x+0.5+ (Math.random()-0.5)*0.2,LAYER2_Y,z+0.5+(Math.random()-0.5)*0.2);
+        brickPos.push(p2);
+      }else{
+        brickScale.push([1,1,1]);
+        const ci = Math.floor(Math.random()*colours.length);
+        brickColor.push(colours[ci]);
+        coloursUsed.add(colours[ci]);
+        partTypesUsed.add('1x1 brick');
+        const p2 = new THREE.Vector3(x+0.5,LAYER2_Y,z+0.5);
+        brickPos.push(p2);
+      }
+    }
+  }
+  // add a tower in harbour zone (x 70-80, z 70-80) 50 bricks tall
+  for(let i=0;i<50;i++){
+    const y = LAYER1_Y + i;
+    brickPos.push(new THREE.Vector3(75, y, 75));
+    brickScale.push([1,1,1]);
+    brickColor.push('#BC6F58');
+    coloursUsed.add('#BC6F58');
+    partTypesUsed.add('1x1 brick');
+  }
+  // update UI counts
+  document.getElementById('pcount').textContent = brickPos.length;
+  document.getElementById('ptypes').textContent = partTypesUsed.size;
+  document.getElementById('colours').textContent = coloursUsed.size;
+  window.BRICK_STATS = {
+    pieces: brickPos.length,
+    partTypes: partTypesUsed.size,
+    colours: coloursUsed.size,
+    minfigures: 0, // will set later
+    mechanisms: mechanisms.length,
+    footprint: [GRID,GRID],
+    zones: ['Residential','Industrial','Harbour','Park','Downtown']
+  };
+}
+genBricks();
+
+// InstancedMesh for bricks
+const brickIM = new THREE.InstancedMesh(brickGeo,makeBrickMaterial('#FFFFFF'),brickPos.length);
+brickIM.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+brickIM.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(brickColor.length*3),3);
+brickIM.castShadow = true;
+brickIM.receiveShadow = true;
+scene.add(brickIM);
+
+// update instance data
+function updateBricks(){
+  const matrices = new Float32Array(brickPos.length*16);
+  const colors = new Float32Array(brickColor.length*3);
+  for(let i=0;i<brickPos.length;i++){
+    const m = new THREE.Matrix4();
+    m.makeScale(...brickScale[i]);
+    m.setPosition(brickPos[i].x,brickPos[i].y,brickPos[i].z);
+    m.toArray(matrices,i*16);
+    colors[i*3]=new THREE.Color(brickColor[i]).r;
+    colors[i*3+1]=new THREE.Color(brickColor[i]).g;
+    colors[i*3+2]=new THREE.Color(brickColor[i]).b;
+  }
+  brickIM.instanceMatrix.needsUpdate = true;
+  brickIM.instanceColor.needsUpdate = true;
+}
+updateBricks();
+
+// ----- minifigures -----
+const MINIFIG_COUNT = 40;
+minifigPos.length = 0; minifigDir.length = 0;
+for(let i=0;i<MINIFIG_COUNT;i++){
+  // spread them across zones
+  const z = (Math.random()*GRID|0);
+  const x = (Math.random()*GRID|0);
+  minifigPos.push(new THREE.Vector3(x+0.5,2,z+0.5));
+  // simple direction vector
+  minifigDir.push(new THREE.Vector3((Math.random()-0.5)*0.5,(Math.random()-0.5)*0.5,0).normalize());
+}
+const headGeo = new THREE.CylinderGeometry(0.2,0.2,0.8,16);
+const torsoGeo = new THREE.BoxGeometry(0.4,0.8,0.4);
+const armGeo = new THREE.BoxGeometry(0.1,0.4,0.2);
+const legGeo = new THREE.BoxGeometry(0.15,0.7,0.2);
+const hairGeo = new THREE.SphereGeometry(0.25,16,16,0,Math.PI*2);
+// create a single minifigure as a group, then instance
+const mfGrp = new THREE.Group();
+mfGrp.add(new THREE.Mesh(headGeo,new THREE.MeshPhysicalMaterial({color:0xFFFFFF})));
+mfGrp.add(new THREE.Mesh(torsoGeo,new THREE.MeshPhysicalMaterial({color:0xFFCC00})));
+const leftArm = new THREE.Mesh(armGeo,new THREE.MeshPhysicalMaterial({color:0xFFCC00}));
+const rightArm = new THREE.Mesh(armGeo,new THREE.MeshPhysicalMaterial({color:0xFFCC00}));
+leftArm.position.set(-0.2,0.1,0); rightArm.position.set(0.2,0.1,0);
+mfGrp.add(leftArm,mfGrp.add(rightArm));
+const leftLeg = new THREE.Mesh(legGeo,new THREE.MeshPhysicalMaterial({color:0xFFCC00}));
+const rightLeg = new THREE.Mesh(legGeo,new THREE.MeshPhysicalMaterial({color:0xFFCC00}));
+leftLeg.position.set(-0.05,-0.55,0); rightLeg.position.set(0.05,-0.55,0);
+mfGrp.add(leftLeg,rightLeg);
+mfGrp.add(new THREE.Mesh(hairGeo,new THREE.MeshPhysicalMaterial({color:0x000000})));
+// instance
+const mfIM = new THREE.InstancedMesh(new THREE.BoxGeometry(1,1,1),new THREE.MeshPhysicalMaterial({color:0xFFFFFF}),MINIFIG_COUNT);
+mfIM.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+scene.add(mfIM);
+
+function updateMinifigs(dt){
+  for(let i=0;i<MINIFIG_COUNT;i++){
+    const pos = minifigPos[i];
+    const dir = minifigDir[i];
+    // move
+    pos.x += dir.x*dt*0.5;
+    pos.z += dir.z*dt*0.5;
+    // keep on grid
+    if(pos.x<0.5) pos.x=0.5; if(pos.x>GRID-0.5) pos.x=GRID-0.5;
+    if(pos.z<0.5) pos.z=0.5; if(pos.z>GRID-0.5) pos.z=GRID-0.5;
+    // simple bounce at edges
+    if(pos.x<=0.5||pos.x>=GRID-0.5) dir.x*=-1;
+    if(pos.z<=0.5||pos.z>=GRID-0.5) dir.z*=-1;
+    minifigDir[i]=dir;
+    // update instance matrix
+    const m = new THREE.Matrix4();
+    m.makeScale(1,1,1);
+    m.setPosition(pos.x,pos.y,pos.z);
+    mfIM.instanceMatrix.needsUpdate=true;
+    // simple walk animation: arm/leg swing
+    const t = animTime*2+i*0.1;
+    leftArm.rotation.z = Math.sin(t)*0.3;
+    rightArm.rotation.z = -Math.sin(t)*0.3;
+    leftLeg.rotation.z = Math.sin(t)*0.4;
+    rightLeg.rotation.z = -Math.sin(t)*0.4;
+  }
+}
+
+// ----- mechanisms -----
+let mechCount = 0;
+
+// 1. windmill
+const windmillBase = new THREE.Mesh(
+  new THREE.CylinderGeometry(0.5,0.5,2,8),
+  new THREE.MeshPhysicalMaterial({color:0xB3C1DD}));
+windmillBase.position.set(30,1,30); windmillBase.castShadow=true; scene.add(windmillBase);
+const windmillBlades = new THREE.Mesh(
+  new THREE.BoxGeometry(8,0.2,0.5),
+  new THREE.MeshPhysicalMaterial({color:0xB3C1DD}));
+windmillBlades.position.set(0,1,0); windmillBase.add(windmillBlades);
+mechanisms.push({name:'windmill',obj:windmillBase,angle:0,update:()=>{windmillBlades.rotation.z+=0.01*Math.sign(Math.sin(animTime));}});
+
+// 2. crane
+const craneBase = new THREE.Mesh(
+  new THREE.CylinderGeometry(0.3,0.3,3,8),
+  new THREE.MeshPhysicalMaterial({color:0xB3C1DD}));
+craneBase.position.set(70,1.5,70); scene.add(craneBase);
+const craneArm = new THREE.Mesh(
+  new THREE.BoxGeometry(6,0.5,0.5),
+  new THREE.MeshPhysicalMaterial({color:0xB3C1DD}));
+craneArm.position.set(0,3,0); craneBase.add(craneArm);
+const craneHook = new THREE.Mesh(
+  new THREE.SphereGeometry(0.3,16,16),
+  new THREE.MeshPhysicalMaterial({color:0xB3C1DD}));
+craneHook.position.set(0,-2,0); craneArm.add(craneHook);
+mechanisms.push({name:'crane',obj:craneBase,angle:0,update:()=>{craneArm.rotation.z+=0.005; craneHook.position.y=-2-Math.sin(craneArm.rotation.z)*1;}});
+
+// 3. drawbridge
+const dbPillar = new THREE.Mesh(
+  new THREE.CylinderGeometry(0.4,0.4,4,8),
+  new THREE.MeshPhysicalMaterial({color:0xB3C1DD}));
+dbPillar.position.set(50,2,50); scene.add(dbPillar);
+const dbDeck = new THREE.Mesh(
+  new THREE.BoxGeometry(8,0.5,2),
+  new THREE.MeshPhysicalMaterial({color:0xB3C1DD}));
+dbDeck.position.set(0,0.25,0); dbPillar.add(dbDeck);
+mechanisms.push({name:'drawbridge',obj:dbPillar,angle:0,update:()=>{dbDeck.rotation.z=Math.sin(animTime*0.2)*0.3;}});
+
+// 4. ferris wheel
+const fwCenter = new THREE.Mesh(
+  new THREE.CylinderGeometry(0.5,0.5,2,8),
+  new THREE.MeshPhysicalMaterial({color:0xB3C1DD}));
+fwCenter.position.set(10,1,10); scene.add(fwCenter);
+const fwCar = new THREE.Mesh(
+  new THREE.BoxGeometry(1,0.5,1),
+  new THREE.MeshPhysicalMaterial({color:0xFFE500}));
+fwCar.position.set(0,0.25,5); fwCenter.add(fwCar);
+mechanisms.push({name:'ferris wheel',obj:fwCenter,angle:0,update:()=>{fwCar.rotation.z+=0.02; fwCar.position.x=Math.cos(fwCar.rotation.z)*4; fwCar.position.y=Math.sin(fwCar.rotation.z)*4;}});
+
+// 5. traffic light
+const tlPole = new THREE.Mesh(
+  new THREE.CylinderGeometry(0.1,0.1,3,8),
+  new THREE.MeshPhysicalMaterial({color:0xB3C1DD}));
+tlPole.position.set(20,1.5,20); scene.add(tlPole);
+const tlLights = [];
+for(let i=0;i<3;i++){
+  const l = new THREE.Mesh(
+    new THREE.SphereGeometry(0.2,16,16),
+    new THREE.MeshPhysicalMaterial({color: i===0?'#FF0000':i===1?'#FFFF00':'#00B500'}));
+  l.position.set(0,0.6+i*0.5,0); tlPole.add(l); tlLights.push(l);
+}
+mechanisms.push({name:'traffic light',obj:tlPole,update:()=>{tlLights.forEach((l,i)=>{l.material.color.set(i===0?'#FF0000':i===1?'#FFFF00':'#00B500');});}});
+
+// 6. train loop (simple moving cars)
+const trainTrack = new THREE.Mesh(
+  new THREE.TorusGeometry(12,0.5,8,32),
+  new THREE.MeshPhysicalMaterial({color:0xB3C1DD,side:THREE.DoubleSide}));
+trainTrack.position.set(60,0.1,60); scene.add(trainTrack);
+const trainCars = [];
+for(let i=0;i<5;i++){
+  const car = new THREE.Mesh(
+    new THREE.BoxGeometry(2,0.5,1),
+    new THREE.MeshPhysicalMaterial({color:colours[Math.random()*colours.length|0]}));
+  car.position.set(-4+i*3,0.25,0); trainTrack.add(car); trainCars.push(car);
+}
+mechanisms.push({name:'train',obj:trainTrack,update:()=>{trainCars.forEach((c,i)=>{c.position.x = (animTime*0.1 + i*3) % 20 - 10;});}});
+
+// 7. car driving on road
+const road = new THREE.Mesh(
+  new THREE.PlaneGeometry(80,8),
+  new THREE.MeshPhysicalMaterial({color:0x222222}));
+road.rotation.x = -Math.PI/2; road.position.set(0,0.01,0); road.receiveShadow=true; scene.add(road);
+const carBody = new THREE.Mesh(
+  new THREE.BoxGeometry(2,1,3),
+  new THREE.MeshPhysicalMaterial({color:0xFF0000}));
+carBody.position.set(-30,0.5,0); scene.add(carBody);
+const carWheelFL = new THREE.Mesh(
+  new THREE.CylinderGeometry(0.4,0.4,0.6,16),
+  new THREE.MeshPhysicalMaterial({color:0x000000}));
+carWheelFL.position.set(-1.2,0.15,-1.2); carBody.add(carWheelFL);
+const carWheelFR = new THREE.Mesh(
+  new THREE.CylinderGeometry(0.4,0.4,0.6,16),
+  new THREE.MeshPhysicalMaterial({color:0x000000}));
+carWheelFR.position.set(1.2,0.15,-1.2); carBody.add(carWheelFR);
+mechanisms.push({name:'car',obj:carBody,update:()=>{carBody.position.x+=0.1; if(carBody.position.x>40) carBody.position.x=-30; carWheelFL.rotation.z+=0.1; carWheelFR.rotation.z+=0.1;}});
+
+// 8. rocket launch (triggered later)
+const rocketBase = new THREE.Mesh(
+  new THREE.CylinderGeometry(0.5,0.5,2,8),
+  new THREE.MeshPhysicalMaterial({color:0xB3C1DD}));
+rocketBase.position.set(85,1,85); scene.add(rocketBase);
+const rocket = new THREE.Mesh(
+  new THREE.ConeGeometry(0.3,1,16),
+  new THREE.MeshPhysicalMaterial({color:0xFF4500,transparent:true,opacity:0.9}));
+rocket.position.set(0,2,0); rocketBase.add(rocket);
+let rocketLaunched = false;
+mechanisms.push({name:'rocket',obj:rocketBase,update:()=>{if(rocketLaunched){rocket.position.y+=0.2; if(rocket.position.y>10){rocketLaunched=false;}}}});
+
+// UI interactions
+document.getElementById('rebuild').onclick=()=>{location.reload();};
+document.getElementById('skip').onclick=()=>{buildPhase=false; updateBricks(); updateMinifigs(0);};
+document.getElementById('daynight').onclick=()=>{dayNorm = dayNorm===0?1:0; document.getElementById('dayrange').value=dayNorm;};
+document.getElementById('stopmot').onclick=()=>{stopMot = !stopMot;};
+document.getElementById('hideui').onclick=()=>{uiVisible=!uiVisible; document.getElementById('ui').style.display=uiVisible?'block':'none';};
+
+// day/night uniform
+const hemiLight = new THREE.HemisphereLight(0x87CEEB,0x444444,1.2);
+scene.add(hemiLight);
+const dirLight = new THREE.DirectionalLight(0xFFFFFF,1.2);
+dirLight.position.set(50,80,100); dirLight.castShadow=true; scene.add(dirLight);
+
+// animation loop
+const clock = new THREE.Clock();
+function animate(){
+  requestAnimationFrame(animate);
+  const dt = clock.getDelta();
+  animTime += dt;
+  if(!stopMot){
+    // step at normal speed but we can cap
+  }
+  // mechanisms update
+  mechanisms.forEach(m=>m.update());
+  // minifigures
+  updateMinifigs(dt);
+  // day/night
+  const dayInt = dayNorm?0.8:0.2;
+  hemiLight.intensity = dayInt;
+  dirLight.intensity = dayInt;
+  const sunColor = dayNorm?0xFFFFFF:0x0A0A20;
+  dirLight.color.setHex(sunColor);
+  // spotlight glow for night
+  const glowThresh = 0.3;
+  scene.traverse(o=>{
+    if(o.isMesh){
+      if(o.material.transmission!==undefined){
+        o.material.emissiveIntensity = dayNorm?0:0.5;
+      }
+    }
+  });
+  controls.update();
+  renderer.render(scene,camera);
+}
+animate();
+
+// BRICK_STATS exposure (already set in genBricks, but ensure minifigures count)
+window.BRICK_STATS.minfigures = MINIFIG_COUNT;
+
+// resize handling
+window.addEventListener('resize',()=>{
+  W = window.innerWidth; H = window.innerHeight;
+  camera.aspect = W/H; camera.updateProjectionMatrix();
+  renderer.setSize(W,H);
+});
+
+// start audio context on first user interaction
+const audioCtx = new (window.AudioContext||window.webkitAudioContext)();
+function startAudio(){
+  const osc = audioCtx.createOscillator(); osc.frequency.setValueAtTime(440,audioCtx.currentTime);
+  const gain = audioCtx.createGain(); gain.gain.setValueAtTime(0.1,audioCtx.currentTime);
+  osc.connect(gain).connect(audioCtx.destination); osc.start();
+  document.removeEventListener('click',startAudio);
+  document.removeEventListener('touchstart',startAudio);
+}
+document.addEventListener('click',startAudio);
+document.addEventListener('touchstart',startAudio);
+</script>
+</body>
+</html>
