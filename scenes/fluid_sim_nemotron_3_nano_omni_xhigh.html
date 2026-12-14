@@ -1,0 +1,479 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>3D Fluid Simulation</title>
+<style>
+body { margin:0; overflow:hidden; font-family:sans-serif; background:#111; }
+.ui { position:fixed; top:10px; left:10px; padding:10px; background:rgba(0,0,0,0.5); color:#fff; font-size:13px; z-index:1000; }
+.ui button { margin:2px; padding:5px; cursor:pointer; }
+.ui input { margin:0 5px; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/OrbitControls.js';
+
+// scene setup
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x888888);
+
+const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 100);
+camera.position.set(5, 5, 5);
+camera.lookAt(0, 0, 0);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+document.body.appendChild(renderer.domElement);
+
+// lights
+scene.add(new THREE.AmbientLight(0xffffff, 0.5));
+const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+dirLight.position.set(5, 10, 7);
+scene.add(dirLight);
+
+// tank (box)
+const tankSize = new THREE.Vector3(3, 1.5, 3);
+const tankGeo = new THREE.BoxGeometry(tankSize.x, tankSize.y, tankSize.z);
+const tankMat = new THREE.MeshBasicMaterial({ color: 0x8888ff, side: THREE.DoubleSide, transparent: true, opacity: 0.3 });
+const tank = new THREE.Mesh(tankGeo, tankMat);
+tank.position.set(0, tankSize.y / 2, 0);
+scene.add(tank);
+
+// water particles
+let particleCount = 20000;
+const radius = 0.5;
+const cellSize = radius * 2; // 1.0
+const stiffness = 10.0;
+const restDensity = 1.0;
+let viscosity = 0.1;
+let gravity = new THREE.Vector3(0, -9.81, 0);
+let timeStep = 0.016;
+
+// positions and velocities (world space)
+let positions = new Float32Array(particleCount * 3);
+let velocities = new Float32Array(particleCount * 3);
+
+// initialize positions for drop scenario
+function initDrop() {
+    const sphereCenter = new THREE.Vector3(0, 1.5, 0);
+    const sphereRadius = 0.5;
+    for (let i = 0; i < particleCount; i++) {
+        let x, y, z;
+        do {
+            x = (Math.random() * 2 - 1) * sphereRadius;
+            y = (Math.random() * 2 - 1) * sphereRadius;
+            z = (Math.random() * 2 - 1) * sphereRadius;
+        } while (x * x + y * y + z * z > sphereRadius * sphereRadius);
+        const idx = i * 3;
+        positions[idx] = sphereCenter.x + x;
+        positions[idx + 1] = sphereCenter.y + y;
+        positions[idx + 2] = sphereCenter.z + z;
+        velocities[idx] = 0;
+        velocities[idx + 1] = 0;
+        velocities[idx + 2] = 0;
+    }
+}
+initDrop();
+
+// grid for neighbor search
+function buildGrid() {
+    const grid = new Map();
+    const invCellSize = 1.0 / cellSize;
+    for (let i = 0; i < particleCount; i++) {
+        const idx = i * 3;
+        const cx = Math.floor(positions[idx] * invCellSize);
+        const cy = Math.floor(positions[idx + 1] * invCellSize);
+        const cz = Math.floor(positions[idx + 2] * invCellSize);
+        const key = cx + ',' + cy + ',' + cz;
+        if (!grid.has(key)) grid.set(key, []);
+        grid.get(key).push(i);
+    }
+    return grid;
+}
+
+// smoothing kernel
+function kernel(r) {
+    const k = 1 - r / radius;
+    return k * k * (1 + 2 * k);
+}
+
+// compute forces
+function computeForces() {
+    const grid = buildGrid();
+    const invCellSize = 1.0 / cellSize;
+    const radius2 = radius * radius;
+
+    const density = new Float32Array(particleCount);
+    const pressure = new Float32Array(particleCount);
+    const forceX = new Float32Array(particleCount);
+    const forceY = new Float32Array(particleCount);
+    const forceZ = new Float32Array(particleCount);
+
+    // compute density
+    for (let i = 0; i < particleCount; i++) {
+        const idx = i * 3;
+        const x = positions[idx];
+        const y = positions[idx + 1];
+        const z = positions[idx + 2];
+        let d = 0.0;
+        const cx = Math.floor(x * invCellSize);
+        const cy = Math.floor(y * invCellSize);
+        const cz = Math.floor(z * invCellSize);
+        for (let dy = -1; dy <= 1; dy++) {
+            for (let dz = -1; dz <= 1; dz++) {
+                for (let dx = -1; dx <= 1; dx++) {
+                    const key = (cx + dx) + ',' + (cy + dy) + ',' + (cz + dz);
+                    const cell = grid.get(key);
+                    if (cell) {
+                        for (let j of cell) {
+                            if (j === i) continue;
+                            const jdx = j * 3;
+                            const dx = positions[jdx] - x;
+                            const dy = positions[jdx + 1] - y;
+                            const dz = positions[jdx + 2] - z;
+                            const r2 = dx * dx + dy * dy + dz * dz;
+                            if (r2 < radius2) {
+                                const r = Math.sqrt(r2);
+                                const w = kernel(r);
+                                d += w;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        density[i] = d;
+    }
+
+    // compute pressure and forces
+    for (let i = 0; i < particleCount; i++) {
+        const idx = i * 3;
+        const d = density[i];
+        const excess = d - restDensity;
+        pressure[i] = stiffness * excess;
+
+        const cx = Math.floor(positions[idx] * invCellSize);
+        const cy = Math.floor(positions[idx + 1] * invCellSize);
+        const cz = Math.floor(positions[idx + 2] * invCellSize);
+        for (let dy = -1; dy <= 1; dy++) {
+            for (let dz = -1; dz <= 1; dz++) {
+                for (let dx = -1; dx <= 1; dx++) {
+                    const key = (cx + dx) + ',' + (cy + dy) + ',' + (cz + dz);
+                    const cell = grid.get(key);
+                    if (cell) {
+                        for (let j of cell) {
+                            if (j === i) continue;
+                            const jdx = j * 3;
+                            const dx = positions[jdx] - positions[idx];
+                            const dy = positions[jdx + 1] - positions[idx + 1];
+                            const dz = positions[jdx + 2] - positions[idx + 2];
+                            const r2 = dx * dx + dy * dy + dz * dz;
+                            if (r2 < radius2) {
+                                const r = Math.sqrt(r2);
+                                const w = kernel(r);
+                                const excessJ = density[j] - restDensity;
+                                const delta = excess - excessJ;
+                                const forceMag = stiffness * delta * w;
+                                const invR = 1.0 / r;
+                                forceX[i] += forceMag * dx * invR;
+                                forceY[i] += forceMag * dy * invR;
+                                forceZ[i] += forceMag * dz * invR;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // add gravity and viscosity
+    for (let i = 0; i < particleCount; i++) {
+        const idx = i * 3;
+        velocities[idx] += forceX[i] * timeStep;
+        velocities[idx + 1] += forceY[i] * timeStep;
+        velocities[idx + 2] += forceZ[i] * timeStep;
+        velocities[idx] *= (1.0 - viscosity);
+        velocities[idx + 1] *= (1.0 - viscosity);
+        velocities[idx + 2] *= (1.0 - viscosity);
+    }
+}
+
+// apply gravity
+function applyGravity() {
+    for (let i = 0; i < particleCount; i++) {
+        const idx = i * 3 + 1;
+        velocities[idx] += gravity.y * timeStep;
+    }
+}
+
+// stirring (mouse)
+let stirring = false;
+let stirStart = new THREE.Vector2();
+let stirForce = new THREE.Vector3();
+
+function onMouseDown(event) {
+    stirring = true;
+    stirStart.set(event.clientX, event.clientY);
+}
+function onMouseMove(event) {
+    if (!stirring) return;
+    stirStart.set(event.clientX, event.clientY);
+    // compute world direction (push water away from click)
+    const clickWorld = new THREE.Vector3();
+    const ray = new THREE.Raycaster();
+    const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0); // y = 0 plane
+    const mouse = new THREE.Vector2(event.clientX, event.clientY);
+    camera.getWorldDirection(ray.direction);
+    ray.origin = camera.position.clone();
+    const intersect = new THREE.Vector3();
+    ray.intersectPlane(plane, intersect);
+    clickWorld.copy(intersect);
+    stirForce.set(clickWorld.x - camera.position.x, -camera.position.y, clickWorld.z - camera.position.z).normalize();
+}
+function onMouseUp() {
+    stirring = false;
+}
+renderer.domElement.addEventListener('mousedown', onMouseDown);
+renderer.domElement.addEventListener('mousemove', onMouseMove);
+renderer.domElement.addEventListener('mouseup', onMouseUp);
+renderer.domElement.addEventListener('mouseleave', onMouseUp);
+
+// tilt controls
+let tiltX = 0, tiltY = 0;
+function updateTilt() {
+    const rot = new THREE.Matrix4();
+    rot.makeRotationX(tiltX);
+    rot.rotateY(tiltY);
+    tank.rotation.copy(rot);
+    for (let i = 0; i < particleCount; i++) {
+        const v = new THREE.Vector3(positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]);
+        v.applyMatrix4(rot);
+        positions[i * 3] = v.x;
+        positions[i * 3 + 1] = v.y;
+        positions[i * 3 + 2] = v.z;
+    }
+    for (let i = 0; i < particleCount; i++) {
+        const v = new THREE.Vector3(velocities[i * 3], velocities[i * 3 + 1], velocities[i * 3 + 2]);
+        v.applyMatrix4(rot);
+        velocities[i * 3] = v.x;
+        velocities[i * 3 + 1] = v.y;
+        velocities[i * 3 + 2] = v.z;
+    }
+}
+window.addEventListener('keydown', e => {
+    const step = 0.05;
+    if (e.key === 'ArrowLeft') tiltY -= step;
+    if (e.key === 'ArrowRight') tiltY += step;
+    if (e.key === 'ArrowUp') tiltX -= step;
+    if (e.key === 'ArrowDown') tiltX += step;
+    updateTilt();
+});
+updateTilt();
+
+// drop object
+let dropObject = null;
+function spawnDropObject() {
+    if (dropObject) scene.remove(dropObject);
+    const geom = new THREE.SphereGeometry(0.3, 12, 12);
+    const mat = new THREE.MeshStandardMaterial({ color: 0xffaa00 });
+    dropObject = new THREE.Mesh(geom, mat);
+    dropObject.position.set(0, 1.5, 0);
+    scene.add(dropObject);
+    const vel = new THREE.Vector3(0, -5, 0);
+    // we will handle collision in update
+}
+spawnDropObject();
+
+// UI creation
+const ui = document.createElement('div');
+ui.style.position = 'fixed';
+ui.style.top = '10px';
+ui.style.left = '10px';
+ui.style.padding = '10px';
+ui.style.background = 'rgba(0,0,0,0.5)';
+ui.style.color = 'white';
+ui.style.fontFamily = 'sans-serif';
+ui.style.zIndex = 1000;
+document.body.appendChild(ui);
+
+const btnContainer = document.createElement('div');
+const scenarios = ['Dam Break', 'Double Dam', 'Drop', 'Faucet', 'Wave Machine'];
+scenarios.forEach(name => {
+    const btn = document.createElement('button');
+    btn.textContent = name;
+    btn.style.margin = '2px';
+    btn.style.padding = '5px';
+    btn.style.cursor = 'pointer';
+    btn.addEventListener('click', () => {
+        resetSimulation();
+        currentScenario = name;
+    });
+    btnContainer.appendChild(btn);
+});
+ui.appendChild(btnContainer);
+
+const ctrlContainer = document.createElement('div');
+ctrlContainer.style.marginTop = '10px';
+ctrlContainer.style.fontSize = '12px';
+ctrlContainer.innerHTML = `
+    <label>Particle Count: <input type="range" id="pcount" min="5000" max="20000" value="20000"></label>
+    <label>Viscosity: <input type="range" id="visc" min="0" max="0.5" step="0.01" value="0.1"></label>
+    <label>Gravity: <input type="range" id="grav" min="0" max="2" step="0.1" value="0.5"></label>
+    <label>Time Step: <input type="range" id="dt" min="0.001" max="0.02" step="0.001" value="0.016"></label>
+    <button id="reset">Reset</button>
+    <label><input type="checkbox" id="raw"> Show raw particles (speed)</label>
+`;
+ui.appendChild(ctrlContainer);
+
+const pcountInput = document.getElementById('pcount');
+const viscInput = document.getElementById('visc');
+const gravInput = document.getElementById('grav');
+const dtInput = document.getElementById('dt');
+const rawCheckbox = document.getElementById('raw');
+const resetBtn = document.getElementById('reset');
+
+let currentScenario = 'Drop';
+
+function resetSimulation() {
+    particleCount = parseInt(pcountInput.value);
+    positions = new Float32Array(particleCount * 3);
+    velocities = new Float32Array(particleCount * 3);
+    viscosity = parseFloat(viscInput.value);
+    gravity.y = parseFloat(gravInput.value);
+    timeStep = parseFloat(dtInput.value);
+    initDrop();
+}
+
+resetBtn.addEventListener('click', resetSimulation);
+
+rawCheckbox.addEventListener('change', () => {
+    showRaw = rawCheckbox.checked;
+});
+
+let showRaw = false;
+
+// stats
+const stats = document.createElement('div');
+stats.style.marginTop = '10px';
+stats.style.fontSize = '12px';
+ui.appendChild(stats);
+
+function animate() {
+    const now = performance.now();
+    const dt = now - (global.lastTime || now);
+    global.lastTime = now;
+
+    // update gravity magnitude
+    gravity.y = parseFloat(gravInput.value) * 9.81;
+
+    // apply gravity
+    applyGravity();
+
+    // stirring
+    if (stirring) {
+        for (let i = 0; i < particleCount; i++) {
+            const idx = i * 3;
+            velocities[idx] += stirForce.x * 0.5;
+            velocities[idx + 1] += stirForce.y * 0.5;
+            velocities[idx + 2] += stirForce.z * 0.5;
+        }
+    }
+
+    // compute forces
+    computeForces();
+
+    // integrate
+    for (let i = 0; i < particleCount; i++) {
+        const idx = i * 3;
+        positions[idx] += velocities[idx] * timeStep;
+        positions[idx + 1] += velocities[idx + 1] * timeStep;
+        positions[idx + 2] += velocities[idx + 2] * timeStep;
+    }
+
+    // collision with tank floor (y = 0)
+    for (let i = 0; i < particleCount; i++) {
+        const y = positions[i * 3 + 1];
+        if (y < 0) {
+            positions[i * 3 + 1] = 0;
+            velocities[i * 3 + 1] *= -0.5;
+        }
+    }
+
+    // collision with tank walls (box)
+    const halfX = tankSize.x / 2, halfY = tankSize.y / 2, halfZ = tankSize.z / 2;
+    for (let i = 0; i < particleCount; i++) {
+        const x = positions[i * 3];
+        const y = positions[i * 3 + 1];
+        const z = positions[i * 3 + 2];
+        if (x > halfX) {
+            positions[i * 3] = halfX;
+            velocities[i * 3] *= -0.5;
+        } else if (x < -halfX) {
+            positions[i * 3] = -halfX;
+            velocities[i * 3] *= -0.5;
+        }
+        if (z > halfZ) {
+            positions[i * 3 + 2] = halfZ;
+            velocities[i * 3 + 2] *= -0.5;
+        } else if (z < -halfZ) {
+            positions[i * 3 + 2] = -halfZ;
+            velocities[i * 3 + 2] *= -0.5;
+        }
+    }
+
+    // update drop object
+    if (dropObject) {
+        dropObject.position.y -= 50 * timeStep;
+        if (dropObject.position.y < 0) {
+            const ox = dropObject.position.x;
+            const oz = dropObject.position.z;
+            for (let i = 0; i < particleCount; i++) {
+                const px = positions[i * 3];
+                const pz = positions[i * 3 + 2];
+                const dx = px - ox;
+                const dz = pz - oz;
+                const d2 = dx * dx + dz * dz;
+                if (d2 < 0.5 * 0.5) {
+                    const force = 2.0;
+                    const invR = 1.0 / Math.sqrt(d2 + 0.001);
+                    velocities[i * 3] += force * dx * invR;
+                    velocities[i * 3 + 2] += force * dz * invR;
+                }
+            }
+        }
+    }
+
+    // render
+    renderer.render(scene, camera);
+
+    // stats
+    const fps = 1000 / dt;
+    const simMs = dt * 1000;
+    stats.textContent = `FPS: ${fps.toFixed(1)} | Particles: ${particleCount} | Sim ms: ${simMs.toFixed(1)}`;
+    requestAnimationFrame(animate);
+}
+global.lastTime = performance.now();
+requestAnimationFrame(animate);
+
+// handle resize
+window.addEventListener('resize', () => {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    renderer.setSize(w, h);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+});
+</script>
+</body>
+</html>
