@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+<style>
+  body {margin:0; overflow:hidden; background:#000; font-family:sans-serif; color:#fff;}
+  #hud {position:absolute; top:10px; left:10px; background:rgba(0,0,0,0.5); padding:5px; border-radius:4px; z-index:10;}
+  #minimap {position:absolute; bottom:10px; left:10px; width:200px; height:200px; border:1px solid #fff; z-index:10;}
+  .btn {background:#222; color:#fff; border:none; padding:5px; cursor:pointer; margin:2px;}
+  .btn:hover {background:#444;}
+</style>
+</head>
+<body>
+<div id="hud">
+  <span id="region">Region: Unknown</span><br>
+  <span id="distance">Dist: 0 ly</span><br>
+  <span id="speed">Speed: 0 km/s</span><br>
+  <span id="eta">ETA: --</span><br>
+  <button class="btn" id="togglePlay">Play</button>
+  <button class="btn" id="togglePause">Pause</button>
+  <button class="btn" id="toggleSpeed">Speed</button>
+</div>
+<div id="minimap"></div>
+<div id="controls" style="position:absolute; top:10px; right:10px; z-index:10;">
+  <button class="btn" id="modeCinematic">Cinematic</button>
+  <button class="btn" id="modeChase">Chase</button>
+  <button class="btn" id="modeCockpit">Cockpit</button>
+  <button class="btn" id="modeMap">Galaxy Map</button>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import {OrbitControls} from 'three/addons/OrbitControls.js';
+import {EffectComposer} from 'three/addons/EffectComposer.js';
+import {RenderPass} from 'three/addons/RenderPass.js';
+import {ShaderPass} from 'three/addons/ShaderPass.js';
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+document.body.appendChild(renderer.domElement);
+
+const aspect = window.innerWidth / window.innerHeight;
+const camera = new THREE.PerspectiveCamera(45, aspect, 0.1, 1000000);
+camera.position.set(0, 0, 300);
+camera.lookAt(0,0,0);
+
+const mapCamera = new THREE.OrthographicCamera(-100000, 100000, 100000, -100000, 0.1, 200000);
+mapCamera.position.set(0, 100000, 0);
+mapCamera.lookAt(0,0,0);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+
+const ambient = new THREE.AmbientLight(0xffffff, 0.5);
+scene.add(ambient);
+const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+dirLight.position.set(5,5,5);
+scene.add(dirLight);
+
+const starGroup = new THREE.Group();
+scene.add(starGroup);
+
+const barGeo = new THREE.CylinderGeometry(5,5,20,32);
+const barMat = new THREE.MeshStandardMaterial({color:0x222222});
+const bar = new THREE.Mesh(barGeo, barMat);
+bar.rotation.x = Math.PI/2;
+bar.position.y = 0;
+scene.add(bar);
+
+const bulgeGeo = new THREE.SphereGeometry(10,32,32);
+const bulgeMat = new THREE.MeshStandardMaterial({color:0xffcc66});
+const bulge = new THREE.Mesh(bulgeGeo, bulgeMat);
+bulge.position.set(0,0,0);
+scene.add(bulge);
+
+const nebulaTex = (function() {
+  const w = 256, h = 256;
+  const data = new Uint8Array(w*h*4);
+  for (let i=0;i<w*h;i++) {
+    const v = Math.random();
+    data[i*4] = 255*v;
+    data[i*4+1] = 255*v;
+    data[i*4+2] = 255*v;
+    data[i*4+3] = 255;
+  }
+  const tex = new THREE.DataTexture(data, w, h, THREE.RGBAFormat, THREE.UnsignedByteType);
+  tex.needsUpdate = true;
+  return tex;
+})();
+
+const nebulaGeo = new THREE.PlaneGeometry(200,200);
+const nebulaMat = new THREE.MeshBasicMaterial({
+  map: nebulaTex,
+  transparent:true,
+  blending: THREE.AdditiveBlending,
+  depthWrite:false
+});
+const nebula = new THREE.Mesh(nebulaGeo, nebulaMat);
+nebula.rotation.x = -Math.PI/2;
+nebula.position.set(0,0,5000);
+scene.add(nebula);
+
+const bhGeo = new THREE.SphereGeometry(2,32,32);
+const bhMat = new THREE.MeshBasicMaterial({color:0xff0000, emissive:0xff4400, emissiveIntensity:2});
+const blackHole = new THREE.Mesh(bhGeo, bhMat);
+blackHole.position.set(0,0,0);
+scene.add(blackHole);
+
+const lensingUniforms = {
+  uCenter: {value: new THREE.Vector2(0.5, 0.5)},
+  uStrength: {value: 0.5},
+  t0: {value: null}
+};
+const lensingMaterial = new THREE.ShaderMaterial({
+  uniforms: lensingUniforms,
+  vertexShader: `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform sampler2D t0;
+    uniform vec2 uCenter;
+    uniform float uStrength;
+    varying vec2 vUv;
+    void main() {
+      vec2 d = vUv - uCenter;
+      float dist = length(d);
+      float angle = atan(d.y, d.x);
+      float radius = dist;
+      float factor = uStrength * sin(1.0) / (radius + 0.01);
+      vec2 offset = vec2(cos(angle+factor), sin(angle+factor)) * factor;
+      vec3 col = texture2D(t0, vUv+offset).rgb;
+      gl_FragColor = vec4(col,1.0);
+    }
+  `,
+  transparent:true,
+  depthTest:false
+});
+const renderPass = new RenderPass(scene, camera);
+const composer = new EffectComposer(renderer);
+composer.addPass(renderPass);
+const lensingPass = new ShaderPass(lensingMaterial);
+composer.addPass(lensingPass);
+
+const shipGroup = (function() {
+  const g = new THREE.Group();
+
+  const fuselageGeo = new THREE.BoxGeometry(30,5,5);
+  const fuselageMat = new THREE.MeshStandardMaterial({color:0x777777});
+  const fuselage = new THREE.Mesh(fuselageGeo, fuselageMat);
+  g.add(fuselage);
+
+  const nacelleGeo = new THREE.CylinderGeometry(2,2,15,16);
+  const nacelleMat = new THREE.MeshStandardMaterial({color:0x555555});
+  const nacelleL = new THREE.Mesh(nacelleGeo, nacelleMat);
+  nacelleL.position.set(-5,0,-12);
+  g.add(nacelleL);
+  const nacelleR = nacelleL.clone();
+  nacelleR.position.set(5,0,-12);
+  g.add(nacelleR);
+
+  const thrusterGeo = new THREE.SphereGeometry(1,8,8);
+  const thrusterMat = new THREE.MeshBasicMaterial({color:0xff6600, emissive:0xff4400});
+  const thrusterL = new THREE.Mesh(thrusterGeo, thrusterMat);
+  thrusterL.position.set(-5,0,-15);
+  g.add(thrusterL);
+  const thrusterR = thrusterL.clone();
+  thrusterR.position.set(5,0,-15);
+  g.add(thrusterR);
+
+  const cockpitGeo = new THREE.SphereGeometry(4,16,16);
+  const cockpitMat = new THREE.MeshBasicMaterial({color:0x00ffff, transparent:true, depthWrite:false});
+  const cockpit = new THREE.Mesh(cockpitGeo, cockpitMat);
+  cockpit.position.set(0,0,5);
+  g.add(cockpit);
+
+  const antennaGeo = new THREE.CylinderGeometry(0.2,0.2,10,8);
+  const antennaMat = new THREE.MeshStandardMaterial({color:0xaaaaaa});
+  const antennaL = new THREE.Mesh(antennaGeo, antennaMat);
+  antennaL.position.set(-12,0,0);
+  g.add(antennaL);
+  const antennaR = antennaL.clone();
+  antennaR.position.set(12,0,0);
+  g.add(antennaR);
+
+  const lightGeo = new THREE.SphereGeometry(0.5,8,8);
+  const redMat = new THREE.MeshBasicMaterial({color:0xff0000, emissive:0xff0000});
+  const greenMat = new THREE.MeshBasicMaterial({color:0x00ff00, emissive:0x00ff00});
+  const whiteMat = new THREE.MeshBasicMaterial({color:0xffffff, emissive:0xffffff});
+  const lightL = new THREE.Mesh(lightGeo, redMat);
+  lightL.position.set(-15,0,0);
+  g.add(lightL);
+  const lightR = new THREE.Mesh(lightGeo, greenMat);
+  lightR.position.set(15,0,0);
+  g.add(lightR);
+  const lightS = new THREE.Mesh(lightGeo, whiteMat);
+  lightS.position.set(0,0,15);
+  g.add(lightS);
+
+  return g;
+})();
+
+scene.add(shipGroup);
+
+const route = [
+  new THREE.Vector3(0,0,-5000),
+  new THREE.Vector3(0,0,0),
+  new THREE.Vector3(0,0,30000),
+  new THREE.Vector3(0,0,80000)
+];
+let currentWaypoint = 0;
+let running = false;
+let speedMultiplier = 1;
+
+const hudRegion = document.getElementById('region');
+const hudDistance = document.getElementById('distance');
+const hudSpeed = document.getElementById('speed');
+const hudETA = document.getElementById('eta');
+const btnPlay = document.getElementById('togglePlay');
+const btnPause = document.getElementById('togglePause');
+const btnSpeed = document.getElementById('toggleSpeed');
+const btnModeCinematic = document.getElementById('modeCinematic');
+const btnModeChase = document.getElementById('modeChase');
+const btnModeCockpit = document.getElementById('modeCockpit');
+const btnModeMap = document.getElementById('modeMap');
+
+btnPlay.addEventListener('click', ()=>{ running = true; btnPlay.textContent='Pause'; });
+btnPause.addEventListener('click', ()=>{ running = false; btnPause.textContent='Play'; });
+btnSpeed.addEventListener('click', ()=>{ speedMultiplier = speedMultiplier===1?2:1; btnSpeed.textContent = 'Speed ('+(speedMultiplier===1?'Normal':'Fast')+')'; });
+btnModeCinematic.addEventListener('click', ()=>{ setMode('CINEMATIC'); });
+btnModeChase.addEventListener('click', ()=>{ setMode('CHASE'); });
+btnModeCockpit.addEventListener('click', ()=>{ setMode('COCKPIT'); });
+btnModeMap.addEventListener('click', ()=>{ setMode('MAP'); });
+
+function setMode(mode) {
+  switch(mode) {
+    case 'CINEMATIC':
+      camera.position.set(0,0,300);
+      controls.enabled = true;
+      break;
+    case 'CHASE':
+      camera.position.set(0,0,-30);
+      controls.enabled = false;
+      break;
+    case 'COCKPIT':
+      camera.position.set(0,0,5);
+      controls.enabled = false;
+      break;
+    case 'MAP':
+      camera = mapCamera;
+      controls.enabled = false;
+      break;
+  }
+}
+
+function updateHUD() {
+  const pos = shipGroup.position;
+  const dist = pos.length();
+  hudDistance.textContent = `Dist: ${Math.round(dist)} ly`;
+  const speed = dist * speedMultiplier; // ly/s
+  const kmh = speed * 9.461e12 * 3600;
+  hudSpeed.textContent = `Speed: ${Math.round(kmh)} km/s`;
+  if (route.length > 1) {
+    const target = route[currentWaypoint];
+    const remaining = target.distanceTo(pos);
+    const etaSec = remaining / (dist * speedMultiplier);
+    const etaMin = Math.round(etaSec/60);
+    hudETA.textContent = `ETA: ${etaMin} min`;
+  } else {
+    hudETA.textContent = 'ETA: --';
+  }
+  let region = 'Unknown';
+  if (dist < 5000) region = 'Core';
+  else if (dist < 20000) region = 'Inner Arms';
+  else if (dist < 50000) region = 'Outer Arms';
+  else region = 'Halo';
+  hudRegion.textContent = `Region: ${region}`;
+}
+
+function initAudio() {
+  audioContext = new (window.AudioContext || window.webkitAudioContext)();
+  const osc = audioContext.createOscillator();
+  osc.frequency.value = 30;
+  const gain = audioContext.createGain();
+  osc.connect(gain);
+  gain.connect(audioContext.destination);
+  gain.gain.value = 0.2;
+  osc.start();
+  window._engineOsc = osc;
+}
+
+window.addEventListener('click', initAudio, {once:true});
+
+const minimapSize = 256;
+const minimapRT = new THREE.WebGLRenderTarget(minimapSize, minimapSize);
+const minimapScene = new THREE.Scene();
+const minimapCamera = new THREE.OrthographicCamera(-100000, 100000, 100000, -100000, 0.1, 200000);
+minimapCamera.position.set(0, 100000, 0);
+minimapCamera.lookAt(0,0,0);
+
+const minimapStarsGeo = starGroup.geometry.clone();
+const minimapStarsMat = new THREE.PointsMaterial({
+  size: 5,
+  vertexColors: true,
+  transparent:true,
+  blending: THREE.AdditiveBlending
+});
+const minimapStars = new THREE.Points(minimapStarsGeo, minimapStarsMat);
+minimapScene.add(minimapStars);
+
+const minimapShip = shipGroup.clone();
+minimapScene.add(minimapShip);
+
+const minimapBH = blackHole.clone();
+minimapScene.add(minimapBH);
+
+const minimapRenderPass = new RenderPass(minimapScene, minimapCamera);
+const minimapComposer = new EffectComposer(renderer);
+minimapComposer.addPass(minimapRenderPass);
+
+const minimapSprite = new THREE.Sprite(
+  new THREE.SpriteMaterial({map: minimapRT.texture, depthTest:false, blending:THREE.AdditiveBlending})
+);
+minimapSprite.scale.set(0.5,0.5,1);
+minimapSprite.position.set(0.5,-0.5,0.1);
+minimapScene.add(minimapSprite);
+
+const minimapCanvas = document.getElementById('minimap');
+
+minimapCanvas.addEventListener('click', (e)=>{
+  const rect = minimapCanvas.getBoundingClientRect();
+  const x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+  const y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+  const world = new THREE.Vector3();
+  world.x = x * 100000;
+  world.z = y * 100000;
+  route = [shipGroup.position.clone(), world];
+  currentWaypoint = 0;
+  btnPlay.textContent = 'Pause';
+  running = true;
+});
+
+function generateStars(count) {
+  const positions = new Float32Array(count*3);
+  const colors = new Float32Array(count*3);
+  let idx = 0;
+  for (let i=0;i<count;i++) {
+    const theta = i * 0.01;
+    const radius = 5000 * Math.exp(0.0005 * theta);
+    const x = radius * Math.cos(theta);
+    const y = radius * Math.sin(theta);
+    const z = (Math.random() - 0.5) * 2000;
+    positions[idx++] = x; positions[idx++] = y; positions[idx++] = z;
+    let c;
+    if (radius < 5000) c = 0xffcc66;
+    else if (radius < 15000) c = 0xadd8e6;
+    else c = 0x87ceeb;
+    c = 0xffffff * (0.8 + Math.random()*0.2);
+    colors[idx++] = (c>>16)&0xff; colors[idx++] = (c>>8)&0xff; colors[idx++] = c&0xff;
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions,3));
+  geometry.setAttribute('color', new THREE.BufferAttribute(colors,3));
+  const material = new THREE.ShaderMaterial({
+    vertexShader: `
+      attribute vec3 position;
+      attribute vec3 color;
+      varying vec3 vColor;
+      void main() {
+        vColor = color;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0);
+        gl_PointSize = 300.0 / -gl_Position.z;
+      }
+    `,
+    fragmentShader: `
+      varying vec3 vColor;
+      void main() {
+        gl_FragColor = vec4(vColor,1.0);
+      }
+    `,
+    transparent:true,
+    blending: THREE.AdditiveBlending,
+    depthWrite:false
+  });
+  return {geometry, material};
+}
+
+const starData = generateStars(200000);
+starGroup.add(starData.geometry);
+starGroup.add(starData.material);
+
+function animate() {
+  requestAnimationFrame(animate);
+  const delta = renderer.info.render.frameTime / 1000;
+  if (running) {
+    const target = route[currentWaypoint];
+    const dir = new THREE.Vector3().subVectors(target, shipGroup.position);
+    const distance = dir.length();
+    if (distance > 0) {
+      dir.normalize();
+      shipGroup.position.addScaledVector(dir, speedMultiplier * 0.5 * delta);
+      if (shipGroup.position.distanceTo(target) < 100) {
+        currentWaypoint++;
+        if (currentWaypoint >= route.length) currentWaypoint = 0;
+      }
+    }
+  }
+  updateHUD();
+  minimapComposer.render();
+  composer.render();
+  controls.update();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+}
+window.addEventListener('resize', ()=>{
+  const w = window.innerWidth, h = window.innerHeight;
+  renderer.setSize(w,h);
+  camera.aspect = w/h;
+  camera.updateProjectionMatrix();
+  mapCamera.left = -100000; mapCamera.right = 100000;
+  mapCamera.top = 100000; mapCamera.bottom = -100000;
+  mapCamera.updateProjectionMatrix();
+});
+animate();
+</script>
+</body>
+</html>
