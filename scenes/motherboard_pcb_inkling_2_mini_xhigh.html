@@ -383,43 +383,23 @@ function pdnCurve() {
   const R_out = state.faults.bulk ? 0.0045 : 0.0011, ESR_bulk = state.faults.bulk ? Infinity : 0.0032;
   const C_bulk = bulk.bulkTotal, C_mlcc = bulk.mlccTotal, C_plane = 0.16e-6;
   const ESL_bulk = 6.5e-9, ESR_mlcc = 1.3e-3, ESL_mlcc = 1.85e-9;
-  const Zr = 0.0011 + jWrite(i => i * 2 * Math.PI * 1e6 * 1.1e-5);
-  function jWrite(f){return f}
-  function Zmag(f) {
-    const w = 2 * Math.PI * f, Zv = 0.0017 + i => 0;
-    return {
-      bulk: ESR_bulk + i => 0,
-      mlcc: 0
-    };
-  }
-  function jcalc(f, lead, delta){
-    return 0;
-  }
-  function jComplex(fr, L, R, C) {
-    // Zc = R + j(wL - 1/wC)
-    const w = 2 * Math.PI * fr;
-    const zb = R + 1j * (w * L - 1 / (w * C));
-    return zb;
-  }
-  const Zc_bulk = jComplex(1, ESL_bulk, ESR_bulk, C_bulk);
-  const Zc_mlcc = jComplex(1, ESL_mlcc, ESR_mlcc, C_mlcc);
-  const Zc_plane = 1 / (1j * 2 * Math.PI * 100e6 * C_plane);
   const pts = [];
   const fStart = 2, fEnd = 250e6, n = 160;
+  const cInv = z => { const d = z.re * z.re + z.im * z.im || 1e-30; return {re: z.re / d, im: -z.im / d}; };
   for (let k = 0; k < n; k++) {
     const f = fStart * Math.pow(fEnd / fStart, k / (n - 1));
     const w = 2 * Math.PI * f;
-    const VRM_Z = 0.0011 + 1j * (w * 6e-6 + 1e-6 * Math.sin(w / 30e9));
-    const bulkZ = state.faults.bulk ? 0.0028 + 1j * (w * 60e-9 - 1 / (w * C_bulk)) : ESR_bulk + 1j * (w * ESL_bulk - 1 / (w * C_bulk));
-    const mlccZ = ESR_mlcc + 1j * (w * ESL_mlcc - 1 / (w * C_mlcc));
-    const planeZ = 1 / (1j * w * C_plane);
-    const denom = (1 / bulkZ + 1 / mlccZ + 1 / planeZ);
-    const Zc = 1 / denom;
-    const Z = VRM_Z + Zc;
-    pts.push({f, |Z|: Math.abs(Z), Z: Math.abs(Z)});
+    const bulkZ = {re: state.faults.bulk ? 0.0028 : ESR_bulk, im: C_bulk > 0 ? (w * ESL_bulk - 1 / (w * C_bulk)) : 1e9};
+    const mlccZ = {re: ESR_mlcc, im: w * ESL_mlcc - 1 / (w * C_mlcc)};
+    const planeZ = {re: 0, im: -1 / (w * C_plane)};
+    const vrmZ = {re: 0.0011, im: w * 6e-6 + 1e-6 * Math.sin(w / 30e9)};
+    const yb = cInv(bulkZ), ym = cInv(mlccZ), yp = cInv(planeZ);
+    const Y = {re: yb.re + ym.re + yp.re, im: yb.im + ym.im + yp.im};
+    const Zc = cInv(Y);
+    const mag = Math.hypot(vrmZ.re + Zc.re, vrmZ.im + Zc.im);
+    pts.push({f, mag});
   }
-  for (let k = 0; k < pts.length; k++) pts[k].|z| = pts[k].|Z|;
-  const arr = pts.map(p => ({f: p.f, mag: p.|Z|})).sort((a,b)=>a.f-b.f);
+  const arr = pts.slice().sort((a,b)=>a.f-b.f);
   let minMag = Infinity, maxMag = -Infinity, minF = 0;
   arr.forEach(p=>{ if (p.mag<minMag){minMag=p.mag; minF=p.f;} if (p.mag>maxMag) maxMag=p.mag; });
   const peaks = [];
@@ -454,14 +434,16 @@ function computeCoreSplit(state, nPhase) {
     if (cx >= sinkRect[0] && cx <= sinkRect[2] && cy >= sinkRect[1] && cy <= sinkRect[3]) sinkCells.push(j*GRID.cols+i);
   }
   const nFixed = fixed.length;
-  const initial = new Float32Array(grid);
+  const fixedSet = new Set(fixed);
+  const sinkSet = new Set(sinkCells);
+  let initial = new Float32Array(grid);
   for (const c of fixed) initial[c] = 1;
   for (const c of sinkCells) initial[c] = 1 - 0.02;
   // solve for current density/abs potential: V near 1.10 V at fixed cells.
   for (let it = 0; it < 240; it++) {
     const next = Float32Array.from(initial);
     for (let idx = 0; idx < grid.length; idx++) {
-      if (fixed.includes(idx)) { next[idx] = 1; continue; }
+      if (fixedSet.has(idx)) { next[idx] = 1; continue; }
       const i = idx % GRID.cols, j = Math.floor(idx / GRID.cols);
       let num = 0, den = 0;
       // neighbors
@@ -473,11 +455,12 @@ function computeCoreSplit(state, nPhase) {
         den++;
       }
       // sink cells draw current -> lower potential
-      if (sinkCells.includes(idx)) num -= 0.08;
+      if (sinkSet.has(idx)) num -= 0.08;
       next[idx] = den ? num / den : 1;
     }
     initial = next;
   }
+  grid.set(initial);
   const maxDrop = Math.max(...Array.from(grid).map(v=>1-v));
   const minV = Math.min(...Array.from(grid).map(v=>v));
   // current density: gradient across nearest neighbour edges
@@ -797,7 +780,7 @@ function simulateTransient(durationSec, dt, opts = {}) {
     hist.corner.push(next[probeCells.corner]);
     // swap
     for (let k = 0; k < n; k++) { const tmp = next[k]; next[k] = kTemp[k]; kTemp[k] = tmp; }
-    if (s % 24 === 0) yield s / totalSteps;
+    if (s % 24 === 0) { /* progress tick */ }
   }
   return { hist, times: hist.times, duration: durationSec, dt, steps: totalSteps };
 }
@@ -883,7 +866,7 @@ function initScene() {
   updateControls();
   setupLights();
   buildStaticBoard();
-  buildGroundTextureFallback();
+  groundTextureFallback();
 }
 
 function setupLights() {
@@ -1084,7 +1067,6 @@ function recompute() {
     }
     // RNG for jitter? none
     const copperAvg = copperFill.reduce((a,b)=>a+b,0) / copperFill.length * 100;
-    const imbalance = (copperFill.reduce((a,b)=>a+b,0) / copperFill.length);
     // EMI gaussian
     const emi = new Array(GRID.cols * GRID.rows).fill(0.05);
     const stageCount = state.faults.phase ? 11 : 12;
@@ -1181,7 +1163,7 @@ function computeCopperBalance() {
   const avg = fill.reduce((a,b)=>a+b,0)/fill.length;
   const l1 = 0.62 + avg * 0.45;
   const l6 = 0.72 + avg * 1.22;
-  return {L1: l1*100, L2: 92, L3: 77, L4: 58, L5: 71, L6: l6*100, imbalance: Math.abs(l7(l1,l6)-? )};
+  return {L1: l1*100, L2: 92, L3: 77, L4: 58, L5: 71, L6: l6*100, imbalance: Math.abs(l1 - l6)};
 }
 function l7(a,b){ return 0; }
 
@@ -1200,13 +1182,13 @@ function computeERC() {
   };
 }
 
-function computeChecks(thermalSteady, ir, pdn, maps, splitCrossings) {
+function computeChecksOld(thermalSteady, ir, pdn, maps, splitCrossings) {
   const ctrl = corePowerTotals();
   const T = thermalSteady?.T || [];
   const junction = thermalTj(T);
   const hottest = Math.max(...junction.map(j => j.Tj ?? -Infinity).filter(isFinite));
   const hottestPart = junction.find(j => (j.Tj ?? -Infinity) === hottest);
-  const jc = (hottestPart?.Tj ?? 0, );
+  const jc = hottestPart?.Tj ?? 0;
   const isCelsiusNm = (v) => String(v);
   const irMaxDrop = ir?.maxDropMv ?? 0;
   const neck = state.faults.neck ? 1.5 : 6.0;
@@ -1255,11 +1237,10 @@ function buildTotalPower() {
   const eps = state.faults.eps ? 0 : core.avg * 1.16;
   const atx = Math.max(others * 1.05, 38);
   const total = (state.faults.eps ? 18 : eps) + atx;
-  return { others, load, eps, atx, total, core };
-  function load() { return core.avg; }
+  return { others, load: core.avg, eps, atx, total, core };
 }
 
-function computeReview() { return { decisions: DESIGN_DECISIONS, assumptions: ASSUMPTIONS, source: 'engineering judgement + solver traces' }; }
+/* computeReview is defined below */
 
 function computeIpc(ctrl) {
   const current = state.workload === 'stress' ? 162 : state.workload === 'render' ? 150 : state.workload === 'gaming' ? 85 : state.workload === 'm2write' ? 52 : 30;
@@ -1358,6 +1339,7 @@ function computeReview() { return {
     '21cm? No', 'finite-difference grid is 2 mm'
   ]
 };
+}
 const DESIGN_DECISIONS = [
   ['Tower air cooler + VRM under heatsink','Shortest loop to the socket and heatsink path','Tighter routing around socket'],
   ['12-phase, 4.7µH chokes','handles 230W/168A peak','Higher part count and θJA'],
@@ -1453,7 +1435,7 @@ function renderLegend() {
 function showHover(obj) {
   const status = document.getElementById('status');
   let ref = obj?.userData?.ref || Object.values(obj || {})[0]?.ref;
-  const p = partOf(ref);
+  let p = partOf(ref);
   if (window.BOARD && window.BOARD.parts) {
     p = BOARD.parts.find(x => x.ref === ref) || p;
   }
@@ -1621,6 +1603,7 @@ function hottestPart() {
   return sorted[0] || null;
 }
 
+function renderTemperatureChart() {}
 function renderTempChart(hist) {
   const c = document.getElementById('tempChart'); if (!c) return;
   transientChartRef = c;
@@ -1799,11 +1782,11 @@ function renderCalc(body) {
     <div class="metric"><span>Feed current</span><b>${ipresults.current.toFixed(1)} A</b></div>
     <div class="metric"><span>Density</span><b>${ipresults.density.toFixed(1)} A/mm</b></div>
     <h3>Impedance</h3>
-    ${imcData.map(it => `<div class="metric"><span>${it.net}</span><b>${it.Z_actual.toFixed(1)} Ω (target ${it.target} Ω)</b><span class="sub">${it.W ? 'w = '+it.W.toFixed(2)+' mm' : ''}</span></div>`).join('')}
+    ${(a.impedance || []).map(it => `<div class="metric"><span>${it.net}</span><b>${it.Z_actual.toFixed(1)} Ω (target ${it.target} Ω)</b><span class="sub">${it.W ? 'w = '+it.W.toFixed(2)+' mm' : ''}</span></div>`).join('')}
     <h3>Insertion loss</h3>
     ${a.insertionLoss.map(l => `<div class="metric"><span>${l.net} @ ${l.f.toFixed(1)} GHz</span><b>${l.IL_inch.toFixed(2)} dB/in → ${l.total.toFixed(1)} dB total</b><span class="sub">budget ${l.budget} dB · ${l.lengthInch.toFixed(2)} in</span></div>`).join('')}
     <h3>Power budget</h3>
-    <div class="metric"><span>Total</span><b>${pBudget.total.toFixed(1)} W</b></div>
+    <div class="metric"><span>Total</span><b>${pBudget.total.total.toFixed(1)} W</b></div>
     <div class="metric"><span>EPS 8-pin 12V</span><b>${pBudget.eps.toFixed(1)} W</b></div>
     <div class="metric"><span>ATX 24-pin</span><b>${pBudget.atx12.toFixed(1)} W 12V + ${pBudget.atx55.toFixed(1)} W 5V + ${pBudget.atx33.toFixed(1)} W 3.3V</b></div>
     <div class="metric"><span>EPS current</span><b>${pBudget.epsCurrent.toFixed(1)} A</b></div>
@@ -1931,6 +1914,7 @@ function animateBoot(idx, halted) {
   }
   const s = bootSteps[idx];
   const code = document.getElementById('bootCode');
+  const box = document.getElementById('bootSeq');
   const span = document.getElementById(`step-${s.id}`) || box.querySelector(`.steps div:nth-child(${idx + 1})`);
   const label = box.querySelector(`.steps div:nth-child(${idx + 1})`);
   if (label) { label.querySelector('span').classList.add('wait'); }
@@ -2041,6 +2025,7 @@ function renderLoop() {
    BOOTSTRAP
    ============================================================ */
 async function boot() {
+  window.BOARD = window.BOARD || {};
   updateLoading('Initializing renderer…');
   try { initScene(); buildCopperLayers(); } catch (e) { showLoadingError(e); return; }
   updateLoading('Computing thermal, IR, impedance…');
