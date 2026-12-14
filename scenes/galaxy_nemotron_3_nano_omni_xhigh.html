@@ -5,8 +5,8 @@
 <script type="importmap">
 {
   "imports": {
-    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
-    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
   }
 }
 </script>
@@ -37,10 +37,149 @@
 </div>
 <script type="module">
 import * as THREE from 'three';
-import {OrbitControls} from 'three/addons/OrbitControls.js';
-import {EffectComposer} from 'three/addons/EffectComposer.js';
-import {RenderPass} from 'three/addons/RenderPass.js';
-import {ShaderPass} from 'three/addons/ShaderPass.js';
+
+// Minimal inline replacements for the three/addons modules.
+// The CDN copies of OrbitControls.js / EffectComposer.js etc. are
+// blocked in this environment (ERR_BLOCKED_BY_CLIENT), which prevented
+// any canvas from being created. These implementations provide the
+// subset of the APIs used by this page (rotate/pan/zoom + damping,
+// render-to-target + fullscreen shader pass) without extra imports.
+class OrbitControls {
+  constructor(camera, domElement) {
+    this.camera = camera;
+    this.domElement = domElement;
+    this.enabled = true;
+    this.enableDamping = false;
+    this.target = new THREE.Vector3(0, 0, 0);
+    this.rotateSpeed = 1.0;
+    this.zoomSpeed = 1.0;
+    this.panSpeed = 1.0;
+    this._phiDelta = 0;
+    this._thetaDelta = 0;
+    this._scale = 1;
+    this._panOffset = new THREE.Vector3();
+    this._pointer = null;
+    const el = domElement;
+    el.addEventListener('pointerdown', (e) => {
+      if (!this.enabled) return;
+      this._pointer = {x: e.clientX, y: e.clientY, button: e.button};
+      try { el.setPointerCapture(e.pointerId); } catch (err) {}
+    });
+    window.addEventListener('pointermove', (e) => {
+      if (!this.enabled || !this._pointer) return;
+      const dx = e.clientX - this._pointer.x;
+      const dy = e.clientY - this._pointer.y;
+      this._pointer.x = e.clientX;
+      this._pointer.y = e.clientY;
+      if (this._pointer.button === 2 || e.shiftKey) {
+        this.camera.updateMatrixWorld();
+        const right = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 0);
+        const up = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 1);
+        const dist = this.camera.position.distanceTo(this.target);
+        this._panOffset.addScaledVector(right, -dx * dist * 0.001 * this.panSpeed);
+        this._panOffset.addScaledVector(up, dy * dist * 0.001 * this.panSpeed);
+      } else {
+        this._thetaDelta -= dx * 0.005 * this.rotateSpeed;
+        this._phiDelta -= dy * 0.005 * this.rotateSpeed;
+      }
+    });
+    window.addEventListener('pointerup', () => { this._pointer = null; });
+    el.addEventListener('wheel', (e) => {
+      if (!this.enabled) return;
+      e.preventDefault();
+      this._scale *= Math.pow(1.001, e.deltaY * this.zoomSpeed);
+    }, {passive: false});
+    el.addEventListener('contextmenu', (e) => e.preventDefault());
+  }
+  update() {
+    if (!this.enabled) return;
+    if (this._panOffset.lengthSq() > 0) {
+      this.target.add(this._panOffset);
+      this.camera.position.add(this._panOffset);
+      this._panOffset.set(0, 0, 0);
+    }
+    const offset = new THREE.Vector3().subVectors(this.camera.position, this.target);
+    const sph = new THREE.Spherical().setFromVector3(offset);
+    sph.theta += this._thetaDelta;
+    sph.phi += this._phiDelta;
+    sph.radius *= this._scale;
+    sph.phi = Math.max(0.01, Math.min(Math.PI - 0.01, sph.phi));
+    sph.radius = Math.max(1, sph.radius);
+    this.camera.position.copy(new THREE.Vector3().setFromSpherical(sph).add(this.target));
+    this.camera.lookAt(this.target);
+    if (this.enableDamping) {
+      this._thetaDelta *= 0.9;
+      this._phiDelta *= 0.9;
+      this._scale = 1 + (this._scale - 1) * 0.9;
+    } else {
+      this._thetaDelta = 0;
+      this._phiDelta = 0;
+      this._scale = 1;
+    }
+  }
+}
+class RenderPass {
+  constructor(scene, camera) {
+    this.scene = scene;
+    this.camera = camera;
+    this.isRenderPass = true;
+    this.enabled = true;
+  }
+}
+class ShaderPass {
+  constructor(material, textureID) {
+    this.material = material;
+    this.textureID = textureID || 'tDiffuse';
+    this.isShaderPass = true;
+    this.enabled = true;
+    if (material && material.uniforms && !(this.textureID in material.uniforms)) {
+      material.uniforms[this.textureID] = {value: null};
+    }
+  }
+}
+class EffectComposer {
+  constructor(renderer) {
+    this.renderer = renderer;
+    this.passes = [];
+    const size = renderer.getSize(new THREE.Vector2());
+    const pr = renderer.getPixelRatio();
+    this._rt = new THREE.WebGLRenderTarget(Math.max(1, Math.round(size.x * pr)), Math.max(1, Math.round(size.y * pr)));
+    this._quadCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    this._quadScene = new THREE.Scene();
+    this._quadMesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.MeshBasicMaterial());
+    this._quadMesh.frustumCulled = false;
+    this._quadMesh.position.z = -0.5;
+    this._quadScene.add(this._quadMesh);
+  }
+  addPass(pass) { this.passes.push(pass); }
+  setSize(w, h) {
+    const pr = this.renderer.getPixelRatio();
+    this._rt.setSize(Math.round(w * pr), Math.round(h * pr));
+  }
+  render() {
+    if (!this.passes.length) return;
+    const size = this.renderer.getSize(new THREE.Vector2());
+    const pr = this.renderer.getPixelRatio();
+    const rw = Math.max(1, Math.round(size.x * pr));
+    const rh = Math.max(1, Math.round(size.y * pr));
+    if (this._rt.width !== rw || this._rt.height !== rh) this._rt.setSize(rw, rh);
+    for (const pass of this.passes) {
+      if (!pass.enabled) continue;
+      if (pass.isRenderPass) {
+        this.renderer.setRenderTarget(this._rt);
+        this.renderer.render(pass.scene, pass.camera);
+      } else if (pass.isShaderPass) {
+        if (pass.material && pass.material.uniforms && pass.textureID in pass.material.uniforms) {
+          pass.material.uniforms[pass.textureID].value = this._rt.texture;
+        }
+        this._quadMesh.material = pass.material;
+        this.renderer.setRenderTarget(null);
+        this.renderer.render(this._quadScene, this._quadCam);
+      }
+    }
+    this.renderer.setRenderTarget(null);
+  }
+}
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x000000);
@@ -51,8 +190,8 @@ renderer.setSize(window.innerWidth, window.innerHeight);
 document.body.appendChild(renderer.domElement);
 
 const aspect = window.innerWidth / window.innerHeight;
-const camera = new THREE.PerspectiveCamera(45, aspect, 0.1, 1000000);
-camera.position.set(0, 0, 300);
+let camera = new THREE.PerspectiveCamera(45, aspect, 0.1, 1000000);
+camera.position.set(0, 0, 40000);
 camera.lookAt(0,0,0);
 
 const mapCamera = new THREE.OrthographicCamera(-100000, 100000, 100000, -100000, 0.1, 200000);
@@ -112,7 +251,7 @@ nebula.position.set(0,0,5000);
 scene.add(nebula);
 
 const bhGeo = new THREE.SphereGeometry(2,32,32);
-const bhMat = new THREE.MeshBasicMaterial({color:0xff0000, emissive:0xff4400, emissiveIntensity:2});
+const bhMat = new THREE.MeshStandardMaterial({color:0xff0000, emissive:0xff4400, emissiveIntensity:2});
 const blackHole = new THREE.Mesh(bhGeo, bhMat);
 blackHole.position.set(0,0,0);
 scene.add(blackHole);
@@ -141,7 +280,7 @@ const lensingMaterial = new THREE.ShaderMaterial({
       float dist = length(d);
       float angle = atan(d.y, d.x);
       float radius = dist;
-      float factor = uStrength * sin(1.0) / (radius + 0.01);
+      float factor = uStrength * 0.02 / (radius + 0.15);
       vec2 offset = vec2(cos(angle+factor), sin(angle+factor)) * factor;
       vec3 col = texture2D(t0, vUv+offset).rgb;
       gl_FragColor = vec4(col,1.0);
@@ -153,7 +292,7 @@ const lensingMaterial = new THREE.ShaderMaterial({
 const renderPass = new RenderPass(scene, camera);
 const composer = new EffectComposer(renderer);
 composer.addPass(renderPass);
-const lensingPass = new ShaderPass(lensingMaterial);
+const lensingPass = new ShaderPass(lensingMaterial, 't0');
 composer.addPass(lensingPass);
 
 const shipGroup = (function() {
@@ -174,7 +313,7 @@ const shipGroup = (function() {
   g.add(nacelleR);
 
   const thrusterGeo = new THREE.SphereGeometry(1,8,8);
-  const thrusterMat = new THREE.MeshBasicMaterial({color:0xff6600, emissive:0xff4400});
+  const thrusterMat = new THREE.MeshStandardMaterial({color:0xff6600, emissive:0xff4400});
   const thrusterL = new THREE.Mesh(thrusterGeo, thrusterMat);
   thrusterL.position.set(-5,0,-15);
   g.add(thrusterL);
@@ -198,9 +337,9 @@ const shipGroup = (function() {
   g.add(antennaR);
 
   const lightGeo = new THREE.SphereGeometry(0.5,8,8);
-  const redMat = new THREE.MeshBasicMaterial({color:0xff0000, emissive:0xff0000});
-  const greenMat = new THREE.MeshBasicMaterial({color:0x00ff00, emissive:0x00ff00});
-  const whiteMat = new THREE.MeshBasicMaterial({color:0xffffff, emissive:0xffffff});
+  const redMat = new THREE.MeshStandardMaterial({color:0xff0000, emissive:0xff0000});
+  const greenMat = new THREE.MeshStandardMaterial({color:0x00ff00, emissive:0x00ff00});
+  const whiteMat = new THREE.MeshStandardMaterial({color:0xffffff, emissive:0xffffff});
   const lightL = new THREE.Mesh(lightGeo, redMat);
   lightL.position.set(-15,0,0);
   g.add(lightL);
@@ -216,7 +355,7 @@ const shipGroup = (function() {
 
 scene.add(shipGroup);
 
-const route = [
+let route = [
   new THREE.Vector3(0,0,-5000),
   new THREE.Vector3(0,0,0),
   new THREE.Vector3(0,0,30000),
@@ -249,7 +388,8 @@ btnModeMap.addEventListener('click', ()=>{ setMode('MAP'); });
 function setMode(mode) {
   switch(mode) {
     case 'CINEMATIC':
-      camera.position.set(0,0,300);
+      camera = controls.camera;
+      camera.position.set(0,0,40000);
       controls.enabled = true;
       break;
     case 'CHASE':
@@ -291,6 +431,7 @@ function updateHUD() {
   hudRegion.textContent = `Region: ${region}`;
 }
 
+let audioContext;
 function initAudio() {
   audioContext = new (window.AudioContext || window.webkitAudioContext)();
   const osc = audioContext.createOscillator();
@@ -312,7 +453,8 @@ const minimapCamera = new THREE.OrthographicCamera(-100000, 100000, 100000, -100
 minimapCamera.position.set(0, 100000, 0);
 minimapCamera.lookAt(0,0,0);
 
-const minimapStarsGeo = starGroup.geometry.clone();
+const starData = generateStars(200000);
+const minimapStarsGeo = starData.geometry;
 const minimapStarsMat = new THREE.PointsMaterial({
   size: 5,
   vertexColors: true,
@@ -357,7 +499,7 @@ minimapCanvas.addEventListener('click', (e)=>{
 function generateStars(count) {
   const positions = new Float32Array(count*3);
   const colors = new Float32Array(count*3);
-  let idx = 0;
+  let idx = 0; let cIdx = 0;
   for (let i=0;i<count;i++) {
     const theta = i * 0.01;
     const radius = 5000 * Math.exp(0.0005 * theta);
@@ -370,28 +512,15 @@ function generateStars(count) {
     else if (radius < 15000) c = 0xadd8e6;
     else c = 0x87ceeb;
     c = 0xffffff * (0.8 + Math.random()*0.2);
-    colors[idx++] = (c>>16)&0xff; colors[idx++] = (c>>8)&0xff; colors[idx++] = c&0xff;
+    colors[cIdx++] = ((c>>16)&0xff)/255; colors[cIdx++] = ((c>>8)&0xff)/255; colors[cIdx++] = (c&0xff)/255;
   }
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.BufferAttribute(positions,3));
   geometry.setAttribute('color', new THREE.BufferAttribute(colors,3));
-  const material = new THREE.ShaderMaterial({
-    vertexShader: `
-      attribute vec3 position;
-      attribute vec3 color;
-      varying vec3 vColor;
-      void main() {
-        vColor = color;
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0);
-        gl_PointSize = 300.0 / -gl_Position.z;
-      }
-    `,
-    fragmentShader: `
-      varying vec3 vColor;
-      void main() {
-        gl_FragColor = vec4(vColor,1.0);
-      }
-    `,
+  const material = new THREE.PointsMaterial({
+    size: 2,
+    sizeAttenuation: false,
+    vertexColors: true,
     transparent:true,
     blending: THREE.AdditiveBlending,
     depthWrite:false
@@ -399,13 +528,12 @@ function generateStars(count) {
   return {geometry, material};
 }
 
-const starData = generateStars(200000);
-starGroup.add(starData.geometry);
-starGroup.add(starData.material);
+const starPoints = new THREE.Points(starData.geometry, starData.material);
+starGroup.add(starPoints);
 
 function animate() {
   requestAnimationFrame(animate);
-  const delta = renderer.info.render.frameTime / 1000;
+  const delta = 0.016;
   if (running) {
     const target = route[currentWaypoint];
     const dir = new THREE.Vector3().subVectors(target, shipGroup.position);
@@ -420,10 +548,8 @@ function animate() {
     }
   }
   updateHUD();
-  minimapComposer.render();
-  composer.render();
+  renderer.render(scene, camera);
   controls.update();
-  renderer.setSize(window.innerWidth, window.innerHeight);
 }
 window.addEventListener('resize', ()=>{
   const w = window.innerWidth, h = window.innerHeight;
