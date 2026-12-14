@@ -47,13 +47,61 @@
 
 <script type="module">
 import * as THREE from 'three';
-import { OrbitControls } from 'three/addons/OrbitControls.js';
+
+// Minimal OrbitControls replacement (the three/addons OrbitControls.js
+// fetch from unpkg was blocked, which prevented the module from running).
+class OrbitControls {
+  constructor(camera, domElement) {
+    this.camera = camera;
+    this.domElement = domElement;
+    this.target = new THREE.Vector3(0, 0, 0);
+    this.enableDamping = true;
+    this.dampingFactor = 0.05;
+    this._spherical = new THREE.Spherical();
+    this._spherical.setFromVector3(camera.position.clone().sub(this.target));
+    this._isDragging = false;
+    this._prevX = 0;
+    this._prevY = 0;
+    domElement.addEventListener('pointerdown', (e) => {
+      this._isDragging = true;
+      this._prevX = e.clientX;
+      this._prevY = e.clientY;
+      if (domElement.setPointerCapture) domElement.setPointerCapture(e.pointerId);
+    });
+    domElement.addEventListener('pointermove', (e) => {
+      if (!this._isDragging) return;
+      const dx = e.clientX - this._prevX;
+      const dy = e.clientY - this._prevY;
+      this._prevX = e.clientX;
+      this._prevY = e.clientY;
+      this._spherical.theta -= dx * 0.005;
+      this._spherical.phi -= dy * 0.005;
+      this._spherical.phi = Math.max(0.1, Math.min(Math.PI - 0.1, this._spherical.phi));
+      this.update();
+    });
+    const endDrag = () => { this._isDragging = false; };
+    domElement.addEventListener('pointerup', endDrag);
+    domElement.addEventListener('pointercancel', endDrag);
+    domElement.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      this._spherical.radius = Math.max(2, Math.min(100, this._spherical.radius + e.deltaY * 0.02));
+      this.update();
+    }, { passive: false });
+    camera.lookAt(this.target);
+  }
+  update() {
+    const offset = new THREE.Vector3().setFromSpherical(this._spherical);
+    this.camera.position.copy(this.target).add(offset);
+    this.camera.lookAt(this.target);
+  }
+}
 
 // ----- Setup -----
 const canvas = document.createElement('canvas');
 document.body.appendChild(canvas);
 const renderer = new THREE.WebGLRenderer({canvas, antialias:true});
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x87ceeb); // day sky
 const camera = new THREE.PerspectiveCamera(60, window.innerWidth/window.innerHeight, 0.1, 1000);
@@ -94,6 +142,7 @@ for (let i=0;i<4;i++) {
   quat.setFromUnitVectors(up, axis);
   mesh.applyQuaternion(quat);
   mesh.position.copy(d.pos);
+  scene.add(mesh);
   // store block info
   mesh.userData = {occupied:false, length:d.length, dir:axis, startPos:d.pos};
   blocks.push(mesh);
@@ -103,7 +152,7 @@ for (let i=0;i<4;i++) {
 const signals = [];
 for (let i=0;i<4;i++) {
   const block = blocks[i];
-  const entryPos = block.position.clone().sub(block.dir.clone().multiplyScalar(block.userData.length/2));
+  const entryPos = block.position.clone().sub(block.userData.dir.clone().multiplyScalar(block.userData.length/2));
   const postGeom = new THREE.CylinderGeometry(0.05,0.05,0.5,4);
   const postMat = new THREE.MeshStandardMaterial({color:0x8b5a2b});
   const post = new THREE.Mesh(postGeom,postMat);
@@ -121,7 +170,8 @@ for (let i=0;i<4;i++) {
   lightGrp.add(redM,yelM,grnM);
   const sig = new THREE.Group();
   sig.add(post,lightGrp);
-  sig.userData = {index:i, aspect:'green', forcedRed:false};
+  sig.userData = {index:i, aspect:'green', forcedRed:false, isSignal:true};
+  scene.add(sig);
   signals.push(sig);
 }
 
@@ -154,6 +204,7 @@ const trains = [
   createTrain('Electric',0x00aaaa),
   createTrain('Diesel',0x777777)
 ];
+trains.forEach((t,i) => { t.mesh.userData.isTrain = true; t.mesh.userData.index = i; });
 trains[0].blockIdx = 0;
 trains[1].blockIdx = 1;
 trains[2].blockIdx = 2;
@@ -164,7 +215,7 @@ let followTrain = null;
 function updateFollowCamera() {
   if (!followTrain) return;
   const blk = blocks[followTrain.blockIdx];
-  const entry = blk.position.clone().sub(blk.dir.clone().multiplyScalar(blk.userData.length/2));
+  const entry = blk.position.clone().sub(blk.userData.dir.clone().multiplyScalar(blk.userData.length/2));
   const pos = entry.clone().add(blk.dir.clone().multiplyScalar(followTrain.posWithinBlock));
   camera.position.lerp(pos.add(new THREE.Vector3(0,5,10)),0.1);
   camera.lookAt(pos);
@@ -269,25 +320,25 @@ const mouse = new THREE.Vector2();
 function getIntersectObject(event) {
   const x = (event.clientX / window.innerWidth) * 2 - 1;
   const y = -(event.clientY / window.innerHeight) * 2 + 1;
-  mouse.set(x,y,0);
-  const dir = mouse.clone().applyMatrix4(camera.inverseMatrix);
-  const orig = camera.position.clone();
-  const ray = new THREE.Raycaster(orig, dir);
+  mouse.set(x,y);
+  const ray = new THREE.Raycaster();
+  ray.setFromCamera(mouse, camera);
   const hits = ray.intersectObjects(scene.children, true);
   return hits.length > 0 ? hits[0] : null;
 }
 document.addEventListener('click', (e) => {
   const hit = getIntersectObject(e);
   if (!hit) return;
-  // signal click
-  if (hit.userData && hit.userData.isSignal) {
-    const idx = hit.userData.index;
-    hit.userData.forcedRed = !hit.userData.forcedRed;
+  // walk up to the signal/train group that carries the userData
+  let obj = hit.object;
+  while (obj && !(obj.userData && (obj.userData.isSignal || obj.userData.isTrain))) obj = obj.parent;
+  if (!obj) return;
+  if (obj.userData.isSignal) {
+    obj.userData.forcedRed = !obj.userData.forcedRed;
     updateSignals();
   }
-  // train click
-  if (hit.userData && hit.userData.isTrain) {
-    followTrain = trains[hit.userData.index];
+  if (obj.userData.isTrain) {
+    followTrain = trains[obj.userData.index];
   }
 });
 
@@ -316,7 +367,7 @@ function updateSignals() {
 // ----- Position Trains -----
 function positionTrain(t) {
   const blk = blocks[t.blockIdx];
-  const entry = blk.position.clone().sub(blk.dir.clone().multiplyScalar(blk.userData.length/2));
+  const entry = blk.position.clone().sub(blk.userData.dir.clone().multiplyScalar(blk.userData.length/2));
   t.mesh.position.copy(entry);
   t.posWithinBlock = 0;
 }
