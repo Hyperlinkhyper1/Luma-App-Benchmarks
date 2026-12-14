@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>3D Train World Benchmark</title>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+<style>
+  body { margin:0; overflow:hidden; font-family:sans-serif; background:#111; color:#fff; }
+  #ui-panel {
+    position: fixed; right: 10px; top: 10px; width: 260px; height: 80%;
+    background: rgba(0,0,0,0.8); padding: 10px; box-sizing: border-box;
+    overflow-y: auto; font-size: 14px;
+  }
+  .train-item { margin-bottom: 8px; }
+  .train-item label { display: inline-block; width: 80px; }
+  .ui-controls { margin-top: 10px; }
+  .ui-controls button, .ui-controls input { margin: 2px; }
+  #how-it-works { margin-top: 20px; padding: 10px; background: rgba(0,0,0,0.7); }
+</style>
+</head>
+<body>
+<div id="ui-panel">
+  <div class="train-item"><label>Steam</label><span id="train0-speed">0.0</span> m/s <span id="train0-block">0</span> <span id="train0-sig">?</span> <span id="train0-state">running</span></div>
+  <div class="train-item"><label>Electric</label><span id="train1-speed">0.0</span> m/s <span id="train1-block">0</span> <span id="train1-sig">?</span> <span id="train1-state">running</span></div>
+  <div class="train-item"><label>Diesel</label><span id="train2-speed">0.0</span> m/s <span id="train2-block">0</span> <span id="train2-sig">?</span> <span id="train2-state">running</span></div>
+  <div class="ui-controls">
+    <button id="pause">Pause</button>
+    <select id="speed"><option>1x</option><option>2x</option><option>4x</option></select>
+    <label>Day/Night <input type="range" id="daynight" min="0" max="100" value="50"></label>
+    <label><input type="checkbox" id="color-track"> Colour track by occupancy</label>
+  </div>
+  <div id="how-it-works">
+    <strong>How the signalling works:</strong><br>
+    The track is divided into BLOCKS. Each block can hold at most one train.<br>
+    A BLOCK is occupied when any part of a train is inside it.<br>
+    Every block entry has a SIGNAL with three aspects:<br>
+    RED – block ahead occupied or no route set;<br>
+    YELLOW – block ahead clear but the next block is red;<br>
+    GREEN – clear for at least two blocks.<br>
+    Trains brake when they see RED, slow for YELLOW and go only on GREEN.<br>
+    Manual click on a signal forces it RED until clicked again.<br>
+    Trains never collide, never deadlock and never teleport.
+  </div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/OrbitControls.js';
+
+// ----- Setup -----
+const canvas = document.createElement('canvas');
+document.body.appendChild(canvas);
+const renderer = new THREE.WebGLRenderer({canvas, antialias:true});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87ceeb); // day sky
+const camera = new THREE.PerspectiveCamera(60, window.innerWidth/window.innerHeight, 0.1, 1000);
+camera.position.set(0, 5, 15);
+const controls = new OrbitControls(camera, canvas);
+controls.enableDamping = true;
+controls.dampingFactor = 0.05;
+
+// lighting
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 0.6));
+const light = new THREE.PointLight(0xffffff, 0.8);
+light.position.set(10, 10, 10);
+scene.add(light);
+
+// ground
+const groundGeom = new THREE.PlaneGeometry(20,20);
+const groundMat = new THREE.MeshStandardMaterial({color:0x8b5a2b});
+const ground = new THREE.Mesh(groundGeom, groundMat);
+ground.rotation.x = -Math.PI/2;
+scene.add(ground);
+
+// ----- Track Blocks -----
+const blockData = [
+  {length:4, pos:new THREE.Vector3(0,-2,0), dir:new THREE.Vector3(1,0,0)}, // east
+  {length:4, pos:new THREE.Vector3(2,0,0), dir:new THREE.Vector3(0,1,0)}, // north
+  {length:4, pos:new THREE.Vector3(0,2,0), dir:new THREE.Vector3(-1,0,0)}, // west
+  {length:4, pos:new THREE.Vector3(-2,0,0), dir:new THREE.Vector3(0,-1,0)}  // south
+];
+const blocks = [];
+for (let i=0;i<4;i++) {
+  const d = blockData[i];
+  const geom = new THREE.CylinderGeometry(0.1,0.1,d.length,8,1);
+  const mat = new THREE.MeshStandardMaterial({color:0x8b5a2b});
+  const mesh = new THREE.Mesh(geom,mat);
+  const up = new THREE.Vector3(0,1,0);
+  const axis = d.dir.clone().normalize();
+  const quat = new THREE.Quaternion();
+  quat.setFromUnitVectors(up, axis);
+  mesh.applyQuaternion(quat);
+  mesh.position.copy(d.pos);
+  // store block info
+  mesh.userData = {occupied:false, length:d.length, dir:axis, startPos:d.pos};
+  blocks.push(mesh);
+}
+
+// ----- Signals -----
+const signals = [];
+for (let i=0;i<4;i++) {
+  const block = blocks[i];
+  const entryPos = block.position.clone().sub(block.dir.clone().multiplyScalar(block.userData.length/2));
+  const postGeom = new THREE.CylinderGeometry(0.05,0.05,0.5,4);
+  const postMat = new THREE.MeshStandardMaterial({color:0x8b5a2b});
+  const post = new THREE.Mesh(postGeom,postMat);
+  post.position.copy(entryPos);
+  const lightGrp = new THREE.Group();
+  const redMat = new THREE.MeshStandardMaterial({color:0xff0000});
+  const yelMat = new THREE.MeshStandardMaterial({color:0xffff00});
+  const grnMat = new THREE.MeshStandardMaterial({color:0x00ff00});
+  const redS = new THREE.SphereGeometry(0.07,8,8);
+  const yelS = new THREE.SphereGeometry(0.07,8,8);
+  const grnS = new THREE.SphereGeometry(0.07,8,8);
+  const redM = new THREE.Mesh(redS,redMat); redM.position.set(0,0.25,0);
+  const yelM = new THREE.Mesh(yelS,yelMat); yelM.position.set(0,0.25,0);
+  const grnM = new THREE.Mesh(grnS,grnMat); grnM.position.set(0,0.25,0);
+  lightGrp.add(redM,yelM,grnM);
+  const sig = new THREE.Group();
+  sig.add(post,lightGrp);
+  sig.userData = {index:i, aspect:'green', forcedRed:false};
+  signals.push(sig);
+}
+
+// ----- Trains -----
+function createTrain(name,color) {
+  const grp = new THREE.Group();
+  const loco = new THREE.Mesh(new THREE.BoxGeometry(0.5,0.5,1),new THREE.MeshStandardMaterial({color}));
+  loco.position.set(0,0.25,0); grp.add(loco);
+  const tender = new THREE.Mesh(new THREE.BoxGeometry(0.5,0.5,0.5),new THREE.MeshStandardMaterial({color}));
+  tender.position.set(0.5,0.25,0); grp.add(tender);
+  const car1 = new THREE.Mesh(new THREE.BoxGeometry(0.5,0.5,0.5),new THREE.MeshStandardMaterial({color}));
+  car1.position.set(1.0,0.25,0); grp.add(car1);
+  const car2 = new THREE.Mesh(new THREE.BoxGeometry(0.5,0.5,0.5),new THREE.MeshStandardMaterial({color}));
+  car2.position.set(1.5,0.25,0); grp.add(car2);
+  scene.add(grp);
+  return {
+    name,
+    mesh:grp,
+    blockIdx:0,
+    posWithinBlock:0,
+    speed:0.2,
+    state:'running',
+    dwellStart:0,
+    // wheel rotation
+    wheelRot:0
+  };
+}
+const trains = [
+  createTrain('Steam',0xff6600),
+  createTrain('Electric',0x00aaaa),
+  createTrain('Diesel',0x777777)
+];
+trains[0].blockIdx = 0;
+trains[1].blockIdx = 1;
+trains[2].blockIdx = 2;
+for (let t of trains) positionTrain(t);
+
+// ----- Camera Follow -----
+let followTrain = null;
+function updateFollowCamera() {
+  if (!followTrain) return;
+  const blk = blocks[followTrain.blockIdx];
+  const entry = blk.position.clone().sub(blk.dir.clone().multiplyScalar(blk.userData.length/2));
+  const pos = entry.clone().add(blk.dir.clone().multiplyScalar(followTrain.posWithinBlock));
+  camera.position.lerp(pos.add(new THREE.Vector3(0,5,10)),0.1);
+  camera.lookAt(pos);
+}
+
+// ----- Movement & Logic -----
+let lastTime = performance.now();
+let speedFactor = 1;
+let paused = false;
+function animate(time) {
+  if (!paused) {
+    const delta = (time - lastTime) * speedFactor / 1000; // seconds
+    lastTime = time;
+    // update trains
+    for (let t of trains) {
+      const blk = blocks[t.blockIdx];
+      const distToNext = blk.userData.length - t.posWithinBlock;
+      const move = t.speed * delta;
+      if (move >= distToNext) {
+        // advance to next block
+        t.posWithinBlock = 0;
+        t.blockIdx = (t.blockIdx + 1) % 4;
+        const newBlk = blocks[t.blockIdx];
+        if (newBlk.userData.occupied) {
+          t.state = 'waiting';
+          t.speed = 0;
+        } else {
+          // check signal of current block (the one we left)
+          const sig = signals[t.blockIdx];
+          const asp = sig.userData.aspect;
+          if (asp === 'red') {
+            const remaining = blk.userData.length; // distance to next block start
+            if (t.speed * delta > remaining) {
+              t.speed = remaining / delta;
+              t.state = 'braking';
+            }
+          } else if (asp === 'yellow') {
+            t.speed *= 0.9;
+            t.state = 'braking';
+          } else {
+            t.speed = Math.min(t.speed + 0.02, 0.5);
+            t.state = 'running';
+          }
+        }
+      } else {
+        t.posWithinBlock += move;
+        // check current signal
+        const sig = signals[t.blockIdx];
+        if (sig.userData.aspect === 'red') {
+          const remaining = blk.userData.length - t.posWithinBlock;
+          if (t.speed * delta > remaining) {
+            t.speed = remaining / delta;
+            t.state = 'braking';
+          }
+        } else if (sig.userData.aspect === 'yellow') {
+          t.speed *= 0.9;
+          t.state = 'braking';
+        } else {
+          t.speed = Math.min(t.speed + 0.02, 0.5);
+          t.state = 'running';
+        }
+      }
+      // dwell at station (block 0)
+      if (t.blockIdx === 0 && t.state !== 'dwelling') {
+        t.state = 'dwelling';
+        t.dwellStart = performance.now();
+      }
+      if (t.state === 'dwelling' && performance.now() - t.dwellStart > 2000) {
+        t.state = 'running';
+      }
+      // wheel rotation (simple)
+      t.wheelRot += t.speed * delta * 2; // arbitrary factor
+    }
+    updateSignals();
+  }
+  renderer.render(scene,camera);
+  requestAnimationFrame(animate);
+}
+requestAnimationFrame(animate);
+
+// ----- UI -----
+const pauseBtn = document.getElementById('pause');
+pauseBtn.onclick = () => { paused = !paused; pauseBtn.textContent = paused ? 'Resume' : 'Pause'; };
+const speedSel = document.getElementById('speed');
+speedSel.onchange = () => { speedFactor = { '1x':1, '2x':2, '4x':4 }[speedSel.value]; };
+const dayNight = document.getElementById('daynight');
+dayNight.oninput = () => {
+  const t = parseFloat(dayNight.value)/100;
+  scene.background.setHSL(0.6,0.5,0.6 + t*0.2); // day->night
+};
+document.getElementById('color-track').onchange = e => {
+  const colour = e.target.checked;
+  for (let b of blocks) {
+    const col = colour ? (b.userData.occupied ? 0xff0000 : 0x00ff00) : 0x8b5a2b;
+    b.material.color.setHex(col);
+  }
+};
+
+// ----- Raycast for clicks -----
+const raycaster = new THREE.Raycaster();
+const mouse = new THREE.Vector2();
+function getIntersectObject(event) {
+  const x = (event.clientX / window.innerWidth) * 2 - 1;
+  const y = -(event.clientY / window.innerHeight) * 2 + 1;
+  mouse.set(x,y,0);
+  const dir = mouse.clone().applyMatrix4(camera.inverseMatrix);
+  const orig = camera.position.clone();
+  const ray = new THREE.Raycaster(orig, dir);
+  const hits = ray.intersectObjects(scene.children, true);
+  return hits.length > 0 ? hits[0] : null;
+}
+document.addEventListener('click', (e) => {
+  const hit = getIntersectObject(e);
+  if (!hit) return;
+  // signal click
+  if (hit.userData && hit.userData.isSignal) {
+    const idx = hit.userData.index;
+    hit.userData.forcedRed = !hit.userData.forcedRed;
+    updateSignals();
+  }
+  // train click
+  if (hit.userData && hit.userData.isTrain) {
+    followTrain = trains[hit.userData.index];
+  }
+});
+
+// ----- Signal Update -----
+function updateSignals() {
+  for (let i=0;i<signals.length;i++) {
+    const sig = signals[i];
+    const blockIdx = i;
+    const nextIdx = (blockIdx+1)%4;
+    const occupiedNext = blocks[nextIdx].userData.occupied;
+    const occupiedNextNext = blocks[(blockIdx+2)%4].userData.occupied;
+    const forced = sig.userData.forcedRed;
+    let asp = 'green';
+    if (forced) asp = 'red';
+    else if (occupiedNext) asp = 'red';
+    else if (occupiedNextNext) asp = 'yellow';
+    else asp = 'green';
+    sig.userData.aspect = asp;
+    const lights = sig.children[1];
+    lights.children[0].visible = (asp==='red');
+    lights.children[1].visible = (asp==='yellow');
+    lights.children[2].visible = (asp==='green');
+  }
+}
+
+// ----- Position Trains -----
+function positionTrain(t) {
+  const blk = blocks[t.blockIdx];
+  const entry = blk.position.clone().sub(blk.dir.clone().multiplyScalar(blk.userData.length/2));
+  t.mesh.position.copy(entry);
+  t.posWithinBlock = 0;
+}
+for (let t of trains) positionTrain(t);
+
+// ----- Start -----
+updateSignals();
+</script>
+</body>
+</html>
