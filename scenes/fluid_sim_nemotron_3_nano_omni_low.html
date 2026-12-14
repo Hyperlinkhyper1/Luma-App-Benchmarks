@@ -27,9 +27,13 @@
 <div id="stats"></div>
 
 <script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 // globals
 let initRenderer, initScene, initCamera, initControls, initPoints, initUI, initPointerLock, animate, simulate, onResize, onPointerLockChange, handleKey, updateBuffers;
 let renderer, scene, camera, controls, points, particles, restDensity, gravity, timeStep, viscosity, isPaused, lastTime, simTime, fps, scenarioSelect, countInput, gravityInput, viscInput, pauseBtn, resetBtn, hideUiBtn, statsDiv, vertexShader, fragmentShader, floor, wallSize, wallMat, w, makeWall, g, m;
+let isPointerLock = false, pointerLockElement = null;
+gravity = 9.81; viscosity = 0.1; isPaused = false; lastTime = 0; simTime = 0;
 
 // init renderer
 initRenderer = function() {
@@ -43,6 +47,14 @@ initRenderer = function() {
 initScene = function() {
   scene = new THREE.Scene();
   scene.background = new THREE.Color(0x87ceeb);
+  scene.add(new THREE.AmbientLight(0xffffff, 0.9));
+  const dl = new THREE.DirectionalLight(0xffffff, 1.2);
+  dl.position.set(5, 10, 5);
+  scene.add(dl);
+  floor = new THREE.Mesh(new THREE.PlaneGeometry(20, 20), new THREE.MeshLambertMaterial({ color: 0x888888 }));
+  floor.rotation.x = -Math.PI / 2;
+  floor.position.y = 0;
+  scene.add(floor);
 };
 
 // init camera
@@ -53,13 +65,14 @@ initCamera = function() {
 
 // init controls
 initControls = function() {
-  controls = new THREE.OrbitControls(camera, renderer.domElement);
+  controls = new OrbitControls(camera, renderer.domElement);
   controls.enableDamping = true;
 };
 
 // init points (particles)
 initPoints = function() {
-  const count = parseFloat(countInput.value);
+  if (!countInput) countInput = document.getElementById('count');
+  const count = parseFloat(countInput.value) || 20000;
   particles = new THREE.Group();
   scene.add(particles);
   createParticles(count);
@@ -89,9 +102,30 @@ function createParticles(count) {
   particles.add(pts);
 }
 
+function createDropObject(type) {
+  let mesh;
+  if (type === 'crate') {
+    mesh = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.5, 0.5), new THREE.MeshLambertMaterial({ color: 0x8b5a2b }));
+  } else if (type === 'duck') {
+    mesh = new THREE.Group();
+    const mat = new THREE.MeshLambertMaterial({ color: 0xffdd00 });
+    const body = new THREE.Mesh(new THREE.SphereGeometry(0.3, 16, 12), mat);
+    mesh.add(body);
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.18, 16, 12), mat);
+    head.position.set(0, 0.3, 0.1);
+    mesh.add(head);
+  } else {
+    mesh = new THREE.Mesh(new THREE.SphereGeometry(0.3, 16, 12), new THREE.MeshLambertMaterial({ color: 0xff4444 }));
+  }
+  mesh.position.set((Math.random() - 0.5) * 4, 5, (Math.random() - 0.5) * 4);
+  if (scene) scene.add(mesh);
+  return mesh;
+}
+
 // init UI
 initUI = function() {
   const ui = document.getElementById('ui');
+  statsDiv = document.getElementById('stats');
   countInput = document.getElementById('count');
   countInput.addEventListener('input', () => {
     const cnt = parseFloat(countInput.value);
@@ -129,13 +163,13 @@ initUI = function() {
   const plBtn = document.getElementById('pointerlock');
   plBtn.addEventListener('click', () => {
     if (isPointerLock) {
-      pointerLockElement.exitPointerLock();
-    } else {
+      document.exitPointerLock();
+    } else if (pointerLockElement && pointerLockElement.requestPointerLock) {
       pointerLockElement.requestPointerLock();
     }
   });
   pointerLockElement = document.body;
-  pointerLockElement.addEventListener('pointerlockchange', onPointerLockChange);
+  onPointerLockChange = function() { isPointerLock = (document.pointerLockElement === pointerLockElement); };
   pointerLockElement.addEventListener('pointerlockchange', onPointerLockChange);
   // mouse move for stirring
   const mouseMove = e => {
@@ -178,9 +212,10 @@ initUI = function() {
             const vy = dy * strength;
             const vz = dz * strength;
             const vi = i;
-            velocities[vi]   += vx;
-            velocities[vi+1] += vy;
-            velocities[vi+2] += vz;
+            const stirVel = p.geometry.attributes.velocity.array;
+            stirVel[vi]   += vx;
+            stirVel[vi+1] += vy;
+            stirVel[vi+2] += vz;
           }
         }
       }
@@ -188,43 +223,60 @@ initUI = function() {
   }
   // update buffers each frame
   updateBuffers = function(dt) {
-    const posArr = particles.geometry.attributes.position.array;
-    const velArr = particles.geometry.attributes.velocity.array;
-    // gravity (tilt handled via camera rotation)
+    if (!particles || !particles.children || !particles.children[0]) return;
+    const ptsObj = particles.children[0];
+    const posAttr = ptsObj.geometry.attributes.position;
+    const velAttr = ptsObj.geometry.attributes.velocity;
+    if (!posAttr || !velAttr) return;
+    const posArr = posAttr.array;
+    const velArr = velAttr.array;
+    const camDir = camera ? camera.getWorldDirection(new THREE.Vector3()) : new THREE.Vector3(0, -1, 0);
+    const gx = -camDir.x * gravity * dt;
+    const gy = -camDir.y * gravity * dt;
+    const gz = -camDir.z * gravity * dt;
+    const rad = 0.5;
+    const cellOf = v => Math.floor(v / rad);
+    const grid = new Map();
+    for (let idx = 0; idx < posArr.length; idx += 3) {
+      const key = cellOf(posArr[idx]) + ',' + cellOf(posArr[idx+1]) + ',' + cellOf(posArr[idx+2]);
+      let arr = grid.get(key);
+      if (!arr) { arr = []; grid.set(key, arr); }
+      arr.push(idx);
+    }
     for (let i = 0; i < posArr.length; i += 3) {
-      // simple gravity downwards in world space (camera forward direction)
-      const gx = -camera.getWorldDirection(new THREE.Vector3()).x * gravity * dt;
-      const gy = -camera.getWorldDirection(new THREE.Vector3()).y * gravity * dt;
-      const gz = -camera.getWorldDirection(new THREE.Vector3()).z * gravity * dt;
       velArr[i]   += gx;
       velArr[i+1] += gy;
       velArr[i+2] += gz;
-      // neighbor pressure (simple SPH)
-      for (let j = i+3; j < posArr.length; j += 3) {
-        const dx = posArr[i]   - posArr[j];
-        const dy = posArr[i+1] - posArr[j+1];
-        const dz = posArr[i+2] - posArr[j+2];
-        const dist2 = dx*dx + dy*dy + dz*dz;
-        const rad = 0.5;
-        if (dist2 < rad*rad) {
-          const r = Math.sqrt(dist2) + 0.001;
-          const pressure = (posArr[i] - posArr[j]) / r;
-          const force = pressure * dt * viscosity;
-          velArr[i]     -= force * dx / r;
-          velArr[i+1] -= force * dy / r;
-          velArr[i+2] -= force * dz / r;
-          velArr[j]   += force * dx / r;
-          velArr[j+1] += force * dy / r;
-          velArr[j+2] += force * dz / r;
+      const cx = cellOf(posArr[i]), cy = cellOf(posArr[i+1]), cz = cellOf(posArr[i+2]);
+      for (let ox = -1; ox <= 1; ox++) for (let oy = -1; oy <= 1; oy++) for (let oz = -1; oz <= 1; oz++) {
+        const arr = grid.get((cx+ox) + ',' + (cy+oy) + ',' + (cz+oz));
+        if (!arr) continue;
+        for (let k = 0; k < arr.length; k++) {
+          const j = arr[k];
+          if (j <= i) continue;
+          const dx = posArr[i]   - posArr[j];
+          const dy = posArr[i+1] - posArr[j+1];
+          const dz = posArr[i+2] - posArr[j+2];
+          const dist2 = dx*dx + dy*dy + dz*dz;
+          if (dist2 < rad*rad) {
+            const r = Math.sqrt(dist2) + 0.001;
+            const pressure = (posArr[i] - posArr[j]) / r;
+            const force = pressure * dt * viscosity;
+            velArr[i]     -= force * dx / r;
+            velArr[i+1] -= force * dy / r;
+            velArr[i+2] -= force * dz / r;
+            velArr[j]   += force * dx / r;
+            velArr[j+1] += force * dy / r;
+            velArr[j+2] += force * dz / r;
+          }
         }
       }
-      // integrate
       posArr[i]   += velArr[i]   * dt;
       posArr[i+1] += velArr[i+1] * dt;
       posArr[i+2] += velArr[i+2] * dt;
     }
-    particles.geometry.attributes.position.needsUpdate = true;
-    particles.geometry.attributes.velocity.needsUpdate = true;
+    posAttr.needsUpdate = true;
+    velAttr.needsUpdate = true;
   };
   // animation loop
   animate = function() {
