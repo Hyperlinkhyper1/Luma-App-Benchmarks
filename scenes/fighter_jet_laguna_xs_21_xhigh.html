@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>FIXATOR-7 Flight Simulator</title>
+    <style>
+        body { margin: 0; overflow: hidden; font-family: Arial, sans-serif; }
+        #canvas { width: 100vw; height: 100vh; display: block; }
+        #hudOverlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none;
+            color: white;
+            font-family: monospace;
+        }
+        #instructions {
+            position: absolute;
+            bottom: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            background: rgba(0,0,0,0.5);
+            padding: 10px;
+            border-radius: 5px;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="canvas"></canvas>
+    <div id="hudOverlay">
+        <div id="hud" style="position: absolute; top: 10px; left: 10px;">
+            <div>Speed: <span id="speed">0</span> kph</div>
+            <div>Altitude: <span id="altitude">0</span> m</div>
+            <div>Heading: <span id="heading">0</span>°</div>
+            <div>Bank: <span id="bank">0</span>°</div>
+            <div>Throttle: <span id="throttle">0</span>%</div>
+            <div>Gear: <span id="gear">UP</span></div>
+            <div>Score: <span id="score">0</span></div>
+            <div id="objective" style="position: absolute; top: 100px; left: 50%; transform: translateX(-50%);"></div>
+        </div>
+    </div>
+    <div id="instructions">
+        ←→ Pitch: Up/Down | ←→ Yaw: Left/Right<br>
+        Q/E: Roll | W/S: Throttle | A/D: Speed Control<br>
+        Space: Brake | L: Gear | T/R: Tagging<br>
+        Press 'Start' for takeoff, 'Free' for free flight
+    </div>
+    <script type="module">
+        import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js";
+        import { OrbitControls } from "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/controls/OrbitControls.js";
+        import { GLTFLoader } from "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/loaders/GLTFLoader.js";
+
+        let scene, camera, renderer, jet, gear, droneSet, droneIndex = 0,
+            clock = new THREE.Clock(), lastTime = 0, paused = false, 
+            mode = 'runway', score = 0, droneTargets = [], gameTime = 0,
+            controls, isTouchMode = false;
+
+        const keys = {}, touchControls = {};
+
+        init();
+        animate();
+
+        function init() {
+            const canvas = document.getElementById('canvas');
+            renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setClearColor(0x87CEEB);
+            
+            scene = new THREE.Scene();
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 10000);
+            
+            controls = new OrbitControls(camera, canvas);
+            controls.enabled = false;
+            
+            createRunway();
+            createSky();
+            createJet();
+            setupLighting();
+            setupEvents();
+            
+            camera.position.set(0, 10, 20);
+            camera.lookAt(0, 0, 0);
+        }
+
+        function createRunway() {
+            const runway = new THREE.Mesh(
+                new THREE.PlaneGeometry(2000, 100),
+                new THREE.MeshBasicMaterial({ 
+                    color: 0x3a3a3a,
+                    side: THREE.DoubleSide,
+                    name: 'runway'
+                })
+            );
+            runway.rotation.x = -Math.PI / 2;
+            scene.add(runway);
+            
+            const markings = new THREE.Mesh(
+                new THREE.PlaneGeometry(2000, 10),
+                new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide })
+            );
+            markings.rotation.x = -Math.PI / 2;
+            markings.position.y = 0.1;
+            scene.add(markings);
+        }
+
+        function createSky() {
+            const sky = new THREE.Mesh(
+                new THREE.SphereGeometry(5000, 32, 32),
+                new THREE.MeshBasicMaterial({ 
+                    color: 0x87CEEB,
+                    side: THREE.BackSide,
+                    fog: true
+                })
+            );
+            scene.add(sky);
+            
+            scene.fog = new THREE.FogExp2(0x87CEEB, 0.001);
+        }
+
+        function createJet() {
+            jet = new THREE.Group();
+            
+            const fuselage = new THREE.Mesh(
+                new THREE.CylinderGeometry(2, 6, 30, 8),
+                new THREE.MeshStandardMaterial({ color: 0x1a1a1a, metalness: 0.8, roughness: 0.2 })
+            );
+            fuselage.rotation.z = Math.PI / 2;
+            jet.add(fuselage);
+            
+            const wings = new THREE.Mesh(
+                new THREE.BoxGeometry(40, 3, 10),
+                new THREE.MeshStandardMaterial({ color: 0x4a4a4a, metalness: 0.9, roughness: 0.1 })
+            );
+            wings.position.set(0, 0, 15);
+            jet.add(wings);
+            
+            const tail = new THREE.Mesh(
+                new THREE.BoxGeometry(3, 8, 2),
+                new THREE.MeshStandardMaterial({ color: 0x4a4a4a, metalness: 0.9, roughness: 0.1 })
+            );
+            tail.position.set(-18, 0, 0);
+            jet.add(tail);
+            
+            gear = {
+                up: new THREE.Group(),
+                down: new THREE.Group()
+            };
+            
+            [gear.up, gear.down].forEach(g => {
+                const strut = new THREE.Mesh(
+                    new THREE.CylinderGeometry(0.2, 0.2, 0, 8, 8),
+                    new THREE.MeshStandardMaterial({ color: 0x888888 })
+                );
+                const wheel = new THREE.Mesh(
+                    new THREE.CylinderGeometry(1.5, 1.5, 0.5, 16),
+                    new THREE.MeshStandardMaterial({ color: 0x333333 })
+                );
+                wheel.rotation.z = Math.PI / 2;
+                g.add(strut);
+                g.add(wheel);
+            });
+            
+            gear.up.position.set(-12, -5, 0);
+            gear.down.position.set(-12, -8, 0);
+            gear.down.visible = false;
+            jet.add(gear.up);
+            jet.add(gear.down);
+            
+            jet.position.set(0, 1, 0);
+            scene.add(jet);
+            
+            // Engine effects
+            const exhaust = new THREE.Mesh(
+                new THREE.CylinderGeometry(0.5, 1, 5, 16),
+                new THREE.MeshBasicMaterial({ color: 0xff4500 })
+            );
+            exhaust.position.set(0, 0, -15);
+            exhaust.rotation.z = Math.PI / 2;
+            jet.add(exhaust);
+            
+            const glow = new THREE.Mesh(
+                new THREE.SphereGeometry(2),
+                new THREE.MeshBasicMaterial({ 
+                    color: 0xffaa00,
+                    transparent: true,
+                    opacity: 0.3
+                })
+            );
+            glow.position.set(0, 0, -17);
+            jet.add(glow);
+        }
+
+        function setupLighting() {
+            const hemicontroller = new THREE.HemisphereLight(0xffffff, 0x444444, 1);
+            scene.add(hemicontroller);
+            
+            const dirLight = new THREE.DirectionalLight(0xffffff, 0.5);
+            dirLight.position.set(1, 1, 1);
+            scene.add(dirLight);
+        }
+
+        function setupEvents() {
+            window.addEventListener('resize', () => {
+                camera.aspect = window.innerWidth / window.innerHeight;
+                camera.updateProjectionMatrix();
+                renderer.setSize(window.innerWidth, window.innerHeight);
+            });
+            
+            document.addEventListener('keydown', e => {
+                keys[e.code] = true;
+                handleGameKeys(e.code);
+            });
+            
+            document.addEventListener('keyup', e => {
+                keys[e.code] = false;
+            });
+            
+            canvas.addEventListener('touchstart', e => {
+                isTouchMode = true;
+                touchControls.start = true;
+            });
+            
+            canvas.addEventListener('touchend', e => {
+                isTouchMode = false;
+                Object.keys(touchControls).forEach(k => touchControls[k] = false);
+            });
+        }
+
+        function handleGameKeys(code) {
+            switch(code) {
+                case 'KeyW': case 'KeyS':
+                    startSimulation();
+                    break;
+                case 'Space':
+                    brake = !brake;
+                    break;
+                case 'KeyL':
+                    toggleGear();
+                    break;
+                case 'KeyT':
+                    fireTag();
+                    break;
+                case 'KeyR':
+                    if(gameMode === 'air') resetDrones();
+                    break;
+                case 'KeyP':
+                    paused = !paused;
+                    break;
+            }
+        }
+
+        function updateHUD() {
+            const speed = Math.sqrt(velocity.lengthSq()) * 3.6;
+            document.getElementById('speed').textContent = speed.toFixed(0);
+            document.getElementById('altitude').textContent = jet.position.y.toFixed(0);
+            document.getElementById('heading').textContent = (THREE.MathUtils.radToDeg(jet.rotation.y) % 360 + 360) % 360;
+            document.getElementById('bank').textContent = (THREE.MathUtils.radToDeg(jet.rotation.x) * 180/Math.PI).toFixed(0);
+            document.getElementById('throttle').textContent = throttle;
+            document.getElementById('gear').textContent = gearState ? 'DOWN' : 'UP';
+            document.getElementById('score').textContent = score;
+        }
+
+        function simulate(dt) {
+            // Flight physics
+            const airSpeed = velocity.clone().sub(windVel);
+            const speed = airSpeed.length();
+            const aoa = Math.asin((airSpeed.y * Math.sin(jet.rotation.x) - airSpeed.z * Math.cos(jet.rotation.x)) / Math.max(speed, 0.1));
+            
+            // Control inputs
+            const pitchInput = keys['ArrowUp'] - keys['ArrowDown'];
+            const rollInput = keys['KeyA'] - keys['KeyD'];
+            const yawInput = keys['ArrowLeft'] - keys['ArrowRight'];
+            
+            // Aerodynamics
+            const Cl = 0.1 + 0.5 * pitchInput * Math.sin(aoa);
+            const Cd = 0.02 + 0.1 * Math.pow(aoa, 2);
+            
+            const lift = 0.5 * 1.225 * speed * speed * Cl * 30 * Math.cos(aoa);
+            const drag = 0.5 * 1.225 * speed * speed * Cd * 30;
+            
+            // Thrust
+            const thrust = throttle * 100000;
+            
+            // Forces
+            const force = new THREE.Vector3(
+                -drag,
+                lift - 9.81 * 10000, // mass ~10,000 kg
+                thrust
+            ).applyQuaternion(jet.getWorldQuaternion(new THREE.Quaternion()));
+            
+            velocity.addScaledVector(force, dt / 10000);
+            
+            // Angular velocity
+            if(speed > 50) {
+                angularVel.x += (pitchInput * 0.01) * dt;
+                angularVel.y += (yawInput * 0.01) * dt;
+                angularVel.z += (rollInput * 0.01) * dt;
+                
+                angularVel.multiplyScalar(0.99); // damping
+                jet.rotation.x += angularVel.x * dt;
+                jet.rotation.y += angularVel.y * dt;
+                jet.rotation.z += angularVel.z * dt;
+            }
+            
+            jet.position.addScaledVector(velocity, dt);
+            
+            // Gear
+            if(gearState) {
+                gear.up.visible = false;
+                gear.down.visible = true;
+            } else {
+                gear.up.visible = true;
+                gear.down.visible = false;
+            }
+            
+            // Landing
+            if(jet.position.y <= 1 && Math.abs(velocity.y) < 0.5) {
+                if(Math.abs(velocity.x) > 30) {
+                    jet.position.y = 1;
+                    velocity.y = 0;
+                } else {
+                    land()
+                }
+            }
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            
+            const dt = clock.getDelta() * 1000;
+            lastTime += dt;
+            
+            if(!paused) {
+                if(mode === 'simulation') {
+                    simulate(dt);
+                    gameTime += dt;
+                    updateDrones();
+                    updateHUD();
+                }
+            }
+            
+            renderer.render(scene, camera);
+        }
+
+        // Additional helper functions and variables would be implemented here
+    </script>
+</body>
+</html>
