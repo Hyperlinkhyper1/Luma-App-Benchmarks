@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>Weather Simulation Benchmark</title>
+    <style>
+        body { margin: 0; overflow: hidden; }
+        #canvas { width: 100vw; height: 100vh; display: block; }
+        .gui {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            z-index: 100;
+            background: rgba(0,0,0,0.5);
+            padding: 5px;
+            color: white;
+            font-family: monospace;
+        }
+        .presetBtn { margin: 2px; }
+        .radarOverlay { position: absolute; right: 10px; top: 10px; z-index=100 width: 200px; height: 200px; border: 1px solid white; }
+        #timeline { width: 300px; }
+        .hidden { display: none; }
+    </style>
+</head>
+<body>
+    <canvas id="canvas"></canvas>
+    <div class="gui">
+        <select id="presetPicker" style="width:200px">
+            <option value="supercellTornado">Tornadic Supercell</option>
+            <option value="supercellNormal">Non-tornadic Supercell</option>
+            <option value="fairWeather">Fair Weather</option>
+            <option value="coolWeather">Cool/Damp Weather</option>
+            <option value="coolThunder">Convective Weather</option>
+            <option value="tropical">Tropical Cyclone</option>
+            <option value="winter">Winter Weather</option>
+            <option value="dry">Dry/Windy</option>
+            <option value="transFront">Transition/Aftermath</option>
+        </select>
+        <button id="pauseBtn">Pause</button>
+        <button id="replayTornado">Replay Tornado</button>
+        <button id="showRadar">Show Radar</button>
+        <input type="checkbox" id="timeToggle"> Time of Day
+        <input type="range" id="timeOfDay" min="0" max="24" step="0.1" value="12" style="width:150px">
+        <div>
+            <span id="temp">Temperature: 20°C</span><br>
+            <span id="wind">Wind: NE 15 km/h</span><br>
+            <span id="pressure">Pressure: 1013 hPa</span><br>
+            <span id="precip">Precipitation: 0 mm</span><br>
+            <span id="visibility">Visibility: 10 km</span>
+        </div>
+        <div id="timelineContainer" class="hidden">
+            <label>Tornado Phase: </label>
+            <select id="timeline" style="width:150px">
+                <option value="0">Growing Rotation</option>
+                <option value="1">Wall Cloud</option>
+                <option value="2">Funnel Contact</option>
+                <option value="3">Mature</option>
+                <option value="4">Roping</option>
+                <option value="5">Dissipation</option>
+            </select>
+        </div>
+    </div>
+    <div id="radarOverlay" class="radarOverlay hidden"></div>
+    <div id="overlay" style="position:absolute;top:0;left:0;right:0;bottom:0;z-index:10" class="hidden"></div>
+    <script type="module">
+        import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js";
+        import { OrbitControls } from "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/controls/OrbitControls.js";
+        import { EffectComposer } from "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/EffectComposer.js";
+        import { RenderPass } from "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/RenderPass.js";
+
+        const canvas = document.getElementById('canvas');
+        const renderer = new THREE.WebGLRenderer({canvas, antialias: true});
+        renderer.setPixelRatio(window.devicePixelRatio);
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        window.addEventListener('resize', () => {
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            camera.aspect = window.innerWidth/window.innerHeight;
+            camera.updateProjectionMatrix();
+        });
+
+        const scene = new THREE();
+        const orthoScene = new THREE();
+        const camera = new THREE.PerspectiveCamera(60, window.innerWidth/window.innerHeight, 0.1, 10000);
+        const orthoCamera = new THREE.OrthographicCamera(-500,500,500,-500, 1, 1000);
+
+        const controls = new OrbitControls(camera, canvas);
+        controls.enableDamping = true;
+
+        const light = new THREE.DirectionalLight(0xffffff, 1);
+        light.position.set(200, 400, 200);
+        scene.add(light);
+        scene.add(new THREE.AmbientLight(0x333333));
+
+        const groundGeo = new THREE.PlaneGeometry(2000, 2000);
+        const groundMat = new THREE.MeshBasicMaterial({color: 0x88aa88, side: THREE.DoubleSide});
+        const ground = new THREE.Mesh(groundGeo, groundMat);
+        ground.rotation.x = -Math.PI * 0.5;
+        scene.add(ground);
+
+        // Atmospheric and weather variables
+        let weatherPreset = "supercellTornado";
+        let timeOfDay = 12;
+        let paused = false;
+        let timeSpeed = 0.1;
+        const weatherStates = {
+            supercellTornado: {
+                name: "Supercell Tornado",
+                temp: 30,
+                humidity: 70,
+                pressureGradient: -2,
+                windProfile: (z) => new THREE.Vector3(
+                    Math.sin(z * 0.2) * 20 + 5,
+                    z / 2,
+                    Math.cos(z * 0.3) * 15
+                ),
+                cloudParams: {density: 0.8, size: 200, updraftStrength: 8, downdraftStrength: -5, rotationCenter: new THREE.Vector2(0, 0), rotationRadius: 100, tornadoActive: true, tornadoPhase: 0}
+            },
+            supercellNormal: {
+                name: "Non-tornadic Supercell",
+                temp: 25,
+                humidity: 60,
+                pressureGradient: -1,
+                windProfile: (z) => new THREE.Vector3(
+                    Math.sin((z % 100) * 0.2) * 15 + 5,
+                    z / 3,
+                    Math.cos((z % 100) * 0.3) * 10
+                ),
+                cloudParams: {density: 0.7, size: 200, updraftStrength: 6, downdraftStrength: -3, rotationCenter: null, rotationRadius: 0, tornadoActive: false, tornadoPhase: 0}
+            },
+            fairWeather: {
+                name: "Fair Weather",
+                temp: 22,
+                humidity: 50,
+                pressureGradient: 1,
+                windProfile: (z) => new THREE.Vector3(2, z * 0.1 + 0.5, 1),
+                cloudParams: {density: 0.2, size: 500, updraftStrength: 0.5, downdraftStrength: 0.5, rotationCenter: null, tornadoActive: false, tornadoPhase: 0}
+            },
+            coolWeather: {
+                name: "Cool/Damp Weather",
+                temp: 12,
+                humidity: 90,
+                pressureGradient: 0.5,
+                windProfile: (z) => new THREE.Vector3(
+                    5 * Math.min(z/100,1),
+                    0,
+                    0
+                ),
+                cloudParams: {density: 0.6, size: 800, updraftStrength: 0, downdraftStrength: 0, rotationCenter: null, tornadoActive: false, tornadoPhase: 0, fog: true}
+            },
+            coolThunder: {
+                name: "Convective Weather",
+                temp: 35,
+                humidity: 65,
+                pressureGradient: -1.5,
+                windProfile: (z) => new THREE.Vector3(
+                    10 * Math.sin(z * 0.2),
+                    z * 0.8,
+                    8 * Math.cos(z * 0.15)
+                ),
+                cloudParams: {density: 0.5, size: 300, updraftStrength: 10, downdraftStrength: -4, rotationCenter: null, tornadoActive: false, tornadoPhase: 0}
+            },
+            tropical: {
+                name: "Tropical Cyclone",
+                temp: 28,
+                humidity: 85,
+                pressureGradient: -10,
+                windProfile: (z) => new THREE.Vector3(
+                    50 * Math.cos(z * 0.1 + Math.PI),
+                    0,
+                    50 * Math.sin(z * 0.1 + Math.PI)
+                ),
+                cloudParams: {density: 1.0, size: 1000, updraftStrength: 0, downdraftStrength: 0, rotationCenter: new THREE.Vector2(0, 0), tornadoActive: false}
+            },
+            winter: {
+                name: "Winter Weather",
+                temp: -3,
+                humidity: 75,
+                pressureGradient: 0.3,
+                windProfile: (z) => new THREE.Vector3(8, z * 0.2 + 0.3, 3),
+                cloudParams: {density: 0.5, size: 400, updraftStrength: 0, downdraftStrength: 0, rotationCenter: null, tornadoActive: false}
+            },
+            dry: {
+                name: "Dry/Windy",
+                temp: 35,
+                humidity: 15,
+                pressureGradient: 2,
+                windProfile: (z) => new THREE.Vector3(
+                    25 * (1 - Math.exp(-z/100)),
+                    0.5,
+                    15
+                ),
+                cloudParams: {density: 0.1, size: 300, updraftStrength: 0.5, downdraftStrength: 2, rotationCenter: null, tornadoActive: false}
+            },
+            transFront: {
+                name: "Transition/Aftermath",
+                temp: 18,
+                humidity: 40,
+                pressureGradient: 0.1,
+                windProfile: (z) => new THREE.Vector3(
+                    3 + 0.5 * z,
+                    z,
+                    2
+                ),
+                cloudParams: {density: 0.9, size: 500, updraftStrength: -2, downdraftStrength: 3, rotationCenter: null, tornadoActive: false, rain: true}
+            }
+        };
+
+        const clouds = new THREE.Group();
+        const precipGroup = new THREE.Group();
+        const debrisGroup = new THREE.Group();
+        scene.add(clouds);
+        scene.add(precipGroup);
+        scene.add(debrisGroup);
+
+        class Particle {
+            constructor(position, velocity, type='cloud', lifetime=1) {
+                this.position = position.clone();
+                this.velocity = velocity.clone();
+                this.type = type;
+                this.lifetime = lifetime;
+                this.elapsed = 0;
+                this.accumulated = new THREE.Vector3();
+                
+                const geo = new THREE.SphereGeometry(0.2 + Math.random()*0.3, 4, 4);
+                const mat = new THREE.MeshBasicMaterial({color: new THREE.Color(`hsl(${type==='rain'?180:200}, ${type==='hail'?60:80}%, ${50+Math.random()*30}%)`)});
+                this.mesh = new THREE.Mesh(geo, mat);
+                this.mesh.position.copy(this.position);
+            }
+            update(dt) {
+                this.elapsed += dt;
+                if(this.elapsed > this.lifetime) return false;
+                this.position.addScaledVector(this.velocity, dt);
+                this.mesh.position.copy(this.position);
+                return true;
+            }
+        }
+
+        let particles = [];
+        let currentPreset;
+        let tornadoActive = false;
+        let tornadoMesh;
+        let tornadoCenter = new THREE.Vector2();
+        let tornadoRadius = 0;
+        let tornadoStrength = 0;
+        let tornadoPhase = 0;
+        let time = 0;
+        let tornadoTimeline;
+
+        const presetPicker = document.getElementById('presetPicker');
+        const pauseBtn = document.getElementById('pauseBtn');
+        const replayBtn = document.getElementById('replayTornado');
+        const radars = document.getElementById('radarOverlay');
+        const showRadarBtn = document.getElementById('showRadar');
+        const pauseToggle = document.createElement("input");
+        pauseToggle.type = "checkbox";
+        pauseToggle.id = "pauseToggle";
+        pauseBtn.onclick = () => paused = !paused;
+        replayBtn.onclick = () => tornadoPhase = 0;
+        showRadarBtn.onclick = toggleRadar;
+        
+        function calculateWind(position) {
+            const z = position.y;
+            const wind = currentPreset.weather.windProfile(z);
+            wind.y += Math.sin(time) * 0.05;
+            return wind;
+        }
+
+        function createTornadoMesh() {
+            if(tornadoMesh) tornadoMesh.geometry.dispose();
+            const geo = new THREE.CylinderGeometry(0.5, tornadoRadius, tornadoRadius*0.4, 12);
+            const mat = new THREE.MeshBasicMaterial({
+                color: 0x88ffff,
+                transparent: true,
+                opacity: 0.5
+            });
+            tornadoMesh = new THREE.Mesh(geo, mat);
+            scene.add(tornadoMesh);
+        }
+
+        function updateTornado() {
+            if(!currentPreset.weather.cloudParams.tornadoActive) return;
+            const params = currentPreset.weather.cloudParams;
+            const pos = tornadoMesh.position;
+            
+            // Update tornado position based on phase
+            if(tornadoPhase === 0) {
+                // Growing rotation
+                tornadoRadius = params.rotationRadius * Math.min(time/200, 1);
+                tornadoStrength = Math.min(time/100, 1) * 15;
+            } else if(tornadoPhase === 1 || tornadoPhase === 2) {
+                // Wall cloud and funnel contact
+                tornadoRadius = params.rotationRadius;
+                tornadoStrength = 15;
+                pos.set(tornadoCenter.x, 2, tornadoCenter.y);
+            } else if(tornadoPhase === 3) {
+                // Mature
+                tornadoRadius *= 0.95;
+                tornadoStrength = 20 + Math.sin(time)*3;
+                pos.set(
+                    tornadoCenter.x + Math.sin(time*2)*0.2,
+                    1,
+                    tornadoCenter.y + Math.cos(time*2)*0.2
+                );
+                generateDebris();
+            } else if(tornadoPhase ===4 || tornadoPhase ===5) {
+                tornadoRadius *= 0.97;
+                tornadoStrength *= 0.98;
+            }
+            
+            if(tornadoMesh) {
+                tornadoMesh.scale.set(1, tornadoRadius/ params.rotationRadius ||1, 1);
+                tornadoMesh.visible = tornadoRadius > 0.5;
+            }
+            
+            if(tornadoRadius < 0.5 && tornadoPhase <5) {
+                tornadoPhase = 5;
+            }
+        }
+
+        function generateDebris() {
+            const params = currentPreset.weather.cloudParams;
+            if(Math.random() > 0.98) {
+                const angle = Math.random() * Math.PI *2;
+                const speed = Math.random()*5+2;
+                const pos = tornadoCenter.clone().add(
+                    new THREE.Vector2(
+                        Math.cos(angle)*tornadoRadius,
+                        Math.sin(angle)*tornadoRadius
+                    ).multiplyScalar(1.5))
+                );
+                const dir = new THREE.Vector3(
+                    Math.cos(angle),
+                    0,
+                    Math.sin(angle)
+                ).multiplyScalar(speed);
+                
+                const p = new Particle(
+                    new THREE.Vector3(pos.x, 0.5, pos.y),
+                    dir,
+                    'debris',
+                    Math.random()*3+1
+                );
+                debrisGroup.add(p.mesh);
+                particles.push(p);
+            }
+        }
+
+        function updateParticles(dt) {
+            if(particles.length > 5000) particles = particles.slice(1000);
+            
+            for(let i=particles.length-1; i>=0; i--) {
+                const p = particles[i];
+                if(!p.update(dt)) {
+                    if(p.mesh.parent) p.mesh.parent.remove(p.mesh);
+                    particles.splice(i,1);
+                } else {
+                    // Update velocity based on wind
+                    const wind = calculateWind(p.position).add(
+                        currentPreset.weather.getWindModifier(p.position, time)
+                    );
+                    
+                    if(p.type === 'debris') {
+                        wind.y -= p.velocity.y * 0.8;
+                    }
+                    p.velocity.copy(wind);
+                }
+            }
+        }
+
+        function createInitialParticles() {
+            particles = [];
+            const params = currentPreset.weather.cloudParams;
+            
+            for(let i=0; i<2000; i++) {
+                const pos = new THREE.Vector3(
+                    (Math.random()-0.5)*params.size*3,
+                    Math.random()*params.size,
+                    (Math.random()-0.5)*params.size*3
+                );
+                
+                let vel = new THREE.Vector3(
+                    (Math.random()-0.5)*params.updraftStrength *2,
+                    (Math.random()*params.updraftStrength),
+                    (Math.random()-0.5)*params.updraftStrength *2
+                );
+                
+                const p = new Particle(pos, vel, 'cloud', 500);
+                clouds.add(p.mesh);
+                particles.push(p);
+            }
+        }
+
+        document.getElementById('presetPicker').onchange = (e) => {
+            currentPreset = weatherStates[e.target.value];
+            weatherPreset = e.target.value;
+            clouds.children.forEach(m => m.material.dispose());
+            clouds.clear();
+            precipGroup.clear();
+            debrisGroup.clear();
+            particles = [];
+            
+            createInitialParticles();
+            tornadoActive = currentPreset.cloudParams.tornadoActive;
+            createTornadoMesh();
+        };
+
+        function toggleRadar() {
+            radars.classList.toggle('hidden');
+            radars.classList.toggle(!radars.classList.contains('hidden') ? 'radarOverlay' : null);
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            
+            if(!paused) {
+                time += timeSpeed;
+                updateParticles(renderer.info.delta);
+                updateTornado();
+                
+                // Update lighting based on time
+                const sunHeight = Math.sin(time/24*Math.PI*2)*0.5 + 0.5;
+                light.intensity = sunHeight;
+                light.position.set(
+                    Math.cos(time/24*Math.PI*2)*200,
+                    400 + Math.sin(time/24*Math.PI*2)*100,
+                    Math.sin(time/24*Math.PI*2)*200
+                );
+            }
+            
+            controls.update();
+            renderer.render(scene, camera);
+        }
+
+        presetPicker.value = "supercellTornado";
+        currentPreset = weatherStates["supercellTornado"];
+        createInitialParticles();
+        createTornadoMesh();
+
+        animate();
+    </script>
+</body>
+</html>
