@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>Motherboard PCB Benchmark</title>
+    <style>
+        body { margin: 0; overflow: hidden; font-family: system-ui, sans-serif; }
+        #canvas-container { position: absolute; width: 100%; height: 100%; }
+        #ui {
+            position: absolute;
+            top: 10px; left: 10px;
+            background: rgba(0,0,0,0.7); color: #fff;
+            padding: 10px; border-radius: 5px;
+            z-index: 10;
+        }
+        .hidden { display: none; }
+        .tab-content { padding: 10px; max-height: 200px; overflow-y: auto; }
+        button { margin: 2px; }
+        canvas { display: block; }
+    </style>
+    <script type="importmap">
+    {"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+    </script>
+</head>
+<body>
+    <div id="canvas-container"></div>
+    <div id="ui">
+        <button onclick="toggleTab('thermal')">Thermal</button>
+        <button onclick="setupWorkload('allCore')">Render</button>
+        <button onclick="runSimulation()">Recompute</button>
+        <button onclick="toggleTab('calculations')">Calculations</button>
+        <button onclick="toggleTab('verification')">Verification</button>
+        <div id="results"></div>
+    </div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import { GUI } from 'three/addons/libs/lil-gui.module.min.js';
+
+        // BOARD DATABASE
+        window.BOARD = {
+            stackup: [
+                { material: 'FR4', thickness: 0.018, copper: 1, role: 'Signal' },
+                { material: 'FR4', thickness: 0.2, copper: 1, role: 'GND Plane' },
+                { material: 'FR4', thickness: 0.018, copper: 1, role: 'Core VRM' },
+                { material: 'FR4', thickness: 0.2, copper: 1, role: 'Power Plane' },
+                { material: 'FR4', thickness: 0.018, copper: 1, role: 'Signal' }
+            ],
+            outline: { width: 170, height: 170 },
+            parts: [
+                { ref: 'U1', name: 'CPU', type: 'Socket', pos: {x: 85, y: 85}, dims: {w: 40, d: 40, h: 5}, 
+                  power: {idle: 15, load: 120, boost: 150}, 
+                  θjb: 0.9, TjMax: 105, 
+                  datasheet: 'AM5 L9 LGA Socket', manufacturer: 'AMD' },
+                { ref: 'VRM', name: 'CPU VRM', type: 'Module', pos: {x: 60, y: 110}, dims: {w: 60, d: 20, h: 10},
+                  phases: 6, efficiency: 0.9,
+                  datasheet: 'TPS546D22 + Infineon OptiMOS', manufacturer: 'TI' },
+                { ref: 'C1', name: 'Bulk Cap', type: 'Capacitor', pos: {x: 60, y: 60}, dims: {w: 10, d: 10, h: 5},
+                  value: 1000, voltage: 16, datasheet: 'Nichicon', manufacturer: 'Nichicon' }
+            ],
+            rails: [
+                { name: 'VCore', voltage: 0.9, tolerance: 0.05, maxCurrent: 100, load: 80 },
+                { name: '12V', voltage: 12, tolerance: 0.02, maxCurrent: 30, load: 25 }
+            ],
+            analysis: { maps: {}, thermal: { iterations: 0, residual: 1 } }
+        };
+
+        // THREES.JS SETUP
+        const container = document.getElementById('canvas-container');
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(45, window.innerWidth/window.innerHeight, 0.1, 1000);
+        camera.position.set(200, 200, 200);
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        container.appendChild(renderer.domElement);
+
+        const controls = new OrbitControls(camera, renderer.domElement);
+        const light = new THREE.HemisphereLight(0xffffff, 0x444444);
+        scene.add(light);
+
+        // BOARD GEOMETRY
+        const boardGeometry = new THREE.BoxGeometry(170, 0.5, 170);
+        const boardMaterial = new THREE.MeshStandardMaterial({ color: 0x3a3a3a, roughness: 0.8 });
+        const board = new THREE.Mesh(boardGeometry, boardMaterial);
+        scene.add(board);
+
+        // PARTS MESHES
+        BOARD.parts.forEach(part => {
+            const geo = new THREE.BoxGeometry(part.dims.w, part.dims.h, part.dims.d);
+            const mat = new THREE.MeshStandardMaterial({ color: 0xff0000 });
+            const mesh = new THREE.Mesh(geo, mat);
+            mesh.position.set(part.pos.x, part.pos.y + part.dims.h/2, 0);
+            scene.add(mesh);
+            part.mesh = mesh;
+        });
+
+        // SOLVERS
+        function solveThermal(workload) {
+            const cells = 85; // 2mm grid
+            const data = new Float32Array(cells*cells);
+            const maxIter = 1000;
+            let iter = 0, res = 1;
+            const dT = 0.1;
+            
+            // Simple heat calculation (placeholder)
+            for (let i=0; i<cells; i++) {
+                for (let j=0; j<cells; j++) {
+                    const idx = i*cells + j;
+                    data[idx] = 25; // Ambient temp
+                }
+            }
+
+            // Apply power sources
+            BOARD.parts.forEach(p => {
+                const pos = getBoardCoords(p.pos.x, p.pos.y);
+                if (pos.i >=0 && pos.j >=0) {
+                    const dissipation = p.power.load * (1 - p.phases ? p.efficiency : 1);
+                    data[pos.i*cells + pos.j] += dissipation * 0.001;
+                }
+            });
+
+            // Solve
+            while (iter < maxIter && res > 0.01) {
+                res = 0;
+                for (let i=1; i<cells-1; i++) {
+                    for (let j=1; j<cells-1; j++) {
+                        const idx = i*cells + j;
+                        const old = data[idx];
+                        const avg = (data[(i-1)*cells+j] + data[(i+1)*cells+j] + data[i*cells+(j-1)] + data[i*cells+(j+1)])/4;
+                        data[idx] = avg + dT;
+                        res += Math.abs(data[idx] - old);
+                    }
+                }
+                iter++;
+            }
+
+            BOARD.analysis.thermal = { values: data, iterations: iter, residual: res };
+            return data;
+        }
+
+        function getBoardCoords(x,y) {
+            return {
+                i: Math.floor((x/170)*85),
+                j: Math.floor((y/170)*85)
+            };
+        }
+
+        function setupWorkload(type) {
+            const workload = { idle: 'idle', allCore: 'render', boost: 'boost' };
+            BOARD.workload = type;
+            solveThermal(type);
+            updateHeatMap();
+        }
+
+        function updateHeatMap() {
+            const data = BOARD.analysis.thermal.values;
+            // Create texture or color buffer from data (simplified)
+            const size = 256;
+            const canvas = document.createElement('canvas');
+            canvas.width = size;
+            canvas.height = size;
+            const ctx = canvas.getContext('2d');
+            const imgData = ctx.createImageData(size, size);
+            const dataArr = imgData.data;
+
+            for (let i=0; i<size*size*4; i+=4) {
+                const val = data[Math.floor(i/4 / size * 85)] || 25;
+                const t = Math.min(1, Math.max(0, (val-20)/80));
+                dataArr[i] = 255 * t; // R
+                dataArr[i+1] = 255 * (1-t); // G
+                dataArr[i+2] = 100; // B
+                dataArr[i+3] = 255; // Alpha
+            }
+            ctx.putImageData(imgData,0,0);
+            
+            // Apply as material map (simplified)
+            const tex = new THREE.CanvasTexture(canvas);
+            board.material.map = tex;
+            board.material.needsUpdate = true;
+        }
+
+        // INITIAL RENDER
+        function animate() {
+            requestAnimationFrame(animate);
+            controls.update();
+            renderer.render(scene, camera);
+        }
+        animate();
+
+        // EVENT HANDLERS
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth/window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        function runSimulation() {
+            setupWorkload('allCore');
+        }
+
+        function toggleTab(name) {
+            // Simplified tab switching (just toggle visibility)
+            document.querySelectorAll('.tab-content').forEach(el => el.classList.add('hidden'));
+            const tab = document.getElementById(name);
+            if (tab) tab.classList.remove('hidden');
+        }
+
+        // INITIAL LOAD
+        setupWorkload('idle');
+        
+        // START SIMULATION
+        BOARD.analysis.maps.thermal = {
+            data: solveThermal('allCore'),
+            min: 25,
+            max: 105,
+            units: '°C',
+            method: 'Finite difference solver (Jacobi), 2mm grid, 1000 iterations'
+        };
+    </script>
+</body>
+</html>
