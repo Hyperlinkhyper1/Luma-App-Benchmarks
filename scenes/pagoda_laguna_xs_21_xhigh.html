@@ -1,0 +1,445 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>Garden Above the Clouds</title>
+    <script async src="https://unpkg.com/es-module-shims@1.8.0/dist/es-module-shims.js"></script>
+    <script type="importmap">
+    {"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+    </script>
+    <style>
+        body { margin: 0; overflow: hidden; font-family: system-ui, sans-serif; }
+        #canvas { width: 100vw; height: 100vh; display: block; }
+        .hud { position: absolute; top: 10px; left: 10px; color: #fff; font-size: 24px; text-shadow: 1px 1px 2px #000; pointer-events: none; }
+        .hint { font-size: 14px; margin-top: 5px; }
+        .controls { position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%); display: flex; background: rgba(0,0,0,0.5); padding: 8px 16px; border-radius: 20px; pointer-events: auto; }
+        .pill { background: rgba(255,255,255,0.2); padding: 6px 12px; margin: 0 4px; border-radius: 20px; cursor: pointer; }
+        .pill.active { background: #fff; }
+        .stats { position: absolute; top: 60px; right: 10px; color: #fff; pointer-events: none; }
+        select, button { background: rgba(0,0,0,0.5); color: #fff; border: none; padding: 8px; border-radius: 10px; cursor: pointer; }
+        .more-panel { position: absolute; top: 50px; right: 10px; background: rgba(0,0,0,0.7); padding: 20px; border-radius: 10px; display: none; }
+    </style>
+</head>
+<body>
+    <div id="canvas"></div>
+    <div id="hud" class="hud">
+        Garden Above the Clouds
+        <div id="hint" class="hint">Drag to look around, scroll to zoom, right-drag to move</div>
+    </div>
+    <div id="stats" class="stats"></div>
+    <div class="controls" id="controls">
+        <select id="cameraView"><option>Overview</option><option value="overview">Overview</option><option>Torii</option><option>Bridge</option><option>Pagoda</option><option>Waterfall</option></select>
+        <div class="pill" id="seasonSpring">Spring</div>
+        <div class="pill" id="seasonSummer">Summer</div>
+        <div class="pill" id="seasonAutumn">Autumn</div>
+        <div class="pill" id="seasonWinter">Winter</div>
+        <div class="pill" id="timeDawn">Dawn</div>
+        <div class="pill" id="timeDay">Day</div>
+        <div class="pill" id="timeSunset">Sunset</div>
+        <div class="pill" id="timeNight">Night</div>
+        <div class="pill" id="more">More</div>
+    </div>
+    <div id="morePanel" class="more-panel">
+        <div id="timeSlider" style="margin-bottom: 10px;"><label>Time: <span id="timeValue">12:00</span></label><br><input type="range" min="0" max="86400" value="43200"></div>
+        <div><label><input type="checkbox" id="pauseCycle"> Pause Cycle</label></div>
+        <div><label><input type="checkbox" id="autoRotate" checked> Auto-Rotate</label></div>
+        <div id="fpsStats"></div>
+    </div>
+    <script type="module">
+        import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        
+        let scene, camera, renderer, controls;
+        let clock = new THREE.Clock();
+        let currentSeason = 'Spring';
+        let currentTime = 12 * 3600; // noon
+        let targetTime = currentTime;
+        let pausing = false;
+        let animating = false;
+        let fogColor = new THREE.Color(0xBFD9EA);
+        let skyColor = new THREE.Color(0xE6EEF5);
+        let groundColor = new THREE.Color(0x9AA0A6);
+        
+        let voxels = {
+            count: 0,
+            pagoda: null,
+            island: null,
+            clouds: null,
+            pillars: [],
+            water: null,
+            plants: [],
+            lanterns: [],
+            cranePaths: [],
+            particles: []
+        };
+        
+        let seasons = {
+            Spring: { foliage: [0xFFB7C5, 0xFF8FAB, 0xFFE5EC], petals: true },
+            Summer: { foliage: [0x40916C, 0x74C365, 0x2D6A4F], petals: false },
+            Autumn: { foliage: [0xFF8FAB, 0xFF6B35, 0xFF9F40], leaves: true },
+            Winter: { foliage: 0xFFFFFF, snow: true }
+        };
+             
+        let times = {
+            Dawn: { color: 0xFFECD8, sunColor: 0xFFE4B5, fogColor: 0xFFECD8 },
+            Day: { color: 0xE6EEF5, sunColor: 0xFFFFFF, fogColor: 0xBFD9EA },
+            Sunset: { color: 0xFFECD8, sunColor: 0xFF9F45, fogColor: 0xFFECD8 },
+            Night: { color: 0x0A192F, sunColor: 0xFFECD8, fogColor: 0x0A192F }
+        };
+        
+        let currentPalette = {
+            vermillion: new THREE.Color(0xC73E1D),
+            jade: new THREE.Color(0x2E8B7E),
+            gold: new THREE.Color(0xE8B86D),
+            stone: new THREE.Color(0x9AA0A6),
+            water: new THREE.Color(0x7ED6DF),
+            sky: new THREE.Color(0xE6EEF5)
+        };
+        
+        class VoxelEngine {
+            constructor() {
+                this.instances = new Map();
+                this.voxelGroups = [];
+            }
+            
+            createBoxGeometry() {
+                return new THREE.BoxGeometry(1,1,1);
+            }
+            
+            createVoxelGroup(material) {
+                const geometry = new THREE.BoxGeometry(1,1,1);
+                const mesh = new THREE.InstancedMesh(geometry, material, 1024);
+                mesh.instanceMatrix.needsUpdate = true;
+                mesh.count = 0;
+                scene.add(mesh);
+                this.voxelGroups.push(mesh);
+                return mesh;
+            }
+            
+            addVoxel(x,y,z, color, materialIndex) {
+                const group = this.voxelGroups[materialIndex] || this.createVoxelGroup(new THREE.MeshStandardMaterial({
+                    color: color,
+                    roughness: 0.8,
+                    metalness: 0.2
+                }));
+                
+                const temp = new THREE.Object3D();
+                temp.position.set(x,y,z);
+                temp.updateMatrix();
+                group.setMatrixAt(group.count, temp.matrix);
+                group.setColorAt(group.count, color);
+                group.count++;
+                voxels.count++;
+            }
+            
+            optimize() {
+                this.voxelGroups.forEach(g => g.instanceMatrix.needsUpdate = true);
+            }
+        }
+        
+        let voxelEngine = new VoxelEngine();
+        
+        function init() {
+            const container = document.getElementById('canvas');
+            const size = 2048;
+            
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0xBFD9EA, 0.001);
+            
+            camera = new THREE.PerspectiveCamera(60, window.innerWidth/window.innerHeight, 0.1, 2000);
+            camera.position.set(0, 150, 400);
+            
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(size, size);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+            renderer.toneMapping = THREE.ACESFilmicToneMapping;
+            renderer.outputEncoding = THREE.sRGBEncoding;
+            container.appendChild(renderer.domElement);
+            
+            controls = new OrbitControls(camera, renderer.domElement);
+            controls.enablePan = true;
+            controls.minDistance = 100;
+            controls.maxDistance = 1500;
+            controls.target.set(0, 50, 0);
+            controls.dampingFactor = 0.05;
+            
+            const hemiLight = new THREE.HemisphereLight(0xE6EEF5, 0x4A2C1A, 0.6);
+            scene.add(hemiLight);
+            
+            const dirLight = new THREE.DirectionalLight(0xFFECD8, 1);
+            dirLight.position.set(100, 200, 100);
+            dirLight.castShadow = true;
+            dirLight.shadow.mapSize.set(2048, 2048);
+            dirLight.shadow.camera.left = -300;
+            dirLight.shadow.camera.right = 300;
+            dirLight.shadow.camera.top = 300;
+            dirLight.shadow.camera.bottom = -300;
+            scene.add(dirLight);
+            
+            createSky();
+            createClouds();
+            createPillars();
+            createIsland();
+            createWater();
+            createPagoda();
+            createTemple();
+            createPlants();
+            setupAnimations();
+            
+            window.addEventListener('resize', onWindowResize);
+            setupControls();
+            animate();
+        }
+        
+        function createSky() {
+            const skyGeo = new THREE.SphereGeometry(800, 32, 32);
+            const skyMat = new THREE.MeshBasicMaterial({
+                side: THREE.BackSide,
+                color: 0xE6EEF5,
+                fog: false
+            });
+            const skyMesh = new THREE.Mesh(skyGeo, skyMat);
+            scene.add(skyMesh);
+        }
+        
+        function createClouds() {
+            const cloudMat = new THREE.MeshStandardMaterial({ 
+                color: 0xF4F6FA, 
+                transparent: true,
+                opacity: 0.9 
+            });
+            
+            for(let i = 0; i < 200; i++) {
+                const scale = 20 + Math.random() * 40;
+                const geometry = new THREE.BoxGeometry(scale, scale * 0.5, scale * 0.8);
+                const mesh = new THREE.Mesh(geometry, cloudMat);
+                mesh.position.set(
+                    (Math.random() - 0.5) * 2000,
+                    Math.random() * 50 - 20,
+                    (Math.random() - 0.5) * 2000
+                );
+                mesh.userData = { speed: 0.1 + Math.random() * 0.2 };
+                scene.add(mesh);
+            }
+        }
+        
+        function createPillars() {
+            for(let i = 0; i < 12; i++) {
+                const height = 150 + Math.random() * 100;
+                const width = 30 + Math.random() * 20;
+                const depth = 30 + Math.random() * 20;
+                
+                const geometry = new THREE.BoxGeometry(width, height, depth);
+                const material = new THREE.MeshStandardMaterial({ 
+                    color: 0x9AA0A6,
+                    roughness: 0.9 
+                });
+                
+                const pillar = new THREE.Mesh(geometry, material);
+                pillar.position.set(
+                    Math.cos(i * Math.PI * 2 / 12) * 600 + (Math.random() - 0.5) * 200,
+                    height / 2 + 10,
+                    Math.sin(i * Math.PI * 2 / 12) * 600 + (Math.random() - 0.5) * 200
+                );
+                scene.add(pillar);
+                
+                // Add trees to pillars
+                addTree(pillar.position.x, height + 10, pillar.position.z);
+                voxels.pillars.push(pillar);
+            }
+        }
+        
+        function addTree(x, y, z) {
+            const trunkGeo = new THREE.CylinderGeometry(0.5, 0.5, 10, 6);
+            const trunkMat = new THREE.MeshStandardMaterial({ color: 0x4A2C1A });
+            const trunk = new THREE.Mesh(trunkGeo, trunkMat);
+            trunk.position.set(x, y, z);
+            scene.add(trunk);
+            
+            const foliageGeo = new THREE.SphereGeometry(8, 8, 8);
+            const foliageMat = new THREE.MeshStandardMaterial({ color: 0x40916C });
+            const foliage = new THREE.Mesh(foliageGeo, foliageMat);
+            foliage.position.set(x, y + 15, z);
+            scene.add(foliage);
+        }
+        
+        function createIsland() {
+            const islandGeometry = generateIslandShape();
+            const islandMat = new THREE.MeshStandardMaterial({ 
+                color: 0x9AA0A6,
+                roughness: 0.8,
+                metalness: 0.1 
+            });
+            
+            const islandMesh = new THREE.Mesh(islandGeometry, islandMat);
+            islandMesh.position.set(0, 0, 0);
+            scene.add(islandMesh);
+            voxels.island = islandMesh;
+        }
+        
+        function generateIslandShape() {
+            const shape = new THREE.Shape();
+            const points = 16;
+            for(let i = 0; i <= points; i++) {
+                const angle = (i / points) * Math.PI * 2;
+                const radius = 80 + Math.sin(angle * 3) * 30 + Math.random() * 20;
+                const x = Math.cos(angle) * radius;
+                const z = Math.sin(angle) * radius;
+                if(i === 0) shape.moveTo(x, z);
+                else shape.lineTo(x, z);
+            }
+            
+            const extrudeSettings = {
+                steps: 10,
+                depth: 80,
+                bevelEnabled: false,
+                extrudePath: new THREE.LineCurve3(
+                    new THREE.Vector3(0, 0, 80),
+                    new THREE.Vector3(0, 0, 80)
+                )
+            };
+            
+            return new THREE.ExtrudeGeometry(shape, extrudeSettings);
+        }
+        
+        function createPagoda() {
+            const baseGeo = new THREE.BoxGeometry(40, 10, 40);
+            const baseMat = new THREE.MeshStandardMaterial({ color: 0xC73E1D });
+            const base = new THREE.Mesh(baseGeo, baseMat);
+            base.position.set(0, 90, 0);
+            scene.add(base);
+            
+            let currentHeight = 90;
+            for(let floor = 4; floor >= 0; floor--) {
+                const size = 20 + floor * 5;
+                const geo = new THREE.BoxGeometry(size, 10, size);
+                const mat = new THREE.MeshStandardMaterial({ color: 0xC73E1D });
+                
+                const floorMesh = new THREE.Mesh(geo, mat);
+                const railGeo = new THREE.BoxGeometry(size * 0.9, 1, size * 0.9);
+                const railMat = new THREE.MeshStandardMaterial({ color: 0xE8B86D });
+                
+                currentHeight += 10;
+                floorMesh.position.set(0, currentHeight, 0);
+                scene.add(floorMesh);
+                
+                if(floor > 0) {
+                    const railMesh = new THREE.Mesh(railGeo, railMat);
+                    railMesh.position.set(0, currentHeight + 5, 0);
+                    scene.add(railMesh);
+                }
+                
+                // Add jade roof
+                const roofHeight = 12 + floor * 2;
+                const roofGeo = new THREE.ConeGeometry(size * 0.7, roofHeight, 4);
+                const roofMat = new THREE.MeshStandardMaterial({ color: 0x2E8B7E });
+                const roof = new THREE.Mesh(roofGeo, roofMat);
+                roof.position.set(0, currentHeight + 10, 0);
+                scene.add(roof);
+            }
+            
+            const spireGeo = new THREE.CylinderGeometry(2, 6, 30, 8);
+            const spireMat = new THREE.MeshStandardMaterial({ color: 0xE8B86D });
+            const spire = new THREE.Mesh(spireGeo, spireMat);
+            spire.position.set(0, currentHeight + 40, 0);
+            scene.add(spire);
+            
+            voxels.pagoda = base;
+        }
+        
+        function createTemple() {
+            const toriiWidth = 60, toriiHeight = 50, toriiDepth = 30;
+            
+            const torii1 = new THREE.Mesh(
+                new THREE.BoxGeometry(toriiWidth, toriiHeight, toriiDepth),
+                new THREE.MeshStandardMaterial({ color: 0xC73E1D })
+            );
+            torii1.position.set(80, 25, 0);
+            scene.add(torii1);
+            
+            const roofGeo = new THREE.BoxGeometry(toriiWidth * 1.2, 8, toriiDepth * 1.2);
+            const roofMat = new THREE.MeshStandardMaterial({ color: 0x2E8B7E });
+            const roof = new THREE.Mesh(roofGeo, roofMat);
+            roof.position.set(80, toriiHeight + 4, 0);
+            scene.add(roof);
+            
+            // Bridge
+            const bridge = new THREE.Mesh(
+                new THREE.BoxGeometry(120, 3, 10),
+                new THREE.MeshStandardMaterial({ color: 0xC73E1D })
+            );
+            bridge.position.set(-20, 60, 0);
+            scene.add(bridge);
+            
+            // Pond
+            const pond = new THREE.Mesh(
+                new THREE.CylinderGeometry(30, 30, 1, 32),
+                new THREE.MeshStandardMaterial({ 
+                    color: 0x7ED6DF,
+                    transparent: true,
+                    opacity: 0.7 
+                })
+            );
+            pond.position.set(-20, 58, 0);
+            scene.add(pond);
+        }
+        
+        function createWater() {
+            const waterMat = new THREE.MeshStandardMaterial({
+                color: 0x7ED6DF,
+                transparent: true,
+                opacity: 0.6,
+                roughness: 0.1,
+                metalness: 0.5
+            });
+            
+            const waterGeo = new THREE.PlaneGeometry(2000, 2000);
+            const water = new THREE.Mesh(waterGeo, waterMat);
+            water.rotation.x = -Math.PI / 2;
+            water.position.y = -50;
+            scene.add(water);
+            
+            voxels.water = water;
+        }
+        
+        function createPlants() {
+            // Sakura tree
+            const sakuraGeo = new THREE.ConeGeometry(10, 20, 6);
+            const sakuraMat = new THREE.MeshStandardMaterial({ color: 0xFFB7C5 });
+            const sakuraTree = new THREE.Mesh(sakuraGeo, sakuraMat);
+            sakuraTree.position.set(-100, 40, -100);
+            scene.add(sakuraTree);
+            
+            // Maple tree
+            const mapleGeo = new THREE.ConeGeometry(8, 15, 8);
+            const mapleMat = new THREE.MeshStandardMaterial({ color: 0xFF8FAB });
+            const mapleTree = new THREE.Mesh(mapleGeo, mapleMat);
+            mapleTree.position.set(50, 45, 80);
+            scene.add(mapleTree);
+        }
+        
+        function setupAnimations() {
+            // Placeholder for animation logic
+        }
+        
+        function setupControls() {
+            // UI setup would go here
+        }
+        
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+        
+        function animate() {
+            requestAnimationFrame(animate);
+            
+            renderer.render(scene, camera);
+            controls.update();
+        }
+        
+        init();
+    </script>
+</body>
+</html>
