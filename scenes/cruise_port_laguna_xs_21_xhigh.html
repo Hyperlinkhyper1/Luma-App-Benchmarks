@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>3D Cruise Port Benchmark</title>
+    <script type="importmap">
+    {"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+    </script>
+    <style>
+        body { margin: 0; overflow: hidden; font-family: Arial, sans-serif; }
+        #canvas-container { position: absolute; width: 100%; height: 100%; }
+        #ui {
+            position: absolute;
+            bottom: 10px;
+            left: 10px;
+            background: rgba(0,0,0,0.5);
+            padding: 5px 10px;
+            border-radius: 5px;
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+            z-index: 10;
+        }
+        #ui button, #ui input[type=range] {
+            background: #444;
+            border: none;
+            color: white;
+            padding: 8px;
+            cursor: pointer;
+        }
+        #ui input[type=range] {
+            width: 150px;
+        }
+        #time-label {
+            font-size: 12px;
+            display: inline-block;
+            width: 100%;
+            text-align: center;
+        }
+    </style>
+</head>
+<body>
+    <div id="canvas-container"></div>
+    <div id="ui">
+        <button id="camera-miradouro">MIRADOURO</button>
+        <button id="camera-waterfront">WATERFRONT</button>
+        <button id="camera-aerial">AERIAL</button>
+        <button id="camera-ferry">FROM THE RIVER</button>
+        <button id="camera-deck">SHIP'S DECK</button>
+        <button id="toggle-walk">WALK MODE</button>
+        <div>
+            <label for="time-slider">Time</label>
+            <input type="range" id="time-slider" min="0" max="1" step="0.01" value="0.5">
+            <button id="play-pause">Pause</button>
+        </div>
+        <button id="departure-btn">DEPART</button>
+        <button id="return-btn">RETURN</button>
+    </div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import { Water } from 'three/addons/objects/Water.js';
+        import { Sky } from 'three/addons/objects/Sky.js';
+        import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+        import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+        import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+        import { GUI } from 'three/addons/libs/lil-gui.module.min.js';
+        import { TextGeometry } from 'three/addons/examples/models/TextGeometry.js';
+
+        let scene, camera, renderer, controls, clock;
+        let groupCity, groupShips, groupBoats, groupPedestrians;
+        let timeOfDay = 0;
+        let departing = false;
+        let departPos = null;
+        let returnPos = null;
+        let animationId, boatAnimationClock;
+
+        const ui = document.getElementById('ui');
+        const timeSlider = document.getElementById('time-slider');
+        const playPauseBtn = document.getElementById('play-pause');
+        const departureBtn = document.getElementById('departure-btn');
+        const returnBtn = document.getElementById('return-btn');
+        const walkToggleBtn = document.getElementById('toggle-walk');
+        const cameraButtons = document.querySelectorAll('#ui button[id^="camera"]');
+
+        if (!WEBGL.isWebGLAvailable()) {
+            document.body.innerHTML = '<div style="color:red;text-align:center;margin:50px;">WebGL not supported</div>';
+            throw new Error('WebGL not supported');
+        }
+
+        init();
+        animate();
+
+        function init() {
+            const container = document.getElementById('canvas-container');
+            const DPR = Math.min(window.devicePixelRatio, 2);
+            
+            scene = new THREE.Scene();
+
+            camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 20000);
+            camera.position.set(0, 10, 200);
+
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setPixelRatio(DPR);
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.outputEncoding = THREE.sRGBEncoding;
+            container.appendChild(renderer.domElement);
+
+            controls = new OrbitControls(camera, renderer.domElement);
+            controls.target.set(0, 50, 0);
+            controls.update();
+
+            clock = new THREE.Clock();
+            setupLighting();
+
+            groupCity = new THREE.Group();
+            groupShips = new THREE.Group();
+            groupBoats = new THREE.Group();
+            groupPedestrians = new THREE.Group();
+
+            scene.add(groupCity, groupShips, groupBoats, groupPedestrians);
+
+            createCity();
+            createShip();
+            createWater();
+            createBoatsAndPedestrians();
+
+            setupCameraPresets();
+            window.addEventListener('resize', onWindowResize);
+
+            timeSlider.addEventListener('input', (e) => {
+                timeOfDay = parseFloat(e.target.value);
+                updateLighting();
+            });
+
+            playPauseBtn.addEventListener('click', toggleTimeCycle);
+            departureBtn.addEventListener('click', startDeparture);
+            returnBtn.addEventListener('click', returnShip);
+            walkToggleBtn.addEventListener('click', toggleWalkMode);
+
+            cameraButtons.forEach(btn => btn.addEventListener('click', handleCameraPreset));
+
+        }
+
+        function setupLighting() {
+            const dirLight = new THREE.DirectionalLight(0xffffff, 1);
+            scene.add(dirLight);
+            updateLighting();
+        }
+
+        function updateLighting() {
+            if (!scene) return;
+            const dirLight = scene.children[0];
+            
+            const sunAngle = timeOfDay * Math.PI * 2;
+            dirLight.position.set(
+                Math.cos(sunAngle) * 5000,
+                Math.sin(sunAngle) * 100,
+                Math.sin(sunAngle) * 3000
+            );
+
+            dirLight.castShadow = true;
+
+            const night = timeOfDay < 0.25 || timeOfDay > 0.75;
+            
+            if (night) {
+                scene.background = new THREE.Color(0x0a0a2a);
+                scene.environment = null;
+                
+                const pointLights = new THREE.Group();
+                for (let i = 0; i < 20; i++) {
+                    const light = new THREE.PointLight(0xffffff, 0.5, 100);
+                    light.position.set(
+                        Math.random() * 2000 - 1000,
+                        Math.random() * 100 + 20,
+                        Math.random() * 2000 - 1000
+                    );
+                    pointLights.add(light);
+                }
+                scene.add(pointLights);
+            } else {
+                scene.background = new THREE.Color(0x87ceeb);
+            }
+        }
+
+        function toggleTimeCycle() {
+            timeOfDay = timeOfDay < 0.5 ? 1.0 : 0.0;
+            timeSlider.value = timeOfDay;
+            updateLighting();
+            playPauseBtn.textContent = 'Play';
+        }
+
+        function startDeparture() {
+            if (departureBtn.disabled) return;
+            departureBtn.disabled = true;
+
+            departing = true;
+            departPos = groupShips.children[0].position.clone();
+            const newPos = departPos.clone().add(new THREE.Vector3(1000, 0, 0));
+            animateDeparture(newPos);
+        }
+
+        function animateDeparture(targetPos) {
+            let elapsed = 0;
+            const duration = 5000;
+
+            const animate = () => {
+                elapsed += clock.getDelta() * 1000;
+                const t = Math.min(elapsed / duration, 1);
+
+                groupShips.children[0].position.lerpVectors(departPos, targetPos, t);
+
+                if (t < 1) {
+                    requestAnimationFrame(animate);
+                } else {
+                    departureBtn.disabled = false;
+                }
+            };
+            animate();
+        }
+
+        function returnShip() {
+            // Reset to port position
+            groupShips.children[0].position.set(0, 0, 0);
+        }
+
+        function toggleWalkMode() {
+            const walkEnabled = controls.enabled === false;
+            controls.enabled = walkEnabled;
+            walkToggleBtn.textContent = walkEnabled ? 'WALK MODE' : 'FREE ORBIT';
+        }
+
+        function handleCameraPreset() {
+            const targets = {
+                miradouro: new THREE.Vector3(-100, 150, 300),
+                waterfront: new THREE.Vector3(0, 30, 200),
+                aerial: new THREE.Vector3(0, 500, 500),
+                ferry: new THREE.Vector3(200, 100, 300),
+                deck: new THREE.Vector3(0, 150, 10)
+            };
+            
+            const cameraType = this.id.split('-')[1].toLowerCase();
+            if (cameraType === 'miradouro') controls.target.set(0, 50, 0);
+            else if (cameraType === 'waterfront') controls.target.set(0, 30, 0);
+            else if (cameraType === 'aerial') controls.target.set(0, 100, 0);
+            
+            controls.saveState();
+            controls.moveTo(targets[cameraType], 2000);
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        function createWater() {
+            const waterGeometry = new THREE.PlaneGeometry(2000, 2000);
+            const water = new Water(waterGeometry, {
+                color: 0x001e0f,
+                width: 2000,
+                height: 2000,
+                sunDirection: new THREE.Vector3(),
+                sunColor: 0xffffff,
+                waterColor: 0x006983,
+                distortionScale: 5,
+                fog: scene.fog instanceof THREE.FogExp2
+            });
+            water.rotation.x = -Math.PI / 2;
+            scene.add(water);
+        }
+
+        function createCity() {
+            // Alfama
+            const alfama = new THREE.Mesh(
+                new THREE.BoxGeometry(400, 80, 200),
+                new THREE.MeshBasicMaterial({ color: 0xcdad68 })
+            );
+            alfama.position.set(-300, 40, 100);
+            groupCity.add(alfama);
+
+            // São Jorge Castle
+            const castle = new THREE.Mesh(
+                new THREE.BoxGeometry(40, 60, 40),
+                new THREE.MeshBasicMaterial({ color: 0x8b4513 })
+            );
+            castle.position.set(-250, 70, 120);
+            groupCity.add(castle);
+
+            // National Pantheon
+            const pantheon = new THREE.Mesh(
+                new THREE.CylinderGeometry(20, 20, 40, 32),
+                new THREE.MeshBasicMaterial({ color: 0xe8e8e8 })
+            );
+            pantheon.position.set(-100, 50, 30);
+            groupCity.add(pantheon);
+
+            // Praça do Comércio
+            const plaza = new THREE.Mesh(
+                new THREE.BoxGeometry(300, 20, 100),
+                new THREE.MeshBasicMaterial({ color: 0xffd700 })
+            );
+            plaza.position.set(0, 15, -50);
+            groupCity.add(plaza);
+
+            // 25 de Abril Bridge
+            const tower1 = new THREE.Mesh(
+                new THREE.CylinderGeometry(10, 10, 190, 20),
+                new THREE.MeshBasicMaterial({ color: 0x888888 })
+            );
+            tower1.position.set(-700, 95, 0);
+            const tower2 = tower1.clone();
+            tower2.position.x = 700;
+            groupCity.add(tower1, tower2);
+
+            // Cristo Rei
+            const cristoBase = new THREE.Mesh(
+                new THREE.BoxGeometry(20, 50, 20),
+                new THREE.MeshBasicMaterial({ color: 0xcccccc })
+            );
+            cristoBase.position.set(500, 25, 0);
+            const cristoStatue = new THREE.Mesh(
+                new THREE.CylinderGeometry(5, 5, 60, 16),
+                new THREE.MeshBasicMaterial({ color: 0xeeeeee })
+            );
+            cristoStatue.position.set(500, 80, 0);
+            groupCity.add(cristoBase, cristoStatue);
+
+            // Tram
+            const tram = new THREE.Mesh(
+                new THREE.BoxGeometry(15, 8, 4),
+                new THREE.MeshBasicMaterial({ color: 0xff0000 })
+            );
+            tram.position.set(-200, 50, 150);
+            groupCity.add(tram);
+        }
+
+        function createShip() {
+            const ship = new THREE.Group();
+
+            // Hull
+            const hullGeometry = new THREE.ExtrudeGeometry(
+                new THREE.Shape().setFromPoints([
+                    new THREE.Vector2(-150, -19),
+                    new THREE.Vector2(150, -19),
+                    new THREE.Vector2(100, 10),
+                    new THREE.Vector2(-100, 10),
+                    new THREE.Vector2(-150, 0)
+                ]),
+                { depth: 40, bevelEnabled: false }
+            );
+            const hullMaterial = new THREE.MeshStandardMaterial({
+                color: 0x3a3a3a,
+                metalness: 0.4,
+                roughness: 0.6
+            });
+            const hull = new THREE.Mesh(hullGeometry, hullMaterial);
+            hull.castShadow = true;
+            ship.add(hull);
+
+            // Superstructure
+            for (let deck = 3; deck < 21; deck++) {
+                const deckGeometry = new THREE.ExtrudeGeometry(
+                    new THREE.Shape().setFromPoints([
+                        new THREE.Vector2(-70, -20),
+                        new THREE.Vector2(70, -20),
+                        new THREE.Vector2(80, 5),
+                        new THREE.Vector2(-80, 5)
+                    ]),
+                    { depth: 1, bevelEnabled: false }
+                );
+                deckGeometry.translate(0, 0, (deck - 3) * 4);
+                
+                const deckMaterial = deck === 10 ? 
+                    new THREE.MeshStandardMaterial({ color: 0x0066cc, roughness: 0.3 }) :
+                    new THREE.MeshStandardMaterial({ color: 0x555555, roughness: 0.5 });
+                
+                const deckMesh = new THREE.Mesh(deckGeometry, deckMaterial);
+                deckMesh.castShadow = true;
+                ship.add(deckMesh);
+            }
+
+            // Funnel
+            const funnel = new THREE.Mesh(
+                new THREE.CylinderGeometry(10, 10, 50, 20),
+                new THREE.MeshStandardMaterial({ color: 0x333333 })
+            );
+            funnel.position.set(0, 150, 0);
+            ship.add(funnel);
+
+            // Bridge
+            const bridge = new THREE.Mesh(
+                new THREE.BoxGeometry(30, 8, 15),
+                new THREE.MeshStandardMaterial({ color: 0x666666 })
+            );
+            bridge.position.set(0, 180, 0);
+            ship.add(bridge);
+
+            // Radar mast
+            const radar = new THREE.Mesh(
+                new THREE.ConeGeometry(3, 8, 12),
+                new THREE.MeshStandardMaterial({ color: 0x666666 })
+            );
+            radar.position.set(0, 195, 0);
+            ship.add(radar);
+
+            groupShips.add(ship);
+        }
+
+        function createBoatsAndPedestrians() {
+            // Tugboat
+            const tugGeometry = new THREE.CylinderGeometry(5, 7, 20, 16);
+            const tug = new THREE.Mesh(tugGeometry, new THREE.MeshStandardMaterial({ color: 0x999999 }));
+            tug.position.set(100, 1, 0);
+            groupBoats.add(tug);
+
+            // Ferries
+            const ferryGeometry = new THREE.BoxGeometry(30, 10, 100);
+            const ferry = new THREE.Mesh(ferryGeometry, new THREE.MeshStandardMaterial({ color: 0x4a90e2 }));
+            ferry.position.set(-500, 5, 250);
+            groupBoats.add(ferry);
+
+            // Sailboats
+            for (let i = 0; i < 5; i++) {
+                const boat = new THREE.Mesh(
+                    new THREE.ConeGeometry(5, 10, 8),
+                    new THREE.MeshStandardMaterial({ color: 0xffffff })
+                );
+                boat.position.set(Math.random() * 400 - 200, 1, Math.random() * 400 - 200);
+                groupBoats.add(boat);
+            }
+
+            // Pedestrians
+            for (let i = 0; i < 100; i++) {
+                const pedGeometry = new THREE.ConeGeometry(0.3, 1.5, 4);
+                const ped = new THREE.Mesh(pedGeometry, new THREE.MeshStandardMaterial({ color: 0xffcc99 }));
+                ped.position.set(
+                    Math.random() * 400 - 200, 
+                    1, 
+                    Math.random() * 200 - 100
+                );
+                groupPedestrians.add(ped);
+            }
+        }
+
+    </script>
+</body>
+</html>
