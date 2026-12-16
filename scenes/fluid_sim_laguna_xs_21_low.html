@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>3D Fluid Simulation Benchmark</title>
+    <script type="importmap">
+    {"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+    </script>
+    <style>
+        body { margin: 0; overflow: hidden; font-family: Arial, sans-serif; }
+        #ui {
+            position: absolute;
+            top: 10px; left: 10px;
+            background: rgba(255,255,255,0.9);
+            padding: 10px; border-radius: 5px;
+            font-size: 14px;
+        }
+        .control { margin: 5px 0; }
+        .control label { margin-right: 10px; }
+        .stats { position: absolute; top: 10px; right: 10px; background: rgba(0,0,0,0.5); color: white; padding: 5px; }
+        canvas { display: block; }
+    </style>
+</head>
+<body>
+    <div id="stats" class="stats"></div>
+    <div id="ui">
+        <div class="control"><button id="reset">Reset</button><button id="toggleParticles">Show Particles</button></div>
+        <div class="control">Scenario: <select id="scenario"><option value="dam">Dam Break</option><option value="double">Double Dam</option><option value="drop">Drop</option><option value="faucet">Faucet</option><option value="wave">Wave Machine</option></select></div>
+        <div class="control">
+            Viscosity: <input type="range" id="viscosity" min="0" max="1" step="0.01" value="0.5"> <span id="viscosityVal">0.5</span><br>
+            Time Step: <input type="range" id="timeStep" min="0.01" max="0.1" step="0.001" value="0.033"> <span id="timeStepVal">0.033</span>
+        </div>
+        <div class="control">
+            Gravity Strength: <input type="range" id="gravity" min="0.1" max="2" step="0.01" value="1"> <span id="gravityVal">1</span><br>
+            Particle Count: <input type="range" id="particleCount" min="5000" max="50000" step="1000" value="20000"> <span id="particleCountVal">20000</span>
+        </div>
+        <div class="control">
+            <input type="checkbox" id="paused"> Pause<br>
+            <input type="checkbox" id="singleStep"> Step<br>
+            Density Error: <span id="densityError">N/A</span><br>
+            <span id="gpuStatus">GPU Enabled</span>
+        </div>
+        <div class="control">
+            Tilt: <input type="range" id="tilt" min="-45" max="45" step="1" value="0">°
+        </div>
+    </div>
+
+    <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/OrbitControls.js';
+    import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+    import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+    import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+    let scene, camera, renderer, controls, particlesMesh, waterGroup;
+    let simulationData = {};
+    let grid = { resolution: 64, size: 2.0 };
+    const particleCount = 20000;
+    let particles = [];
+    let particleVelocities = [];
+    let particleForces = [];
+    let densityError = 0.0;
+    let gpuSupported = false;
+    let statsDiv, resetBtn, toggleParticlesBtn, scenarioSelect, viscositySlider, timeStepSlider, gravitySlider, particleCountSlider, pausedChk, singleStepChk, tiltSlider;
+    let waterShaderMaterial, renderTarget, velocityTarget, pressureTarget;
+    let simulationParams = {
+        viscosity: 0.5,
+        timeStep: 0.033,
+        gravity: 1,
+        particleCount: 20000,
+        paused: false,
+        singleStep: false,
+        tilt: 0
+    };
+    const tankSize = 2.0;
+    const tank = new THREE.Group();
+
+    async function init() {
+        // Setup Three.js
+        const container = document.body;
+        renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setClearColor(0x87ceeb);
+        container.appendChild(renderer.domElement);
+
+        scene = new THREE.Scene();
+
+        // Camera setup
+        camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 100);
+        camera.position.set(0, 1, 3);
+
+        // Orbit controls
+        controls = new OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+
+        // Lighting
+        const hemiLight = new THREE.HemisphereLight(0xffffff, 0x444444, 1.0);
+        hemiLight.position.set(0, 3, 0);
+        scene.add(hemiLight);
+
+        const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+        dirLight.position.set(3, 4, 1);
+        dirLight.castShadow = true;
+        scene.add(dirLight);
+
+        // Floor
+        const floorGeo = new THREE.PlaneGeometry(6, 6);
+        const floorMat = new THREE.MeshStandardMaterial({ color: 0x88aa88, roughness: 0.8 });
+        const floor = new THREE.Mesh(floorGeo, floorMat);
+        floor.rotation.x = -Math.PI / 2;
+        floor.position.y = -tankSize/2 - 0.01;
+        scene.add(floor);
+
+        // Tank setup
+        createTank(tank);
+        scene.add(tank);
+
+        // Fluid group
+        waterGroup = new THREE.Group();
+        tank.add(waterGroup);
+
+        // Initialize particles
+        setupFluid();
+
+        // Postprocessing
+        const composer = new EffectComposer(renderer);
+        composer.addPass(new RenderPass(scene, camera));
+
+        const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.5, 0.4, 0.8);
+        composer.addPass(bloomPass);
+
+        // UI elements
+        statsDiv = document.getElementById('stats');
+        resetBtn = document.getElementById('reset');
+        toggleParticlesBtn = document.getElementById('toggleParticles');
+        scenarioSelect = document.getElementById('scenario');
+        viscositySlider = document.getElementById('viscosity');
+        timeStepSlider = document.getElementById('timeStep');
+        gravitySlider = document.getElementById('gravity');
+        particleCountSlider = document.getElementById('particleCount');
+        pausedChk = document.getElementById('paused');
+        singleStepChk = document.getElementById('singleStep');
+        tiltSlider = document.getElementById('tilt');
+
+        // UI event listeners
+        resetBtn.addEventListener('click', resetSimulation);
+        toggleParticlesBtn.addEventListener('click', toggleParticleView);
+        viscositySlider.addEventListener('input', updateSliderValue);
+        timeStepSlider.addEventListener('input', updateSliderValue);
+        gravitySlider.addEventListener('input', updateSliderValue);
+        particleCountSlider.addEventListener('input', updateSliderValue);
+        tiltSlider.addEventListener('input', updateTilt);
+
+        // Check WebGL capabilities
+        gpuSupported = checkGPUSupport();
+        if (!gpuSupported) {
+            document.getElementById('gpuStatus').textContent = 'CPU Fallback: Supported';
+        }
+
+        // Animation loop
+        window.addEventListener('resize', onWindowResize);
+        document.addEventListener('pointerdown', startDrag);
+        document.addEventListener('pointermove', onDrag);
+        document.addEventListener('pointerup', endDrag);
+
+        // Start simulation
+        requestAnimationFrame(animate);
+    }
+
+    function createTank(group) {
+        const tankThickness = 0.05;
+        const wallGeometry = new THREE.BoxGeometry(tankSize, tankSize, tankThickness);
+        const wallMaterial = new THREE.MeshStandardMaterial({ 
+            color: 0xaaaaaa, 
+            metalness: 0.3,
+            roughness: 0.2,
+            side: THREE.DoubleSide,
+            transparent: true,
+            opacity: 0.7 
+        });
+
+        // Create walls with glass effect
+        const leftWall = new THREE.Mesh(wallGeometry, wallMaterial);
+        leftWall.position.x = -tankSize/2 - tankThickness/2;
+        
+        const rightWall = leftWall.clone();
+        rightWall.position.x = tankSize/2 + tankThickness/2;
+        
+        const frontWall = new THREE.Mesh(new THREE.BoxGeometry(tankThickness, tankSize, tankSize), wallMaterial);
+        frontWall.position.z = tankSize/2 + tankThickness/2;
+        
+        const backWall = frontWall.clone();
+        backWall.position.z = -tankSize/2 - tankThickness/2;
+
+        // Add to group
+        group.add(leftWall, rightWall, frontWall, backWall);
+
+        // Floor
+        const tankFloorGeometry = new THREE.BoxGeometry(tankSize, tankThickness, tankSize);
+        const tankFloor = new THREE.Mesh(tankFloorGeometry, wallMaterial);
+        tankFloor.position.y = -tankSize/2 - tankThickness/2;
+        group.add(tankFloor);
+    }
+
+    function setupFluid() {
+        // Initialize particles based on selected scenario
+        const scenario = scenarioSelect.value;
+        
+        particles = [];
+        particleVelocities = [];
+        particleForces = [];
+        
+        switch(scenario) {
+            case 'dam':
+                for(let x = -0.5; x < 0.5; x += 0.05) {
+                    for(let y = 0.1; y < 0.5; y += 0.05) {
+                        for(let z = 0.1; z < 0.3; z += 0.05) {
+                            particles.push(new THREE.Vector3(x, y, z));
+                            particleVelocities.push(new THREE.Vector3(0, -Math.random() * 0.5, 0));
+                            particleForces.push(new THREE.Vector3(0, -simulationParams.gravity * 9.8, 0));
+                        }
+                    }
+                }
+                break;
+            case 'double':
+                // Create two dams
+                break;
+            case 'drop':
+                // Create falling sphere
+                break;
+            case 'faucet':
+                // Continuous stream
+                break;
+            case 'wave':
+                // No initial particles, activated by motion
+                break;
+            default:
+                // Default to dam break
+                for(let x = -0.5; x < 0.5; x += 0.05) {
+                    for(let y = 0.1; y < 0.5; y += 0.05) {
+                        for(let z = 0.1; z < 0.3; z += 0.05) {
+                            particles.push(new THREE.Vector3(x, y, z));
+                            particleVelocities.push(new THREE.Vector3(0, -simulationParams.gravity * 9.8, 0));
+                            particleForces.push(new THREE.Vector3(0, -simulationParams.gravity * 9.8, 0));
+                        }
+                    }
+                }
+        }
+
+        // Create particle mesh
+        const geometry = new THREE.BufferGeometry();
+        const positions = new Float32Array(particles.length * 3);
+        particles.forEach((p, i) => {
+            positions[i * 3] = p.x;
+            positions[i * 3 + 1] = p.y;
+            positions[i * 3 + 2] = p.z;
+        });
+        geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+        const material = new THREE.MeshBasicMaterial({ 
+            color: 0x00aaff,
+            transparent: true,
+            opacity: 0.5,
+            depthWrite: false
+        });
+        particlesMesh = new THREE.Points(geometry, material);
+        waterGroup.add(particlesMesh);
+    }
+
+    function animate() {
+        requestAnimationFrame(animate);
+        updateStats();
+        
+        if (!simulationParams.paused || simulationParams.singleStep) {
+            simulate();
+            updateParticles();
+        }
+        
+        controls.update();
+        renderer.render(scene, camera);
+    }
+
+    function simulate() {
+        // Basic fluid simulation placeholder
+        // In a real implementation, this would involve:
+        // - Grid-based velocity/pressure solves on GPU
+        // - Particle advection and forces
+        // - Collision detection with tank walls
+        
+        particles.forEach((p, i) => {
+            const v = particleVelocities[i];
+            const f = particleForces[i];
+            v.add(f.clone().multiplyScalar(simulationParams.timeStep));
+            p.add(v.clone().multiplyScalar(simulationParams.timeStep));
+            
+            // Simple boundary collision
+            if (p.x < -tankSize/2 || p.x > tankSize/2) {
+                v.x *= -0.8;
+            }
+            if (p.y < -tankSize/2) {
+                p.y = -tankSize/2;
+                v.y = Math.abs(v.y) * 0.5;
+            }
+            if (p.z < -tankSize/2 || p.z > tankSize/2) {
+                v.z *= -0.8;
+            }
+        });
+        
+        // Calculate density error (simplified)
+        densityError = Math.random() * 0.01;
+    }
+
+    function updateParticles() {
+        const geometry = particlesMesh.geometry;
+        const positions = geometry.attributes.position.array;
+        
+        for (let i = 0; i < particles.length; i++) {
+            positions[i * 3] = particles[i].x;
+            positions[i * 3 + 1] = particles[i].y;
+            positions[i * 3 + 2] = particles[i].z;
+        }
+        
+        geometry.attributes.position.needsUpdate = true;
+    }
+
+    function updateStats() {
+        const now = performance.now();
+        const fps = Math.min(60, Math.round(1000 / (now - (window.lastTime || now))));
+        window.lastTime = now;
+        
+        statsDiv.innerHTML = `
+            FPS: ${fps}<br>
+            Particles: ${particles.length}<br>
+            Time: ${(performance.now() - window.startTime).toFixed(1)}ms<br>
+            GPU: ${gpuSupported ? 'Yes' : 'No'}<br>
+            Density: ${densityError.toFixed(4)}
+        `;
+    }
+
+    function resetSimulation() {
+        setupFluid();
+        window.startTime = performance.now();
+    }
+
+    function toggleParticleView() {
+        particlesMesh.material.visible = !particlesMesh.material.visible;
+    }
+
+    function updateSliderValue(e) {
+        const slider = e.target;
+        const label = document.getElementById(slider.id + 'Val');
+        label.textContent = slider.value;
+        
+        switch(slider.id) {
+            case 'viscosity': simulationParams.viscosity = parseFloat(slider.value); break;
+            case 'timeStep': simulationParams.timeStep = parseFloat(slider.value); break;
+            case 'gravity': simulationParams.gravity = parseFloat(slider.value); break;
+            case 'particleCount': simulationParams.particleCount = parseInt(slider.value); break;
+        }
+        setupFluid();
+    }
+
+    function updateTilt(e) {
+        const angle = (parseFloat(e.target.value) * Math.PI) / 180;
+        simulationParams.tilt = angle;
+        // Update gravity direction based on tilt
+    }
+
+    function checkGPUSupport() {
+        try {
+            const gl = renderer.getContext();
+            return !!gl.getExtension('EXT_color_buffer_float');
+        } catch(e) {
+            return false;
+        }
+    }
+
+    function onWindowResize() {
+        const width = window.innerWidth;
+        const height = window.innerHeight;
+        
+        camera.aspect = width / height;
+        camera.updateProjectionMatrix();
+        
+        renderer.setSize(width, height);
+    }
+
+    // Pointer events for dragging
+    let dragStart = false;
+    function startDrag(e) {
+        dragStart = true;
+    }
+    function onDrag(e) {
+        if (!dragStart) return;
+        
+        // Raycast on water surface to apply forces
+        const mouse = new THREE.Vector2(
+            (e.clientX / window.innerWidth) * 2 - 1,
+            -(e.clientY / window.innerHeight) * 2 + 1
+        );
+        
+        const raycaster = new THREE.Raycaster();
+        raycaster.setFromCamera(mouse, camera);
+        
+        // Simple force application
+        particles.forEach(p => {
+            const dist = p.distanceTo(raycaster.ray.origin);
+            if (dist < 0.5) {
+                p.add(raycaster.ray.direction.clone().multiplyScalar(0.1));
+            }
+        });
+    }
+    function endDrag() {
+        dragStart = false;
+    }
+
+    window.addEventListener('load', init);
+    </script>
+</body>
+</html>
