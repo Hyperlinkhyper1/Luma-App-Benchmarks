@@ -1,0 +1,738 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>FIXATOR-6 Flight Simulator</title>
+    <style>
+        body { margin: 0; overflow: hidden; font-family: Arial, sans-serif; }
+        #ui {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            z-index: 10;
+            color: white;
+            background: rgba(0,0,0,0.5);
+            padding: 10px;
+            border-radius: 5px;
+        }
+        #controls {
+            position: absolute;
+            bottom: 10px;
+            left: 10px;
+            z-index: 10;
+            color: white;
+            background: rgba(0,0,0,0.5);
+            padding: 10px;
+            border-radius: 5px;
+        }
+        #chaseBtn, #cockpitBtn, #pauseBtn, #resetBtn {
+            margin: 5px;
+            padding: 8px 16px;
+            cursor: pointer;
+        }
+        #hudOverlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none;
+            z-index: 5;
+        }
+    </style>
+</head>
+<body>
+    <div id="ui">
+        <button id="chaseBtn">Chase View</button>
+        <button id="cockpitBtn">Cockpit View</button>
+        <button id="pauseBtn">Pause</button>
+        <button id="resetBtn">Reset</button>
+        <p>Throttle: Up/Down Arrow | Pitch: W/S | Roll: A/D | Yaw: Q/E | Gear: G | Brakes: Space</p>
+    </div>
+    <div id="controls">
+        <canvas id="touchControls"></canvas>
+    </div>
+    <div id="hudOverlay"><canvas id="hudCanvas"></canvas></div>
+    <script type="module">
+        import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js";
+        import { OrbitControls } from "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/controls/OrbitControls.js";
+        import { GLTFLoader } from "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/loaders/GLTFLoader.js";
+
+        let scene, camera, renderer, fixator, runway;
+        let clock = new THREE.Clock();
+        let chaseCamera, cockpitCamera;
+        let viewMode = 'chase';
+        let controls = { throttle: 0, pitch: 0, roll: 0, yaw: 0, gear: false, brakes: 0 };
+        let isPaused = false;
+        let droneGroup, drones = [], droneTargets = [];
+        let exerciseActive = false, exerciseScore = 0, exerciseTime = 0;
+
+        init();
+        animate();
+
+        function init() {
+            // Scene setup
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x87CEEB, 0.001);
+
+            // Camera and renderer
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth/window.innerHeight, 0.1, 10000);
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            document.body.appendChild(renderer.domElement);
+
+            // Chase and cockpit cameras
+            chaseCamera = new THREE.PerspectiveCamera(75, 1, 0.1, 10000);
+            cockpitCamera = new THREE.PerspectiveCamera(75, 1, 0.1, 10000);
+
+            // Light setup
+            const ambientLight = new THREE.AmbientLight(0x888888);
+            const dirLight = new THREE.DirectionalLight(0xffffff, 1);
+            dirLight.position.set(100, 200, 100);
+            dirLight.castShadow = true;
+            dirLight.shadow.mapSize.width = 1024;
+            dirLight.shadow.mapSize.height = 1024;
+            scene.add(ambientLight, dirLight);
+
+            // Runway
+            const runwayGeo = new THREE.PlaneGeometry(2000, 800);
+            const runwayMat = new THREE.MeshBasicMaterial({ 
+                color: 0x333333,
+                side: THREE.DoubleSide,
+                transparent: true,
+                opacity: 0.8
+            });
+            runway = new THREE.Mesh(runwayGeo, runwayMat);
+            runway.rotation.x = -Math.PI / 2;
+            scene.add(runway);
+
+            // Airfield markings
+            const runwayTexture = createRunwayTexture();
+            runway.material.map = runwayTexture;
+            runway.material.needsUpdate = true;
+
+            // Create the FIXATOR-6 aircraft
+            fixator = createFixator6();
+            scene.add(fixator.group);
+
+            // Setup event listeners
+            window.addEventListener('resize', onWindowResize);
+            setupInput();
+            setupTouchControls();
+
+            // Initialize drone system
+            initDrones();
+        }
+
+        function createRunwayTexture() {
+            const size = 256;
+            const canvas = document.createElement('canvas');
+            canvas.width = canvas.height = size;
+            const ctx = canvas.getContext('2d');
+            
+            // White background
+            ctx.fillStyle = 'black';
+            ctx.fillRect(0, 0, size, size);
+
+            // Runway markings
+            ctx.fillStyle = 'white';
+            ctx.fillRect(size/2 - 5, 0, 10, size);
+            
+            // Arrows
+            const arrowWidth = 8;
+            for(let i = 0; i < 10; i++) {
+                const y = size/2 + (i-5)*80;
+                ctx.fillRect(size/2 - 5, y, 10, 2);
+                ctx.beginPath();
+                ctx.moveTo(size/2-10, y);
+                ctx.lineTo(size/2-5, y+4);
+                ctx.lineTo(size/2, y);
+                ctx.closePath();
+                ctx.fill();
+            }
+
+            const texture = new THREE.CanvasTexture(canvas);
+            texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+            texture.repeat.set(4, 1.5);
+            return texture;
+        }
+
+        function createFixator6() {
+            const group = new THREE.Group();
+            group.name = "Fixator6";
+
+            // Physics state
+            group.userData = {
+                position: new THREE.Vector3(0, 0.1, -400),
+                velocity: new THREE.Vector3(0, 0, 0),
+                rotation: new THREE.Euler(0, 0, 0),
+                angularVelocity: new THREE.Vector3(0, 0, 0),
+                mass: 15000,
+                liftCoeff: 0.4,
+                dragCoeff: 0.02,
+                thrust: 0,
+                maxThrust: 200000,
+                maxAngleOfAttack: 25, // degrees
+                currentAoA: 0,
+                isLanding: false,
+                gearDown: false,
+                gearAnim: 0, // 0 = down, 1 = up
+                wheels: []
+            };
+
+            // Fuselage
+            const fuselageGeo = new THREE.CylinderGeometry(2, 6, 35, 8, 1);
+            const fuselageMat = new THREE.MeshStandardMaterial({
+                color: 0x888888,
+                metalness: 0.8,
+                roughness: 0.2
+            });
+            const fuselage = new THREE.Mesh(fuselageGeo, fuselageMat);
+            fuselage.castShadow = true;
+            group.add(fuselage);
+
+            // Wings
+            const wingGeo = new THREE.BoxGeometry(40, 1.2, 8);
+            const wingMat = new THREE.MeshStandardMaterial({ color: 0x777777, metalness: 0.7, roughness: 0.3 });
+            const wing = new THREE.Mesh(wingGeo, wingMat);
+            wing.position.y = 2;
+            wing.castShadow = true;
+            group.add(wing);
+
+            // Canards
+            const canardGeo = new THREE.BoxGeometry(12, 0.5, 4);
+            const canardMat = new THREE.MeshStandardMaterial({ color: 0x777777 });
+            const canard = new THREE.Mesh(canardGeo, canardMat);
+            canard.position.set(-15, 0, 0);
+            canard.castShadow = true;
+            group.add(canard);
+
+            // Vertical stabilizer
+            const vstabGeo = new THREE.ConeGeometry(3, 8, 6);
+            const vstabMat = new THREE.MeshStandardMaterial({ color: 0x777777 });
+            const vstab = new THREE.Mesh(vstabGeo, vstabMat);
+            vstab.position.set(18, 4, 0);
+            vstab.rotation.y = Math.PI;
+            vstab.castShadow = true;
+            group.add(vstab);
+
+            // Horizontal stabilizer
+            const hstabGeo = new THREE.BoxGeometry(30, 0.3, 3);
+            const hstab = new THREE.Mesh(hstabGeo, vstabMat);
+            hstab.position.set(22, -2, 0);
+            hstab.castShadow = true;
+            group.add(hstab);
+
+            // Engines
+            const engineGeo = new THREE.CylinderGeometry(2, 2, 6, 16);
+            const engineMat = new THREE.MeshStandardMaterial({
+                color: 0x333333,
+                emissive: 0x444444
+            });
+            const engineL = new THREE.Mesh(engineGeo, engineMat);
+            engineL.position.set(-20, -1.5, 0);
+            engineL.rotation.z = Math.PI / 2;
+            const engineR = engineL.clone();
+            engineR.position.x = 20;
+            group.add(engineL, engineR);
+
+            // Exhaust glow
+            const exhaustGeo = new THREE.SphereGeometry(3, 32, 32);
+            const exhaustMat = new THREE.MeshBasicMaterial({
+                color: 0xffaa00,
+                transparent: true,
+                opacity: 0.6
+            });
+            const exhaustL = new THREE.Mesh(exhaustGeo, exhaustMat);
+            exhaustL.position.set(-28, -1.5, 0);
+            const exhaustR = exhaustL.clone();
+            exhaustR.position.x = 28;
+            group.add(exhaustL, exhaustR);
+
+            // Landing gear
+            const gearGeo = new THREE.CylinderGeometry(1.5, 1.5, 4, 12);
+            const gearMat = new THREE.MeshStandardMaterial({ color: 0x333333 });
+            
+            // Main gear doors
+            const doorGeo = new THREE.BoxGeometry(8, 3, 4);
+            const doorMat = new THREE.MeshStandardMaterial({ color: 0x444444 });
+            const doorL = new THREE.Mesh(doorGeo, doorMat);
+            doorL.position.set(-15, -3, 0);
+            group.add(doorL);
+
+            const doorR = doorL.clone();
+            doorR.position.x = 15;
+            group.add(doorR);
+
+            // Main gears
+            const gearL = new THREE.Mesh(gearGeo, gearMat);
+            gearL.position.set(-18, -4.5, 3);
+            gearL.castShadow = true;
+            group.add(gearL);
+
+            const gearR = gearL.clone();
+            gearR.position.x = 18;
+            group.add(gearR);
+
+            // Nose gear
+            const noseGearGeo = new THREE.CylinderGeometry(1, 1, 3, 8);
+            const noseGear = new THREE.Mesh(noseGearGeo, gearMat);
+            noseGear.position.set(18.5, -4.8, 0);
+            noseGear.castShadow = true;
+            group.add(noseGear);
+
+            // Cockpit canopy
+            const canopyGeo = new THREE.CylinderGeometry(3.5, 3.5, 8, 20, 1, true);
+            const canopyMat = new THREE.MeshBasicMaterial({
+                color: 0x88ccff,
+                transparent: true,
+                opacity: 0.7,
+                side: THREE.DoubleSide,
+                wireframe: false
+            });
+            const canopy = new THREE.Mesh(canopyGeo, canopyMat);
+            canopy.position.set(0, 2, 0);
+            group.add(canopy);
+
+            // HUD Elements
+            const hudGroup = new THREE.Group();
+            group.add(hudGroup);
+
+            // HUD frame
+            const hudFrameMat = new THREE.MeshBasicMaterial({ color: 0x00ff00, transparent: true });
+            const hudFrameGeo = new THREE.PlaneGeometry(200, 100, 2, 2);
+            hudFrameMat.wireframe = true;
+            const hudFrame = new THREE.Mesh(hudFrameGeo, hudFrameMat);
+            hudFrame.position.z = -50;
+            hudGroup.add(hudFrame);
+
+            group.userData.hudFrame = hudFrame;
+            group.userData.hudGroup = hudGroup;
+            
+            return {
+                group: group,
+                updateControls: (pitch, roll, yaw, throttle, gear, brakes) => {
+                    controls.pitch = pitch;
+                    controls.roll = roll;
+                    controls.yaw = yaw;
+                    controls.throttle = throttle;
+                    controls.gear = gear;
+                    controls.brakes = brakes;
+                }
+            };
+        }
+
+        function initDrones() {
+            droneGroup = new THREE.Group();
+            scene.add(droneGroup);
+
+            function createDrone(x, y, z) {
+                const drone = new THREE.Group();
+                drone.userData = {
+                    targetIndex: 0,
+                    velocity: new THREE.Vector3(10, 0, 10).multiplyScalar(0.5),
+                    waypointIndex: 0,
+                    waypoints: []
+                };
+                
+                // Simple cube drone
+                const geo = new THREE.BoxGeometry(3, 3, 3);
+                const mat = new THREE.MeshStandardMaterial({ 
+                    color: 0xff0000,
+                    emissive: 0x440000
+                });
+                const mesh = new THREE.Mesh(geo, mat);
+                drone.add(mesh);
+                mesh.position.set(x, y, z);
+
+                // Waypoints (circular path)
+                const centerX = (Math.random() - 0.5) * 400;
+                const centerZ = (Math.random() - 0.5) * 400;
+                const radius = 100 + Math.random() * 200;
+                
+                for(let i = 0; i < 16; i++) {
+                    const angle = (i / 16) * Math.PI * 2;
+                    const wp = new THREE.Vector3(
+                        centerX + Math.cos(angle) * radius,
+                        100 + Math.random() * 200,
+                        centerZ + Math.sin(angle) * radius
+                    );
+                    drone.userData.waypoints.push(wp);
+                }
+                
+                droneGroup.add(drone);
+                drones.push(drone);
+            }
+
+            // Create 6 drones
+            for(let i = 0; i < 6; i++) {
+                createDrone(
+                    (Math.random() - 0.5) * 300,
+                    150 + Math.random() * 200,
+                    500 - Math.random() * 400
+                );
+            }
+        }
+
+        function setupInput() {
+            // Mouse look disabled for this example, using keyboard only
+            const keyState = {};
+            
+            window.addEventListener('keydown', (e) => {
+                keyState[e.code] = true;
+                handleKey(e.code, true);
+            });
+            
+            window.addEventListener('keyup', (e) => {
+                keyState[e.code] = false;
+                handleKey(e.code, false);
+            });
+
+            function handleKey(code, pressed) {
+                if(isPaused) return;
+                
+                switch(code) {
+                    case 'KeyW': controls.pitch = pressed ? -1 : 0; break;
+                    case 'KeyS': controls.pitch = pressed ? 1 : 0; break;
+                    case 'KeyA': controls.roll = pressed ? -1 : 0; break;
+                    case 'KeyD': controls.roll = pressed ? 1 : 0; break;
+                    case 'KeyQ': controls.yaw = pressed ? -1 : 0; break;
+                    case 'KeyE': controls.yaw = pressed ? 1 : 0; break;
+                    case 'ArrowUp': controls.throttle = pressed ? 1 : 0.5; break;
+                    case 'ArrowDown': controls.throttle = pressed ? 0 : 0.5; break;
+                    case 'Space': controls.brakes = pressed ? 1 : 0; break;
+                    case 'KeyG':
+                        if(pressed) {
+                            controls.gear = !controls.gear;
+                        }
+                        break;
+                }
+            }
+
+            // UI button handlers
+            document.getElementById('chaseBtn').addEventListener('click', () => {
+                if(isPaused) return;
+                viewMode = 'chase';
+            });
+            
+            document.getElementById('cockpitBtn').addEventListener('click', () => {
+                if(isPaused) return;
+                viewMode = 'cockpit';
+            });
+            
+            document.getElementById('pauseBtn').addEventListener('click', () => {
+                isPaused = !isPaused;
+                if(isPaused) {
+                    document.getElementById('pauseBtn').textContent = 'Resume';
+                } else {
+                    document.getElementById('pauseBtn').textContent = 'Pause';
+                }
+            });
+            
+            document.getElementById('resetBtn').addEventListener('click', () => {
+                resetSimulation();
+            });
+        }
+
+        function resetSimulation() {
+            isPaused = false;
+            document.getElementById('pauseBtn').textContent = 'Pause';
+            
+            const fixator = scene.getObjectByName('Fixator6');
+            if(fixator) {
+                const state = fixator.userData;
+                state.position.set(0, 0.1, -400);
+                state.velocity.set(0, 0, 0);
+                state.rotation.set(0, 0, 0);
+                state.angularVelocity.set(0, 0, 0);
+                state.gearDown = false;
+                state.gearAnim = 0;
+                controlState.throttle = 0.5;
+                exerciseActive = false;
+                exerciseScore = 0;
+                exerciseTime = 0;
+            }
+            
+            // Reset drones
+            drones.forEach(drone => {
+                drone.position.set(0, 150, 0);
+                drone.userData.velocity.set(
+                    (Math.random() - 0.5)*20,
+                    Math.random()*5,
+                    (Math.random() - 0.5)*20
+                );
+                drone.userData.waypointIndex = 0;
+            });
+        }
+
+        function setupTouchControls() {
+            const canvas = document.getElementById('touchControls');
+            canvas.width = 200;
+            canvas.height = 100;
+            
+            let touchStart = null;
+            
+            canvas.addEventListener('touchstart', (e) => {
+                if(e.touches.length > 0) {
+                    touchStart = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+                }
+            });
+            
+            canvas.addEventListener('touchmove', (e) => {
+                if(touchStart && e.touches.length > 0) {
+                    const dx = e.touches[0].clientX - touchStart.x;
+                    const dy = e.touches[0].clientY - touchStart.y;
+                    
+                    controls.roll = dx / 100;
+                    controls.pitch = dy / 100;
+                }
+            });
+            
+            canvas.addEventListener('touchend', () => {
+                touchStart = null;
+                controls.roll = 0;
+                controls.pitch = 0;
+            });
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            
+            const delta = clock.getDelta();
+            const elapsed = clock.getElapsedTime();
+            
+            if(!isPaused) {
+                updatePhysics(delta);
+                updateDrones(delta);
+            }
+            
+            updateCamera();
+            render();
+            updateHUD();
+        }
+
+        function updatePhysics(delta) {
+            const fixator = scene.getObjectByName('Fixator6');
+            const state = fixator.userData;
+            
+            // Throttle control
+            state.thrust = controls.throttle * state.maxThrust;
+
+            // Calculate current velocity in body coordinates (approximate)
+            const vel = state.velocity.clone();
+            const airSpeed = vel.length();
+            const altitude = state.position.y;
+            
+            // Simple lift calculation (proportional to velocity squared)
+            let lift = 0.5 * airSpeed * airSpeed * state.liftCoeff;
+            
+            // Calculate angle of attack
+            const forward = new THREE.Vector3(
+                Math.sin(state.rotation.y),
+                0,
+                Math.cos(state.rotation.y)
+            );
+            const speedAlongBody = vel.dot(forward);
+            
+            const AoA = Math.atan2(
+                vel.y,
+                Math.sqrt(vel.x*vel.x + vel.z*vel.z)
+            ) * 180/Math.PI;
+            
+            state.currentAoA = AoA;
+            
+            // Stall if AoA too high
+            if(Math.abs(AoA) > state.maxAngleOfAttack) {
+                lift *= 0.3; // Reduced lift during stall
+            }
+            
+            // Drag estimation
+            const drag = airSpeed * airSpeed * state.dragCoeff;
+            
+            // Apply torque for control inputs
+            state.angularVelocity.x += controls.pitch * 0.05;
+            state.angularVelocity.y += controls.yaw * 0.05;
+            state.angularVelocity.z += controls.roll * 0.03;
+
+            // Damping
+            state.angularVelocity.x *= 0.98;
+            state.angularVelocity.y *= 0.98;
+            state.angularVelocity.z *= 0.98;
+
+            // Update orientation
+            state.rotation.x += state.angularVelocity.x * delta;
+            state.rotation.y += state.angularVelocity.y * delta;
+            state.rotation.z += state.angularVelocity.z * delta;
+
+            // Limit pitch and roll angles
+            state.rotation.x = THREE.MathUtils.clamp(state.rotation.x, -0.3, 0.3);
+            state.rotation.z = THREE.MathUtils.clamp(state.rotation.z, -0.5, 0.5);
+
+            // Update position
+            const thrustForce = new THREE.Vector3(0, 0, state.thrust);
+            const gravity = new THREE.Vector3(0, -9.8 * state.mass, 0);
+            const liftForce = new THREE.Vector3(0, lift, 0);
+            const dragForce = new THREE.Vector3(-drag * vel.x/airSpeed, 0, -drag * vel.magnitudeZ);
+
+            const netForce = thrustForce.add(gravity).add(liftForce).add(dragForce);
+            const acceleration = netForce.divideScalar(state.mass);
+
+            state.velocity.addScaledVector(acceleration, delta);
+            
+            // Update rotation using quaternion
+            const q = new THREE.Quaternion();
+            q.setFromEuler(state.rotation);
+            fixator.quaternion.copy(q);
+            fixator.position.copy(state.position);
+
+            // Landing gear animation
+            const targetGearAnim = controls.gear ? 0 : 1;
+            state.gearAnim += (targetGearAnim - state.gearAnim) * 0.1;
+            state.gearDown = controls.gear;
+            
+            // Gear physics
+            if(state.gearDown) {
+                if(state.position.y < 1) {
+                    state.velocity.y *= 0.8; // Slow fall rate
+                } else {
+                    state.velocity.y = 0; // Grounded
+                }
+            }
+
+            // Apply brakes
+            if(controls.brakes > 0 && Math.abs(state.velocity.z) < 200) {
+                state.velocity.z *= (1 - controls.brakes * 0.95);
+                state.velocity.x *= (1 - controls.brakes * 0.95);
+            }
+
+            // Update actual position
+            state.position.addScaledVector(state.velocity, delta);
+            
+            // Terrain collision
+            if(state.position.y < 0.1) {
+                state.position.y = 0.1;
+                if(state.velocity.y < 0) state.velocity.y = 0;
+            }
+        }
+
+        function updateDrones(delta) {
+            drones.forEach(drone => {
+                const state = drone.userData;
+                
+                // Update position
+                if(state.waypoints.length > 0) {
+                    const nextWaypoint = state.waypoints[state.waypointIndex];
+                    const toTarget = nextWaypoint.clone().sub(drone.position);
+                    const distance = toTarget.length();
+                    
+                    if(distance < 10) {
+                        state.waypointIndex = (state.waypointIndex + 1) % state.waypoints.length;
+                    }
+                    
+                    drone.velocity.copy(
+                        toTarget.normalize().multiplyScalar(25)
+                    );
+                }
+                
+                drone.position.addScaledVector(drone.userData.velocity, delta);
+            });
+            
+            exerciseTime += delta;
+        }
+
+        function updateCamera() {
+            const fixator = scene.getObjectByName('Fixator6');
+            if(!fixator) return;
+            
+            if(viewMode === 'chase') {
+                const pos = fixator.position.clone().addScaledVector(
+                    new THREE.Vector3(0, 5, 10),
+                    0
+                ).applyQuaternion(fixator.quaternion);
+                
+                chaseCamera.position.lerp(pos, 0.1);
+                chaseCamera.quaternion.slerp(
+                    new THREE.Quaternion().setFromUnitVectors(
+                        new THREE.Vector3(0, 1, 0),
+                        new THREE.Vector3(pos.y, pos.z, -pos.x)
+                    ), 
+                    0.1
+                );
+                camera.position.copy(chaseCamera.position);
+                camera.quaternion.copy(chaseCamera.quaternion);
+            } else {
+                cockpitCamera.position.set(
+                    fixator.position.x,
+                    fixator.position.y + 1.5,
+                    fixator.position.z - 2
+                );
+                cockpitCamera.lookAt(
+                    fixator.position.x,
+                    fixator.position.y + 1.5,
+                    fixator.position.z
+                );
+                camera.position.copy(cockpitCamera.position);
+                camera.quaternion.copy(cockpitCamera.quaternion);
+            }
+        }
+
+        function render() {
+            renderer.render(scene, camera);
+        }
+
+        function updateHUD() {
+            const canvas = document.getElementById('hudCanvas');
+            const ctx = canvas.getContext('2d');
+            
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+            
+            const fixator = scene.getObjectByName('Fixator6');
+            if(!fixator) return;
+            
+            const state = fixator.userData;
+            const airSpeed = state.velocity.length().toFixed(0);
+            const altitude = state.position.y.toFixed(0);
+            const heading = THREE.MathUtils.radToDeg(state.rotation.y);
+            const pitchDeg = THREE.MathUtils.radToDeg(state.rotation.x);
+            const roll = THREE.MathUtils.radToDeg(state.rotation.z);
+            
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.fillStyle = 'rgba(0, 255, 0, 0.7)';
+            ctx.textBaseline = 'top';
+            ctx.font = '16px Arial';
+            
+            ctx.fillText(`SPD: ${airSpeed} kts`, 10, 20);
+            ctx.fillText(`ALT: ${altitude} ft`, 10, 40);
+            ctx.fillText(`HDG: ${heading.toFixed(0)}°`, 10, 60);
+            ctx.fillText(`PITCH: ${pitchDeg.toFixed(1)}°`, 10, 80);
+            ctx.fillText(`ROLL: ${roll.toFixed(1)}°`, 10, 100);
+            
+            // Throttle indicator
+            ctx.fillStyle = controls.throttle > 0.8 ? '#00ff00' : controls.throttle > 0.4 ? '#ffff00' : '#ff0000';
+            ctx.fillRect(canvas.width - 200, 20, 180, 20);
+            ctx.fillStyle = 'black';
+            ctx.fillText('THR', canvas.width - 200, 20);
+            
+            // Gear indicator
+            ctx.fillStyle = state.gearDown ? '#ff0000' : '#00ff00';
+            ctx.beginPath();
+            ctx.arc(canvas.width - 150, canvas.height - 150, 20, 0, Math.PI * 2);
+            ctx.fill();
+            
+            // Airspeed tape (simple version)
+            ctx.strokeStyle = '#00ff00';
+            ctx.beginPath();
+            ctx.moveTo(100, canvas.height/2);
+            ctx.lineTo(400, canvas.height/2);
+            ctx.stroke();
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth/window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+    </script>
+</body>
+</html>
