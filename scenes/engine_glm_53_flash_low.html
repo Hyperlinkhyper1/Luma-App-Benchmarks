@@ -1,0 +1,779 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PROCEDURAL V8 — CROSS-PLANE CUTAWAY</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#0b0c0e;font-family:ui-monospace,"Cascadia Mono",Menlo,Consolas,monospace}
+  #app{position:fixed;inset:0}
+  #hud{position:fixed;top:12px;left:12px;width:252px;color:#cfd3d8;background:rgba(16,18,22,.88);
+       border:1px solid #2a2e35;border-radius:6px;padding:8px 10px 10px;font-size:11px;user-select:none;z-index:5}
+  #hud .h{cursor:pointer;font-weight:700;letter-spacing:.12em;color:#e2a33c;font-size:11px;margin-bottom:6px}
+  #hud .h span{color:#7c828b;font-weight:400;letter-spacing:0}
+  #hud label{display:block;margin:7px 0 2px;color:#8b919a;letter-spacing:.08em;font-size:10px}
+  #hud label b{color:#e2a33c;font-weight:700;float:right}
+  #hud input[type=range]{width:100%;height:14px;accent-color:#e2a33c;margin:0}
+  .row{display:flex;flex-wrap:wrap;gap:3px;margin-top:3px}
+  .row button{flex:1 1 auto;background:#1b1e24;color:#c3c8ce;border:1px solid #33383f;border-radius:3px;
+       font:inherit;font-size:10px;padding:3px 4px;cursor:pointer;letter-spacing:.04em}
+  .row button:hover{border-color:#e2a33c;color:#e2a33c}
+  .row button.on{background:#3a2c14;border-color:#e2a33c;color:#e2a33c}
+  .row label{display:flex;align-items:center;gap:3px;margin:0;font-size:9px;color:#9aa0a8;letter-spacing:0;cursor:pointer}
+  #cyinfo{margin-top:6px;padding:5px 6px;background:#121419;border:1px solid #262b32;border-radius:3px;
+       color:#e2a33c;min-height:26px;font-size:10px;line-height:1.5;white-space:pre-line}
+  #hud.min > *:not(.h){display:none}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="hud">
+  <div class="h" id="hudhdr">V8 CROSS-PLANE <span>· 720° FOUR-STROKE ·</span></div>
+  <label>ENGINE SPEED <b id="rpmv">700 RPM</b></label>
+  <input type="range" id="rpm" min="0" max="8000" step="10" value="700">
+  <div class="row" id="rpbtns"></div>
+  <label>TIME SCALE <b id="tsv">1&times;</b></label>
+  <div class="row" id="tsbtns"></div>
+  <label>MANUAL CRANK <b id="crv">0&deg;</b></label>
+  <input type="range" id="scrub" min="0" max="720" step="1" value="0">
+  <label>CAMERA</label>
+  <div class="row" id="vwbtns"></div>
+  <label>EXPLODED VIEW <b id="exv">0%</b></label>
+  <input type="range" id="explode" min="0" max="100" value="0">
+  <label>VISIBILITY</label>
+  <div class="row" id="toggles"></div>
+  <label>CYLINDER INSPECTION</label>
+  <div class="row" id="cybtns"></div>
+  <div id="cyinfo">select cylinder 1&ndash;8</div>
+</div>
+
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+"three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+/* ============================================================
+   CONSTANTS — SHARED MECHANICAL STATE
+   Crank axis = Z. Up = Y. Bank L axis at 135 deg in XY, bank R at 45 deg.
+   Cross-plane pins: 0,90,270,180 (mod 360). Firing order 1-8-4-3-6-5-7-2.
+   Cycle phase psi in [0,720): 0-180 intake, 180-360 compression,
+   360-540 power, 540-720 exhaust. Fire at psi=360 (crank = fireAngle).
+============================================================ */
+const DEG = Math.PI/180;
+const R_CRANK = 0.55, ROD_L = 2.2;               // crank radius, rod length
+const CAM_Y = 2.55;                              // camshaft height
+const LIFT = 0.14;                               // max valve lift
+const PIN_Z = [-3,-1,1,3];                       // rod journal z
+const MAIN_Z = [-4.1,-2,0,2,4.1];                // main journal z
+const PIN_PHASE = [0,90,270,180];                // cross-plane
+const FIRE = [0,630,270,180,450,360,540,90];     // cyl 1..8 fire crank angle
+const U = [ new THREE.Vector3(-Math.SQRT1_2, Math.SQRT1_2,0),
+            new THREE.Vector3( Math.SQRT1_2, Math.SQRT1_2,0) ]; // bank axes L,R
+const QB = [ new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0,0,1), 45*DEG),
+             new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0,0,1),-45*DEG) ];
+const POUT = [ new THREE.Vector3(-Math.SQRT1_2,-Math.SQRT1_2,0),
+               new THREE.Vector3( Math.SQRT1_2,-Math.SQRT1_2,0) ]; // outboard perp
+const INB = [1,-1]; // local +x is inboard on bank L, outboard on bank R
+
+const CYL = [];
+for(let n=1;n<=8;n++){
+  const bank = (n%2===1)?0:1, pin = (n-1)>>1;
+  CYL.push({ n, bank, pin, phi:PIN_PHASE[pin], zP:PIN_Z[pin],
+             rodZ: PIN_Z[pin] + (bank===0?-0.14:0.14),
+             fire: FIRE[n-1], psi:0, prevPsi:0 });
+}
+const mod = (a,m)=>((a%m)+m)%m;
+const pistonS = th => { const s=Math.sin(th*DEG)*R_CRANK;
+  return R_CRANK*Math.cos(th*DEG) + Math.sqrt(ROD_L*ROD_L - s*s); };
+function liftCurve(psi,center,dur,max){
+  let d = mod(psi-center,720); if(d>360)d-=720;
+  const h=dur/2; if(Math.abs(d)>=h) return 0;
+  return max*0.5*(1+Math.cos(Math.PI*d/h));
+}
+const STROKES=["INTAKE","COMPRESSION","POWER","EXHAUST"];
+const strokeName = psi => STROKES[Math.min(3,(psi/180)|0)];
+
+/* ============================================================ RENDERER / SCENE */
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.setSize(innerWidth,innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.12;
+document.getElementById('app').appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0b0c0e);
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(),0.04).texture;
+
+const camera = new THREE.PerspectiveCamera(42,innerWidth/innerHeight,0.1,200);
+camera.position.set(8,5.5,9.5);
+const controls = new OrbitControls(camera,renderer.domElement);
+controls.target.set(0,1.1,0);
+controls.enableDamping = true; controls.dampingFactor = 0.08;
+controls.maxDistance = 40; controls.minDistance = 2.5;
+
+const key = new THREE.DirectionalLight(0xfff2e0,2.4);
+key.position.set(7,10,7); key.castShadow = true;
+key.shadow.mapSize.set(2048,2048);
+key.shadow.camera.left=-9; key.shadow.camera.right=9;
+key.shadow.camera.top=9; key.shadow.camera.bottom=-9;
+key.shadow.camera.far=40; key.shadow.bias=-0.0004;
+scene.add(key);
+const fill = new THREE.DirectionalLight(0xbfd0e6,0.55); fill.position.set(-8,4,-5); scene.add(fill);
+const rim  = new THREE.DirectionalLight(0xe8ecff,0.8);  rim.position.set(-3,6,-11); scene.add(rim);
+scene.add(new THREE.HemisphereLight(0x39404a,0x0c0d0f,0.5));
+
+const ground = new THREE.Mesh(new THREE.CircleGeometry(45,64),
+  new THREE.MeshStandardMaterial({color:0x0d0e10,roughness:0.95,metalness:0}));
+ground.rotation.x=-Math.PI/2; ground.position.y=-2.0; ground.receiveShadow=true; scene.add(ground);
+const shadowCatcher = new THREE.Mesh(new THREE.CircleGeometry(20,48),
+  new THREE.ShadowMaterial({opacity:0.4}));
+shadowCatcher.rotation.x=-Math.PI/2; shadowCatcher.position.y=-1.99; shadowCatcher.receiveShadow=true; scene.add(shadowCatcher);
+const grid = new THREE.GridHelper(44,44,0x24282e,0x171a1f);
+grid.position.y=-1.98; scene.add(grid);
+
+/* ============================================================ MATERIALS */
+const M = {
+  block:  new THREE.MeshStandardMaterial({color:0x3a3d42,metalness:0.85,roughness:0.6}),
+  ghost:  new THREE.MeshStandardMaterial({color:0x565b63,metalness:0.9,roughness:0.5,transparent:true,opacity:0.30,depthWrite:false,side:THREE.DoubleSide}),
+  ghostD: new THREE.MeshStandardMaterial({color:0x2c2f35,metalness:0.8,roughness:0.6,transparent:true,opacity:0.35,depthWrite:false,side:THREE.DoubleSide}),
+  liner:  new THREE.MeshStandardMaterial({color:0x9aa2ac,metalness:0.95,roughness:0.22,transparent:true,opacity:0.30,depthWrite:false,side:THREE.DoubleSide}),
+  piston: new THREE.MeshStandardMaterial({color:0xd9dde2,metalness:0.95,roughness:0.28}),
+  ring:   new THREE.MeshStandardMaterial({color:0x232529,metalness:0.9,roughness:0.4}),
+  rod:    new THREE.MeshStandardMaterial({color:0x8f959c,metalness:0.9,roughness:0.34}),
+  crank:  new THREE.MeshStandardMaterial({color:0x585c64,metalness:1.0,roughness:0.26}),
+  cam:    new THREE.MeshStandardMaterial({color:0xb9bdc4,metalness:1.0,roughness:0.2}),
+  valve:  new THREE.MeshStandardMaterial({color:0xc9cdd3,metalness:1.0,roughness:0.25}),
+  spring: new THREE.MeshStandardMaterial({color:0x2a2c30,metalness:0.85,roughness:0.45}),
+  alu:    new THREE.MeshStandardMaterial({color:0xc0c4c9,metalness:0.9,roughness:0.42}),
+  exhaust:new THREE.MeshStandardMaterial({color:0x71757b,metalness:0.95,roughness:0.5}),
+  cover:  new THREE.MeshStandardMaterial({color:0x6e1d1d,metalness:0.4,roughness:0.55,transparent:true,opacity:0.38,depthWrite:false,side:THREE.DoubleSide}),
+  dark:   new THREE.MeshStandardMaterial({color:0x1c1e22,metalness:0.7,roughness:0.5}),
+  belt:   new THREE.MeshStandardMaterial({color:0x191a1c,metalness:0.2,roughness:0.85}),
+  hi:     new THREE.MeshStandardMaterial({color:0xe2a33c,metalness:0.6,roughness:0.4,emissive:0x6b4210}),
+};
+
+/* ============================================================ HELPERS */
+const V3 = (x,y,z)=>new THREE.Vector3(x,y,z);
+function box(w,h,d,mat,x=0,y=0,z=0,parent=scene){
+  const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),mat);
+  m.position.set(x,y,z); parent.add(m); return m;
+}
+function cyl(r1,r2,h,mat,x=0,y=0,z=0,parent=scene,seg=20,axis='y'){
+  const m=new THREE.Mesh(new THREE.CylinderGeometry(r1,r2,h,seg),mat);
+  if(axis==='z') m.rotation.x=Math.PI/2;
+  if(axis==='x') m.rotation.z=Math.PI/2;
+  m.position.set(x,y,z); parent.add(m); return m;
+}
+function tube(points,r,mat,closed=false,seg=64){
+  const c=new THREE.CatmullRomCurve3(points,closed,'centripetal');
+  const m=new THREE.Mesh(new THREE.TubeGeometry(c,seg,r,10,closed),mat);
+  return m;
+}
+function canvasStripeTex(c1,c2,n=10){
+  const cv=document.createElement('canvas'); cv.width=128; cv.height=16;
+  const g=cv.getContext('2d'); g.fillStyle=c1; g.fillRect(0,0,128,16);
+  g.fillStyle=c2; for(let i=0;i<n;i++) g.fillRect(i*(128/n),0,128/n*0.45,16);
+  const t=new THREE.CanvasTexture(cv); t.wrapS=THREE.RepeatWrapping; t.repeat.set(1,1); return t;
+}
+/* belt / chain path around two sprockets (external tangents) */
+function beltPoints(c1,r1,c2,r2,z,seg=26){
+  const dx=c2.x-c1.x, dy=c2.y-c1.y, d=Math.hypot(dx,dy);
+  const phi=Math.atan2(dy,dx);
+  const a=Math.acos(THREE.MathUtils.clamp((r2-r1)/d,-1,1));
+  const pts=[]; const P=(c,r,t)=>V3(c.x+r*Math.cos(t),c.y+r*Math.sin(t),z);
+  for(let i=0;i<=seg;i++) pts.push(P(c2,r2,phi+a-(2*a)*i/seg));           // wrap driven
+  for(let i=0;i<=seg;i++) pts.push(P(c1,r1,phi-a-(2*Math.PI-2*a)*i/seg)); // wrap driver
+  return pts;
+}
+function sprocket(radius,teeth,thick,mat,parent){
+  const g=new THREE.Group(); parent.add(g);
+  cyl(radius*0.72,radius*0.72,thick,mat,0,0,0,g,28,'z');
+  const tg=new THREE.BoxGeometry(radius*0.34,0.075,thick*0.9);
+  const inst=new THREE.InstancedMesh(tg,mat,teeth); const d=new THREE.Object3D();
+  for(let i=0;i<teeth;i++){ const t=i/teeth*Math.PI*2;
+    d.position.set(Math.cos(t)*(radius+0.02),Math.sin(t)*(radius+0.02),0);
+    d.rotation.z=t; d.updateMatrix(); inst.setMatrixAt(i,d.matrix); }
+  g.add(inst); return g;
+}
+
+/* ============================================================ ENGINE ROOT & GROUPS */
+const engineRoot = new THREE.Group(); scene.add(engineRoot);
+const G = {
+  crank:  new THREE.Group(),
+  cam:    new THREE.Group(),
+  fly:    new THREE.Group(),
+  timing: new THREE.Group(),
+  acc:    new THREE.Group(),
+  intake: new THREE.Group(),
+  block:  [new THREE.Group(),new THREE.Group()],
+  head:   [new THREE.Group(),new THREE.Group()],
+  cover:  [new THREE.Group(),new THREE.Group()],
+  exh:    [new THREE.Group(),new THREE.Group()],
+  pan:    new THREE.Group(),
+  caseG:  new THREE.Group(),
+};
+G.cam.position.set(0,CAM_Y,0);
+engineRoot.add(G.crank,G.cam,G.fly,G.timing,G.acc,G.intake,G.pan,G.caseG);
+for(const b of [0,1]){ G.block[b].quaternion.copy(QB[b]); G.head[b].quaternion.copy(QB[b]);
+  G.cover[b].quaternion.copy(QB[b]); G.exh[b].quaternion.copy(QB[b]);
+  engineRoot.add(G.block[b],G.head[b],G.cover[b],G.exh[b]); }
+
+/* ============================================================ CRANKSHAFT (cross-plane) */
+(function buildCrank(){
+  // main journals
+  for(const z of MAIN_Z) cyl(0.34,0.34,0.52,M.crank,0,0,z,G.crank,24,'z');
+  // throws
+  const cwShape=new THREE.Shape();
+  cwShape.absarc(0,0,1.12,195*DEG,345*DEG,false);
+  cwShape.absarc(0,0,0.32,345*DEG,195*DEG,true);
+  const cwGeo=new THREE.ExtrudeGeometry(cwShape,{depth:0.26,bevelEnabled:true,bevelSize:0.02,bevelThickness:0.02,bevelSegments:1});
+  const armGeo=new THREE.BoxGeometry(0.44,0.82,0.26);
+  const pinGeo=new THREE.CylinderGeometry(0.28,0.28,0.74,20);
+  for(let p=0;p<4;p++){
+    const t=new THREE.Group();
+    t.rotation.z=(135+PIN_PHASE[p]-90)*DEG; t.position.z=PIN_Z[p];
+    for(const s of [-0.33,0.33]){
+      const arm=new THREE.Mesh(armGeo,M.crank); arm.position.set(0,0.24,s); t.add(arm);
+      const cw=new THREE.Mesh(cwGeo,M.crank); cw.position.z=s-0.13; t.add(cw);
+    }
+    const pin=new THREE.Mesh(pinGeo,M.crank); pin.rotation.x=Math.PI/2; pin.position.set(0,R_CRANK,0); t.add(pin);
+    G.crank.add(t);
+  }
+  cyl(0.20,0.20,1.5,M.crank,0,0,5.0,G.crank,16,'z');      // nose
+  cyl(0.5,0.5,0.14,M.crank,0,0,4.9,G.crank,24,'z');       // rear flange
+  cyl(0.24,0.24,1.1,M.crank,0,0,-4.6,G.crank,16,'z');     // rear stub
+  // crank timing sprocket (rotates with crank — child)
+  sprocket(0.42,18,0.12,M.dark, G.crank).position.z=4.5;
+  // crank pulley / harmonic balancer with grooves
+  const pul=new THREE.Group(); pul.position.z=5.55; G.crank.add(pul);
+  cyl(0.78,0.78,0.10,M.dark,0,0,0,pul,32,'z');
+  cyl(0.70,0.70,0.06,M.crank,0,0,0.09,pul,32,'z');
+  cyl(0.70,0.70,0.06,M.crank,0,0,-0.07,pul,32,'z');
+  cyl(0.30,0.30,0.30,M.crank,0,0,0,pul,20,'z');
+})();
+
+/* ============================================================ FLYWHEEL */
+(function buildFlywheel(){
+  const sh=new THREE.Shape(); sh.absarc(0,0,1.48,0,Math.PI*2,false);
+  const hole=new THREE.Path(); hole.absarc(0,0,0.22,0,Math.PI*2,true); sh.holes.push(hole);
+  for(let i=0;i<8;i++){ const a=i/8*Math.PI*2, h=new THREE.Path();
+    h.absarc(Math.cos(a)*1.02,Math.sin(a)*1.02,0.17,0,Math.PI*2,true); sh.holes.push(h); }
+  const face=new THREE.Mesh(new THREE.ExtrudeGeometry(sh,{depth:0.26,bevelEnabled:true,bevelSize:0.03,bevelThickness:0.03,bevelSegments:1}),M.crank);
+  face.position.z=-0.13; G.fly.add(face);
+  cyl(0.46,0.46,0.34,M.crank,0,0,0.16,G.fly,24,'z');
+  const tooth=new THREE.BoxGeometry(0.09,0.12,0.2);
+  const inst=new THREE.InstancedMesh(tooth,M.dark,60); const d=new THREE.Object3D();
+  for(let i=0;i<60;i++){ const a=i/60*Math.PI*2;
+    d.position.set(Math.cos(a)*1.5,Math.sin(a)*1.5,0); d.rotation.z=a;
+    d.updateMatrix(); inst.setMatrixAt(i,d.matrix); }
+  G.fly.add(inst);
+  const bolt=new THREE.CylinderGeometry(0.05,0.05,0.12,8);
+  const bi=new THREE.InstancedMesh(bolt,M.dark,8);
+  for(let i=0;i<8;i++){ const a=i/8*Math.PI*2+0.2;
+    d.position.set(Math.cos(a)*0.62,Math.sin(a)*0.62,0.3); d.rotation.set(Math.PI/2,0,0);
+    d.updateMatrix(); bi.setMatrixAt(i,d.matrix); }
+  G.fly.add(bi);
+  G.fly.position.z=5.15;
+})();
+
+/* ============================================================ PISTON / ROD PROTOTYPES */
+const pistonProto=(function(){
+  const g=new THREE.Group();
+  cyl(0.53,0.53,0.26,M.piston,0,0.30,0,g,26);            // crown
+  cyl(0.51,0.51,0.10,M.dark,0,0.40,0,g,26);              // top land edge
+  cyl(0.53,0.50,0.52,M.piston,0,-0.10,0,g,26);           // skirt
+  for(const y of [0.30,0.35,0.40]){
+    const t=new THREE.Mesh(new THREE.TorusGeometry(0.525,0.016,8,26),M.ring);
+    t.rotation.x=Math.PI/2; t.position.y=y; g.add(t);
+  }
+  cyl(0.09,0.09,0.36,M.dark,0,0,0,g,12,'z');             // wrist pin
+  return g;
+})();
+const rodProto=(function(){
+  const g=new THREE.Group();
+  cyl(0.09,0.09,ROD_L-0.44,M.rod,0,0,0,g,12);            // beam
+  const web=new THREE.BoxGeometry(0.16,ROD_L-0.6,0.14);
+  const wm=new THREE.Mesh(web,M.rod); g.add(wm);
+  const be=new THREE.Mesh(new THREE.TorusGeometry(0.30,0.10,10,22),M.rod);
+  be.position.y=-ROD_L/2+0.06; g.add(be);                // big end
+  const se=new THREE.Mesh(new THREE.TorusGeometry(0.155,0.07,8,18),M.rod);
+  se.position.y=ROD_L/2-0.06; g.add(se);                 // small end
+  return g;
+})();
+
+/* ============================================================ CAMSHAFT */
+const lobeGeo=(function(){
+  const pts=[]; for(let i=0;i<=40;i++){ const a=i/40*Math.PI*2;
+    const r=0.26+0.18*Math.pow(Math.max(0,Math.cos(a)),3);
+    pts.push(new THREE.Vector2(Math.cos(a)*r,Math.sin(a)*r)); }
+  const sh=new THREE.Shape(pts);
+  return new THREE.ExtrudeGeometry(sh,{depth:0.15,bevelEnabled:false});
+})();
+const camLobes=[];
+(function buildCam(){
+  cyl(0.13,0.13,8.3,M.cam,0,0,0.35,G.cam,14,'z');
+  for(const c of CYL){
+    for(const v of [0,1]){ // 0 intake, 1 exhaust
+      const lobe=new THREE.Mesh(lobeGeo,M.cam);
+      lobe.position.z=c.zP+(v===0?0.34:-0.34)-0.075;
+      const cStar = c.fire + (v===0?-270:270);           // crank angle of max lift
+      lobe.rotation.z=(-90 - cStar/2)*DEG;               // nose meets lifter at max lift
+      G.cam.add(lobe); camLobes.push(lobe);
+    }
+  }
+  sprocket(0.84,36,0.12,M.dark,G.cam).position.z=4.5;    // 2x crank sprocket -> 2:1
+  for(const z of [-3,0,3]){                              // bearing pedestals
+    box(0.34,0.95,0.22,M.block,0,1.75,z,G.cam.parent===scene?engineRoot:engineRoot);
+  }
+  for(const z of [-3,0,3]) cyl(0.20,0.20,0.18,M.dark,0,CAM_Y,z,engineRoot,14,'z');
+})();
+
+/* ============================================================ CYLINDER PARTS (per cylinder) */
+const parts=[]; // per cylinder runtime refs
+for(const c of CYL){
+  const b=c.bank, z=c.rodZ, i=INB[b];
+  const P={c};
+  // piston + rod
+  P.piston=pistonProto.clone(); P.piston.quaternion.copy(QB[b]); engineRoot.add(P.piston);
+  P.rod=rodProto.clone(); engineRoot.add(P.rod);
+  // liner (in static bank block group)
+  const ln=cyl(0.62,0.62,1.94,M.liner,0,2.26,z,G.block[b],26);
+  P.liner=ln;
+  // deck ring at top of liner
+  const dr=new THREE.Mesh(new THREE.TorusGeometry(0.63,0.03,8,26),M.block);
+  dr.position.set(0,3.21,z); G.block[b].add(dr);
+  // combustion flash (static bank group)
+  P.flash=new THREE.Mesh(new THREE.SphereGeometry(0.34,12,10),
+    new THREE.MeshBasicMaterial({color:0xffb050,transparent:true,opacity:0,blending:THREE.AdditiveBlending,depthWrite:false}));
+  P.flash.position.set(0,3.0,z); P.flash.scale.set(1,1.5,1); P.flash.renderOrder=5; G.block[b].add(P.flash);
+  // ---- head-mounted: valves, springs, retainers, rockers, studs ----
+  function makeValve(vInt){
+    const vg=new THREE.Group();
+    const r=vInt?0.24:0.21;
+    cyl(r,r*0.8,0.06,M.valve,0,0,0,vg,18);               // head
+    cyl(0.035,0.035,1.10,M.valve,0,0.58,0,vg,8);         // stem
+    cyl(0.085,0.085,0.06,M.dark,0,1.08,0,vg,10);         // retainer
+    const x = vInt? i*0.30 : -i*0.35;
+    vg.position.set(x,3.26,z); G.head[b].add(vg);
+    // spring (helix), anchored at head deck, compresses on open
+    const hp=[]; for(let k=0;k<=72;k++){ const t=k/72;
+      hp.push(V3(Math.cos(t*Math.PI*12)*0.105, t*0.62, Math.sin(t*Math.PI*12)*0.105)); }
+    const sp=tube(hp,0.02,M.spring,false,140);
+    sp.position.set(x,3.72,z); G.head[b].add(sp);
+    return {vg,sp,x};
+  }
+  P.vInt=makeValve(true); P.vExh=makeValve(false);
+  function makeRocker(vInt){
+    const grp=new THREE.Group();
+    const px = vInt? i*0.60 : -i*0.08;
+    grp.position.set(px,4.42,z); grp.scale.x=i;          // mirror for bank R
+    const aArm=new THREE.Mesh(new THREE.BoxGeometry(vInt?0.34:0.30,0.07,0.16),M.rod);
+    aArm.position.x=vInt?-0.15:-0.13; grp.add(aArm);
+    const bArm=new THREE.Mesh(new THREE.BoxGeometry(0.30,0.06,0.13),M.rod);
+    bArm.position.x=0.13; grp.add(bArm);
+    const trun=new THREE.Mesh(new THREE.CylinderGeometry(0.06,0.06,0.14,10),M.rod);
+    trun.rotation.x=Math.PI/2; grp.add(trun);
+    G.head[b].add(grp);
+    cyl(0.07,0.07,0.3,M.dark,px,4.42,z,G.head[b],10,'z');// stud
+    return {grp,px};
+  }
+  P.rInt=makeRocker(true); P.rExh=makeRocker(false);
+  // lifter + pushrod (world-space, recomputed every frame)
+  P.lifter=[]; P.pushrod=[];
+  for(const v of [0,1]){
+    const lf=cyl(0.115,0.115,0.30,M.dark,0,0,c.zP+(v===0?0.34:-0.34),engineRoot,12);
+    lf.quaternion.copy(QB[b]); P.lifter.push(lf);
+    const pr=cyl(0.042,0.042,1,M.rod,0,0,0,engineRoot,8);
+    P.pushrod.push(pr);
+  }
+  P.flashT=0; P.prevPsi=0;
+  parts.push(P);
+}
+
+/* ============================================================ VALVE TRAIN geometry done above; INTAKE MANIFOLD */
+(function buildIntake(){
+  box(2.2,0.95,6.8,M.alu,0,3.82,0,G.intake);
+  const dome=cyl(1.1,1.1,6.8,M.alu,0,4.30,0,G.intake,26); dome.scale.y=0.55; dome.scale.z=1;
+  dome.rotation.x=Math.PI/2;
+  cyl(0.42,0.42,0.5,M.alu,0,3.85,3.75,G.intake,22,'z');  // throttle body
+  cyl(0.46,0.46,0.08,M.dark,0,3.85,4.02,G.intake,22,'z');
+  cyl(0.30,0.38,0.16,M.alu,0,3.85,4.10,G.intake,22,'z'); // air horn
+  for(const c of CYL){
+    const b=c.bank, i=INB[b], z=c.rodZ;
+    const port=V3(0,0,0).copy(U[b]).multiplyScalar(0);   // intake port world:
+    const pl=new THREE.Vector3(i*0.95,3.35,z).applyQuaternion(QB[b]);
+    const side=V3((b===0?-1:1)*1.05,3.55,z);
+    const run=tube([side,V3(side.x*1.35,3.35,z),V3(side.x*1.5+pl.x*0.4,3.15,z),pl],0.145,M.alu);
+    G.intake.add(run);
+    const fl=box(0.1,0.5,0.42,M.alu,0,0,0,G.intake);
+    fl.position.copy(pl).addScaledVector(U[b],-0.03); fl.quaternion.copy(QB[b]);
+  }
+  // distributor (rear valley)
+  cyl(0.20,0.20,0.55,M.dark,0,3.15,-3.95,G.intake,14);
+  cyl(0.26,0.22,0.22,M.alu,0,3.5,-3.95,G.intake,14);
+  for(let k=0;k<6;k++){ const a=k/6*Math.PI*2;
+    cyl(0.05,0.05,0.14,M.alu,Math.cos(a)*0.17,3.65,-3.95+Math.sin(a)*0.17,G.intake,8); }
+})();
+
+/* ============================================================ EXHAUST HEADERS */
+(function buildExhaust(){
+  for(const b of [0,1]){
+    const out=POUT[b], i=INB[b];
+    const colPos=out.clone().multiplyScalar(2.15).add(V3(0,-0.55,0));
+    for(const c of CYL.filter(q=>q.bank===b)){
+      const z=c.rodZ;
+      const port=V3(-i*0.95,3.3,z).applyQuaternion(QB[b]);
+      const p1=port.clone().addScaledVector(out,0.42).add(V3(0,0.08,0));
+      const p2=out.clone().multiplyScalar(1.25).add(V3(0,-0.55,z));
+      G.exh[b].add(tube([port,p1,p2,V3(colPos.x,colPos.y,z)],0.135,M.exhaust));
+      const fl=box(0.1,0.44,0.4,M.dark,0,0,0,G.exh[b]);
+      fl.position.copy(port).addScaledVector(out,0.02); fl.quaternion.copy(QB[b]);
+    }
+    const col=tube([V3(colPos.x,colPos.y,-3.7),V3(colPos.x,colPos.y,0),V3(colPos.x,colPos.y,3.8)],0.21,M.exhaust);
+    G.exh[b].add(col);
+    const dp=tube([V3(colPos.x,colPos.y,3.8),V3(colPos.x*1.05,colPos.y-0.35,4.5),
+                   V3(out.x*2.0,-1.9,5.3),V3(out.x*1.9,-2.0,6.2)],0.21,M.exhaust);
+    G.exh[b].add(dp);
+  }
+})();
+
+/* ============================================================ BLOCK / CRANKCASE / HEADS / COVERS */
+(function buildBlock(){
+  for(const b of [0,1]){
+    const g=G.block[b];
+    box(0.18,2.2,8.9, M.ghost, 0.95,2.1,0.1,g);          // outer wall
+    box(0.18,2.2,8.9, M.ghost,-0.95,2.1,0.1,g);          // inner wall
+    box(1.9,0.09,8.9, M.ghost, 0,3.185,0.1,g);           // deck
+    box(1.9,2.3,0.12,M.ghost, 0,2.0, 4.55,g);            // front wall
+    box(1.9,2.3,0.12,M.ghost, 0,2.0,-4.35,g);            // rear wall
+    // head (ghost) + ports
+    const h=G.head[b];
+    box(1.9,1.22,8.9,M.ghost,0,3.76,0.1,h);
+    box(1.9,0.06,8.9,M.ghostD,0,3.19,0.1,h);
+    // valve cover (ghost red) + ribs
+    const cv=G.cover[b];
+    const i=INB[b];
+    box(1.5,0.5,8.8,M.cover,i*0.2,4.62,0.1,cv);
+    box(1.56,0.05,8.8,M.cover,i*0.2,4.88,0.1,cv);
+  }
+  // crankcase skirts + bulkheads + main caps + bolts
+  box(0.16,1.9,9.0,M.ghost, 1.45,-0.35,0.15,G.caseG);
+  box(0.16,1.9,9.0,M.ghost,-1.45,-0.35,0.15,G.caseG);
+  box(3.0,1.9,0.14,M.ghost,0,-0.35,4.55,G.caseG);
+  box(3.0,1.9,0.14,M.ghost,0,-0.35,-4.25,G.caseG);
+  const capGeo=new THREE.BoxGeometry(1.0,0.42,0.3);
+  const boltGeo=new THREE.CylinderGeometry(0.05,0.05,0.55,8);
+  const instB=new THREE.InstancedMesh(boltGeo,M.dark,10);
+  const d=new THREE.Object3D();
+  MAIN_Z.forEach((z,k)=>{
+    const cap=new THREE.Mesh(capGeo,M.block); cap.position.set(0,-0.5,z); G.caseG.add(cap);
+    cyl(0.42,0.42,0.3,M.block,0,-0.28,z,G.caseG,20,'z');
+    for(const s of [-0.38,0.38]){
+      d.position.set(s,-0.45,z); d.rotation.set(0,0,0); d.updateMatrix();
+      instB.setMatrixAt(k*2+(s>0?1:0),d.matrix);
+    }
+  });
+  G.caseG.add(instB);
+  // oil pan (ghost)
+  box(3.0,0.6,9.0,M.ghostD,0,-1.45,0.1,G.pan);
+  box(3.1,0.08,9.1,M.block,0,-1.12,0.1,G.pan);
+})();
+
+/* ============================================================ TIMING CHAIN + ACCESSORY BELT */
+const chainTex=canvasStripeTex('#15161a','#9aa0a8',14); chainTex.repeat.set(46,1);
+const beltTex =canvasStripeTex('#141517','#3a3d42',22); beltTex.repeat.set(30,1);
+let chainMesh,beltMesh;
+(function buildTiming(){
+  const pts=beltPoints({x:0,y:0},0.48,{x:0,y:CAM_Y},0.90,4.5);
+  chainMesh=tube(pts,0.045,new THREE.MeshStandardMaterial({color:0x8a8f96,metalness:1,roughness:0.35,map:chainTex}),true,220);
+  chainMesh.renderOrder=3; G.timing.add(chainMesh);
+  // chain guide shoe
+  const gd=box(0.1,1.4,0.16,M.dark,0.62,1.35,4.5,G.timing); gd.rotation.z=-0.3;
+  // accessory belt: crank pulley -> alternator
+  const bpts=beltPoints({x:0,y:0},0.80,{x:1.55,y:2.35},0.44,5.62);
+  beltMesh=tube(bpts,0.05,new THREE.MeshStandardMaterial({color:0x1a1b1d,roughness:0.9,map:beltTex}),true,200);
+  beltMesh.renderOrder=3; G.acc.add(beltMesh);
+  // alternator
+  cyl(0.34,0.34,0.6,M.alu,1.55,2.35,5.2,G.acc,20,'z');
+  cyl(0.36,0.36,0.1,M.dark,1.55,2.35,4.86,G.acc,20,'z');
+  const alt=new THREE.Group(); alt.position.set(1.55,2.35,5.62); G.acc.add(alt);
+  cyl(0.44,0.44,0.12,M.dark,0,0,0,alt,22,'z');
+  cyl(0.20,0.20,0.3,M.alu,0,0,0,alt,14,'z');
+  // tensioner idler on lower run
+  cyl(0.22,0.22,0.14,M.alu,-0.85,1.05,5.62,G.acc,18,'z');
+  box(0.1,0.9,0.12,M.dark,-0.95,0.6,5.62,G.acc);
+})();
+
+/* ============================================================ COMBUSTION PARTICLES */
+const PN=260;
+const pGeo=new THREE.BufferGeometry();
+const pPos=new Float32Array(PN*3), pCol=new Float32Array(PN*3);
+pGeo.setAttribute('position',new THREE.BufferAttribute(pPos,3));
+pGeo.setAttribute('color',new THREE.BufferAttribute(pCol,3));
+const pVel=new Float32Array(PN*3), pLife=new Float32Array(PN);
+pPos.fill(-999);
+const points=new THREE.Points(pGeo,new THREE.PointsMaterial({size:0.1,vertexColors:true,
+  transparent:true,blending:THREE.AdditiveBlending,depthWrite:false}));
+points.renderOrder=6; scene.add(points);
+let pCursor=0;
+function spawnBurst(pos,dir){
+  for(let k=0;k<26;k++){
+    const i=pCursor; pCursor=(pCursor+1)%PN;
+    pPos[i*3]=pos.x; pPos[i*3+1]=pos.y; pPos[i*3+2]=pos.z;
+    pVel[i*3]  =dir.x*-2.2+(Math.random()-0.5)*1.6;
+    pVel[i*3+1]=dir.y*-2.2+(Math.random()-0.5)*1.6;
+    pVel[i*3+2]=(Math.random()-0.5)*1.2;
+    pLife[i]=1;
+  }
+}
+function updateParticles(dt){
+  for(let i=0;i<PN;i++){
+    if(pLife[i]<=0) continue;
+    pLife[i]-=dt*2.6;
+    if(pLife[i]<=0){ pPos[i*3+1]=-999; pCol[i*3]=pCol[i*3+1]=pCol[i*3+2]=0; continue; }
+    pPos[i*3]+=pVel[i*3]*dt; pPos[i*3+1]+=pVel[i*3+1]*dt; pPos[i*3+2]+=pVel[i*3+2]*dt;
+    const f=pLife[i]*pLife[i];
+    pCol[i*3]=1.0*f; pCol[i*3+1]=0.55*f; pCol[i*3+2]=0.15*f;
+  }
+  pGeo.attributes.position.needsUpdate=true;
+  pGeo.attributes.color.needsUpdate=true;
+}
+const fireLight=new THREE.PointLight(0xff8a30,0,7,2); scene.add(fireLight);
+
+/* ============================================================ INSPECTION */
+let inspected=-1;
+function setInspect(n){
+  if(inspected>=0){ const P=parts[inspected];
+    for(const grp of [P.piston,P.rod]) grp.traverse(o=>{ if(o.isMesh) o.material=o.userData.m0||o.material; });
+    P.liner.material=M.liner;
+    parts[inspected].piston.traverse(o=>{if(o.isMesh&&!o.userData.m0)o.userData.m0=o.material;});
+  }
+  inspected=(n===inspected)?-1:n;
+  document.querySelectorAll('#cybtns button').forEach((b,k)=>b.classList.toggle('on',k===inspected));
+  if(inspected>=0){
+    const P=parts[inspected];
+    P.piston.traverse(o=>{if(o.isMesh){o.userData.m0=o.userData.m0||o.material;o.material=M.hi;}});
+    P.rod.traverse(o=>{if(o.isMesh){o.userData.m0=o.userData.m0||o.material;o.material=M.hi;}});
+    P.liner.material=M.hi;
+  } else cyinfo.textContent='select cylinder 1\u20138';
+}
+
+/* ============================================================ MASTER UPDATE — everything derives from crank angle */
+const _v1=new THREE.Vector3(), _v2=new THREE.Vector3(), _v3=new THREE.Vector3();
+const _q=new THREE.Quaternion(), UP=new THREE.Vector3(0,1,0);
+let prevCrank=0, explodeE=0;
+const flashBase=[V3(0,0,0),V3(0,0,0)];
+
+function updateEngine(theta,dt){
+  // --- crank, cam (exact 2:1), flywheel ---
+  G.crank.rotation.z=theta*DEG;
+  G.cam.rotation.z=theta*0.5*DEG;
+  G.fly.rotation.z=theta*DEG;
+  G.acc.children.forEach(()=>{}); // alternator pulley below
+  altPulley.rotation.z=-theta*2.4*DEG;
+
+  const dth=mod(theta-prevCrank,720);
+  // chain / belt texture scroll (linear speed = omega * sprocket radius)
+  chainTex.offset.x-=dth*DEG*0.42/0.16;
+  beltTex.offset.x -=dth*DEG*0.80/0.22;
+  prevCrank=theta;
+
+  let bestI=-1,bestF=0;
+  for(let k=0;k<8;k++){
+    const P=parts[k], c=P.c, b=c.bank, i=INB[b];
+    const th=theta+c.phi+(b===1?90:0);                    // bank-effective crank angle
+    const s=pistonS(th);                                  // slider-crank
+    // piston
+    P.piston.position.copy(U[b]).multiplyScalar(s); P.piston.position.z=c.rodZ;
+    // crank pin (world) — throw angle 135+theta+phi
+    const pa=(135+theta+c.phi)*DEG;
+    _v1.set(R_CRANK*Math.cos(pa),R_CRANK*Math.sin(pa),c.zP);       // pin center
+    _v2.copy(U[b]).multiplyScalar(s); _v2.z=c.rodZ;                // wrist pin
+    // rod: midpoint + orientation + constant length
+    _v3.addVectors(_v1,_v2).multiplyScalar(0.5);
+    P.rod.position.copy(_v3);
+    _v3.subVectors(_v2,_v1);
+    const len=Math.max(1e-6,_v3.length());
+    _q.setFromUnitVectors(UP,_v3.divideScalar(len));
+    P.rod.quaternion.copy(_q);
+    // cycle phase (720 deg)
+    const psi=mod(theta-c.fire+360,720); c.psi=psi;
+    // valve lift from psi
+    const lI=liftCurve(psi,90,240,LIFT), lE=liftCurve(psi,630,250,LIFT);
+    P.vInt.vg.position.y=3.26-lI; P.vInt.sp.scale.y=Math.max(0.05,(0.62-lI)/0.62);
+    P.vExh.vg.position.y=3.26-lE; P.vExh.sp.scale.y=Math.max(0.05,(0.62-lE)/0.62);
+    // rockers (pivot between pushrod and valve tip)
+    P.rInt.grp.rotation.z= i*lI/0.30;
+    P.rExh.grp.rotation.z= i*lE/0.27;
+    // lifters ride the cam; pushrods span lifter -> rocker end (always connected)
+    for(const v of [0,1]){
+      const lift=v===0?lI:lE, R=v===0?P.rInt:P.rExh, al=v===0?i*lI/0.30:i*lE/0.27;
+      const zL=c.zP+(v===0?0.34:-0.34);
+      P.lifter[v].position.set(0,CAM_Y+0.30,zL).addScaledVector(U[b],lift);
+      // rocker pushrod end (bank-local, rotated about pivot)
+      const rel=(v===0? i*0.25 : i*0.32);
+      const ex=R.px+rel*Math.cos(al), ey=4.42+rel*Math.sin(al);
+      _v2.set(ex,ey,c.rodZ).applyQuaternion(QB[b]);              // top (world)
+      _v1.copy(P.lifter[v].position).addScaledVector(U[b],0.17); // bottom (world)
+      _v3.subVectors(_v2,_v1);
+      const pl=Math.max(1e-6,_v3.length());
+      P.pushrod[v].position.addVectors(_v1,_v2).multiplyScalar(0.5);
+      _q.setFromUnitVectors(UP,_v3.divideScalar(pl));
+      P.pushrod[v].quaternion.copy(_q);
+      P.pushrod[v].scale.set(1,pl,1);
+    }
+    // combustion: deterministic from psi (fires at psi=360)
+    let f=0; if(psi>360&&psi<430){ f=1-(psi-360)/70; f=f*f; }
+    P.flash.material.opacity=f*0.95;
+    P.flash.scale.set(1+f*0.6,1.5+f*1.6,1+f*0.6);
+    if(f>bestF){bestF=f;bestI=k;}
+    // fire event -> particle burst
+    const prev=P.prevPsi; P.prevPsi=psi;
+    const wrapped=(prev-psi)>360, fwd=psi>prev;
+    let fired=false;
+    if(fwd) fired=(prev<360&&psi>=360);
+    else if(wrapped) fired=(prev<360||psi>=360);
+    if(fired){
+      flashBase[k].set(0,3.0,0).applyQuaternion(QB[b]); flashBase[k].z=c.rodZ;
+      spawnBurst(flashBase[k],U[b]);
+    }
+  }
+  if(bestI>=0&&bestF>0){
+    fireLight.position.copy(flashBase[bestI]).addScaledVector(U[parts[bestI].c.bank],0.4);
+    fireLight.intensity=bestF*26;
+  } else fireLight.intensity=0;
+  updateParticles(dt);
+
+  // --- explode offsets ---
+  const e=explodeE;
+  for(const b of [0,1]){
+    G.head[b].position.copy(U[b]).multiplyScalar(e*2.2);
+    G.cover[b].position.copy(U[b]).multiplyScalar(e*3.4);
+    G.exh[b].position.copy(POUT[b]).multiplyScalar(e*2.6);
+  }
+  G.intake.position.set(0,e*2.8,0);
+  G.timing.position.set(0,0,-e*2.6);
+  G.acc.position.set(0,0,e*3.8);
+  G.fly.position.z=5.15+e*2.6;
+  G.pan.position.set(0,-e*1.6,0);
+
+  // --- idle vibration ---
+  const vib=(rpm/8000)*(manual?0:1)*0.012;
+  engineRoot.position.x=vib*Math.sin(theta*2*DEG*7);
+  engineRoot.position.y=vib*0.6*Math.sin(theta*DEG*13);
+
+  // --- HUD readouts ---
+  crv.textContent=Math.round(mod(theta,720))+'\u00B0';
+  if(inspected>=0){
+    const c=parts[inspected].c;
+    cyinfo.textContent='CYL '+c.n+' \u00B7 '+strokeName(c.psi)+'\ncycle '+Math.round(c.psi)+
+      '\uB0 / 720\uB0  \u00B7  crank '+Math.round(mod(theta,720))+'\uB0\nfires at crank '+c.fire+'\uB0';
+  }
+}
+
+/* ============================================================ UI */
+const $=id=>document.getElementById(id);
+const cyinfo=$('cyinfo'), crv=$('crv');
+let rpm=700, manual=false, tScale=1;
+let altPulley; // defined after groups exist
+altPulley=(function(){ let g=null; G.acc.traverse(o=>{ if(o.isGroup&&Math.abs(o.position.x-1.55)<0.01&&Math.abs(o.position.z-5.62)<0.01) g=o; }); return g; })();
+
+const rpmBtns=[['STOP',0],['IDLE',700],['2000',2000],['4000',4000],['6000',6000],['8000',8000]];
+rpmBtns.forEach(([t,v])=>{
+  const b=document.createElement('button'); b.textContent=t;
+  if(v===700)b.classList.add('on');
+  b.onclick=()=>{ rpm=v; manual=false; $('rpm').value=v; $('rpmv').textContent=v+' RPM';
+    document.querySelectorAll('#rpbtns button').forEach(x=>x.classList.remove('on')); b.classList.add('on'); };
+  $('rpbtns').appendChild(b);
+});
+$('rpm').oninput=e=>{ rpm=+e.target.value; manual=false;
+  $('rpmv').textContent=rpm+' RPM';
+  document.querySelectorAll('#rpbtns button').forEach(x=>x.classList.remove('on')); };
+
+const tsBtns=[['1\u00D7',1],['0.25\u00D7',0.25],['0.05\u00D7',0.05]];
+tsBtns.forEach(([t,v],k)=>{
+  const b=document.createElement('button'); b.textContent=t; if(k===0)b.classList.add('on');
+  b.onclick=()=>{ tScale=v; $('tsv').innerHTML=t.replace('\u00D7','&times;');
+    document.querySelectorAll('#tsbtns button').forEach(x=>x.classList.remove('on')); b.classList.add('on'); };
+  $('tsbtns').appendChild(b);
+});
+
+$('scrub').oninput=e=>{ manual=true; updateEngine(+e.target.value,0); };
+
+const views={HERO:[8,5.5,9.5,[0,1.1,0]],FRONT:[0,2.2,13,[0,1.4,0]],SIDE:[13.5,2.4,0.5,[0,1.2,0]],
+             TOP:[0.01,15,2.5,[0,0.5,0]],INTERNAL:[2.4,3.6,7.2,[0,2.1,0]]};
+let camTween=null;
+Object.keys(views).forEach(k=>{
+  const b=document.createElement('button'); b.textContent=k;
+  b.onclick=()=>{ const [p,t]=views[k];
+    camTween={p0:camera.position.clone(),t0:controls.target.clone(),
+              p1:V3(...p),t1:V3(...t),s:0};
+  };
+  $('vwbtns').appendChild(b);
+});
+
+$('explode').oninput=e=>{ explodeE=+e.target.value/100; $('exv').textContent=e.target.value+'%'; };
+
+const toggles=[['block',()=>[G.block[0],G.block[1],G.caseG,G.pan]],
+ ['pistons',()=>parts.map(p=>p.piston)],
+ ['crank',()=>[G.crank,G.fly]],
+ ['rods',()=>parts.map(p=>p.rod)],
+ ['valve train',()=>{ const a=[]; parts.forEach(p=>{a.push(p.vInt.vg,p.vExh.vg,p.vInt.sp,p.vExh.sp,
+   p.rInt.grp,p.rExh.grp,p.lifter[0],p.lifter[1],p.pushrod[0],p.pushrod[1]);}); return a; }],
+ ['intake',()=>[G.intake]],
+ ['exhaust',()=>[G.exh[0],G.exh[1]]],
+ ['timing',()=>[G.timing,G.acc]]];
+toggles.forEach(([t,fn],k)=>{
+  const lb=document.createElement('label');
+  const cb=document.createElement('input'); cb.type='checkbox'; cb.checked=true;
+  cb.onchange=()=>fn().forEach(o=>o.visible=cb.checked);
+  lb.appendChild(cb); lb.appendChild(document.createTextNode(t));
+  $('toggles').appendChild(lb);
+});
+for(let n=1;n<=8;n++){
+  const b=document.createElement('button'); b.textContent=n;
+  b.onclick=()=>setInspect(n-1);
+  $('cybtns').appendChild(b);
+}
+$('hudhdr').onclick=()=>$('hud').classList.toggle('min');
+
+addEventListener('resize',()=>{
+  camera.aspect=innerWidth/innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth,innerHeight);
+});
+
+/* ============================================================ MAIN LOOP — delta-time driven */
+let last=performance.now();
+updateEngine(0,0);
+function loop(t){
+  requestAnimationFrame(loop);
+  const dt=Math.min((t-last)/1000,0.05); last=t;
+  if(!manual){
+    const next=(crankA + rpm/60*360*tScale*dt)%720;  // deg/s = RPM*6
+    crankA=next;
+    $('scrub').value=Math.round(crankA);
+  }
+  if(camTween){
+    camTween.s=Math.min(1,camTween.s+dt*1.8);
+    const e=1-Math.pow(1-camTween.s,3);
+    camera.position.lerpVectors(camTween.p0,camTween.p1,e);
+    controls.target.lerpVectors(camTween.t0,camTween.t1,e);
+    if(camTween.s>=1)camTween=null;
+  }
+  updateEngine(crankA,dt);
+  controls.update();
+  renderer.render(scene,camera);
+}
+let crankA=0;
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
