@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>3D Fluid Simulation Benchmark — Water in a Glass Tank</title>
+<style>
+  html,body{ margin:0; height:100%; overflow:hidden; background:#111; font-family: system-ui, sans-serif; color:#eee; }
+  #scene{ position:fixed; inset:0; }
+  canvas{ display:block; }
+  #loading{ position:fixed; inset:0; background:#0a0a0c; display:flex; align-items:center; justify-content:center; font-size:1.2em; z-index:50; }
+  #ui{ position:fixed; top:10px; left:10px; width:300px; background:rgba(20,24,32,.82); border:1px solid #2c3450; border-radius:10px; padding:10px 12px; font-size:.78em; backdrop-filter:blur(4px); user-select:none; max-height:calc(100% - 30px); overflow:auto; scrollbar-width:none; }
+  #ui::-webkit-scrollbar{ display:none; }
+  #ui h1{ font-size:.95em; margin:0 0 6px; letter-spacing:.08em; color:#9fc3ff; }
+  .row{ display:flex; justify-content:space-between; align-items:center; margin:3px 0; }
+  .row label{ flex:1; }
+  input[type=range]{ width:110px; }
+  select{ background:#101418; color:#eee; border:1px solid #3a4460; border-radius:4px; padding:2px 4px; }
+  button{ background:#1c56a8; color:#fff; border:0; border-radius:5px; padding:4px 9px; margin:2px 3px 2px 0; cursor:pointer; }
+  button:hover{ background:#2a6fd0; }
+  #stats{ position:fixed; right:10px; top:10px; background:rgba(20,24,32,.82); border:1px solid #2c3450; border-radius:8px; padding:8px 10px; font-size:.72em; line-height:1.5; }
+  #hidestats{ position:fixed; right:10px; top:10px; }
+  #hideui{ position:fixed; left:10px; bottom:10px; background:rgba(20,24,32,.82); border:1px solid #2c3450; border-radius:8px; padding:4px 9px; font-size:.72em; cursor:pointer; }
+  #note{ position:fixed; bottom:10px; right:10px; background:rgba(20,24,32,.82); border:1px solid #2c3450; border-radius:8px; padding:5px 9px; font-size:.68em; color:#ffb37a; display:none; }
+</style>
+</head>
+<body>
+<div id="scene"></div>
+<div id="loading">Initializing GPU fluid simulation…</div>
+<div id="ui">
+  <h1>WATER TANK — GPU SPH</h1>
+  <div class="row"><label>Scenario</label><select id="scenario">
+    <option value="dam">1 DAM BREAK</option><option value="double">2 DOUBLE DAM</option>
+    <option value="drop">3 DROP</option><option value="faucet">4 FAUCET</option><option value="wave">5 WAVE MACHINE</option></select></div>
+  <div class="row"><label>Particles</label><input type="range" id="np" min="4000" max="30000" step="1000" value="20000"><span id="npv">20000</span></div>
+  <div class="row"><label>Viscosity</label><input type="range" id="vis" min="0" max="100" value="12"><span id="visv">0.12</span></div>
+  <div class="row"><label>Gravity</label><input type="range" id="grav" min="20" max="200" value="100"><span id="gravv">1.00x</span></div>
+  <div class="row"><label>Time step</label><input type="range" id="dt" min="1" max="60" value="12"><span id="dtv">0.0020 s</span></div>
+  <div class="row"><label>Tilt</label><input type="range" id="tilt" min="-30" max="30" value="0"><span id="tiltv">0°</span></div>
+  <div class="row">
+    <button id="reset">RESET</button><button id="pause">PAUSE</button><button id="step">STEP</button>
+  </div>
+  <div class="row"><label>Raw particles</label><input type="checkbox" id="rawp"></div>
+  <div class="row" style="margin-top:6px">
+    <button id="dropball">DROP BALL</button><button id="dropcrate">DROP CRATE</button><button id="dropduck">DROP DUCK</button>
+  </div>
+  <div style="font-size:.68em;color:#8ab;margin-top:6px">Click & drag inside the water to stir it. Arrow keys tilt the tank.</div>
+</div>
+<div id="stats">
+  fps <span id="sfps">0</span><br>sim ms <span id="sms">0</span><br>particles <span id="spn">0</span><br>density err <span id="serr">0.0%</span>
+</div>
+<div id="hideui">HIDE UI</div>
+<div id="note"></div>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+/* =========================================================
+   GLOBALS / SIM CONSTANTS
+========================================================= */
+const tankHalf = new THREE.Vector3(1.0, 0.75, 0.7);   // inner half extents (local y from -0.75..0.75? use 0..1.5) handled below
+const TY0 = -0.75, TY1 = 0.75; // local y range floor..top (center 0)
+const HX = tankHalf.x, HZ = tankHalf.z;
+const RHO0 = 1000.0;
+const PART_R = 0.045;
+
+let scene, camera, renderer, controls, composerStuff;
+let gpuPath = true;
+const glParams = { N: 20000, maxN: 40, vis:0.12, grav:1.0, dt:0.002, tiltDeg:0, paused:false, scenario:'dam', rawP:false };
+
+/* =========================================================
+   THREE SETUP
+========================================================= */
+function initScene(){
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x9fb8c8);
+  scene.fog = new THREE.Fog(0x9fb8c8, 12, 30);
+  camera = new THREE.PerspectiveCamera(55, innerWidth/innerHeight, 0.1, 100);
+  camera.position.set(4.6, 2.2, 5.2);
+  renderer = new THREE.WebGL2Renderer({ antialias:true });
+  renderer.setSize(innerWidth, innerHeight);
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  document.getElementById('scene').appendChild(renderer.domElement);
+  controls = new OrbitControls(camera, renderer.domElement);
+  controls.target.set(0, 0.2, 0);
+  controls.enableDamping = true;
+  controls.minDistance = 2; controls.maxDistance = 20;
+
+  const hemi = new THREE.HemisphereLight(0xcfe4ff, 0x3a4230, 0.7); scene.add(hemi);
+  const sun = new THREE.DirectionalLight(0xfff2dd, 1.1);
+  sun.position.set(5, 8, 4);
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(2048,2048);
+  sun.shadow.camera.left=-8; sun.shadow.camera.right=8; sun.shadow.camera.top=8; sun.shadow.camera.bottom=-8;
+  sun.shadow.camera.far=30;
+  scene.add(sun);
+
+  // room
+  const room = new THREE.Mesh(new THREE.BoxGeometry(40,10,40), new THREE.MeshStandardMaterial({color:0x6e7a86, roughness:1}));
+  room.position.y = -5.5; scene.add(room);
+  // table: lathe-ish cylinder top + legs
+  const tableTop = new THREE.Mesh(new THREE.CylinderGeometry(1.9,1.75,0.14,48), new THREE.MeshStandardMaterial({color:0x5a4230, roughness:0.9}));
+  tableTop.position.y = -0.75-0.07+0.02; tableTop.receiveShadow = true; scene.add(tableTop);
+  for(let i=0;i<4;i++){
+    const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.06,0.06,1.5,10), new THREE.MeshStandardMaterial({color:0x3a2a20, roughness:1}));
+    const a = i*Math.PI/2+0.4;
+    leg.position.set(Math.cos(a)*1.35, -0.75-0.07-0.75, Math.sin(a)*1.35);
+    scene.add(leg);
+  }
+}
+
+/* =========================================================
+   TANK (glass) — group that tilts
+========================================================= */
+let tankGroup, tankInv = new THREE.Matrix4(), tankMat = new THREE.Matrix4();
+function buildTank(){
+  tankGroup = new THREE.Group();
+  const glassMat = new THREE.MeshPhysicalMaterial({color:0xbfe3ff, transparent:true, opacity:0.25, roughness:0.05, metalness:0.1, transmission:0.6, thickness:0.5, side:THREE.DoubleSide});
+  const hx=HX+0.05, hz=HZ+0.05;
+  const wall = (w,hh,d,x,y,z,rx)=> {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w,hh,d), glassMat);
+    m.position.set(x,y,z); m.rotation.x = rx||0; m.castShadow=true; tankGroup.add(m);
+    const edges = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(w+0.001,hh+0.001,d+0.001)), new THREE.LineBasicMaterial({color:0x2a3a55}));
+    edges.position.copy(m.position); edges.rotation.copy(m.rotation); tankGroup.add(edges);
+  };
+  wall(hx*2, 0.06, 0.06, 0, TY0-0.03-0.06/2+0.0, hz);            // floor slab visual below? floor inside
+  // glass walls
+  const gw = new THREE.Mesh(new THREE.BoxGeometry(0.05, (TY1-TY0)+0.3, hz*2+0.1), glassMat);
+  gw.position.set(-hx-0.025, (TY0+TY1)/2, 0); tankGroup.add(gw);
+  const gw2 = gw.clone(); gw2.position.x = hx+0.025; tankGroup.add(gw2);
+  const gw3 = new THREE.Mesh(new THREE.BoxGeometry(hx*2+0.1, (TY1-TY0)+0.3, 0.05), glassMat);
+  gw3.position.set(0,(TY0+TY1)/2, hz+0.025); tankGroup.add(gw3);
+  const gw4 = gw3.clone(); gw4.position.z = -hz-0.025; tankGroup.add(gw4);
+  const floor = new THREE.Mesh(new THREE.BoxGeometry(hx*2+0.1,0.08,hz*2+0.1), new THREE.MeshStandardMaterial({color:0x8fa3b5, roughness:0.4}));
+  floor.position.y = TY0-0.04; floor.receiveShadow=true; tankGroup.add(floor);
+  // rim
+  const rim = new THREE.Mesh(new THREE.TorusGeometry(Math.min(hx,hz)*0.9, 0.03, 8, 40), new THREE.MeshStandardMaterial({color:0x9db8d0, roughness:0.3, metalness:0.5}));
+  rim.rotation.x = Math.PI/2; rim.position.y = TY1+0.1; tankGroup.add(rim);
+  scene.add(tankGroup);
+}
+
+/* =========================================================
+   GPU SPH STATE
+========================================================= */
+let texPosA, texPosB, texVelA, texVelB, texRho, texNei, texCnt, fboPos, fboVel, fboRho, fboReduce;
+let simW; // texture width for particle arrays (2D W x ceil(N/W))
+let positionsCPU = new Float32Array(0); // mirror for CPU fallback & spawn
+let velocitiesCPU = new Float32Array(0);
+let activeCount = 0;
+let waterLevel = 0.0;
+
+function particleTexSize(n){ const w = 512; return {w, h: Math.ceil(n/w)}; }
+
+function initSimTextures(){
+  const gl = renderer.getContext();
+  gpuPath = !!(gl.getExtension('EXT_color_buffer_float'));
+  document.getElementById('note').style.display = gpuPath ? 'none' : 'block';
+  document.getElementById('note').textContent = gpuPath ? '' : 'Float render targets unavailable — running CPU solver with fewer particles.';
+  if(!gpuPath){ glParams.N = Math.min(glParams.N, 8000); }
+  const n = glParams.N;
+  const {w,h} = particleTexSize(n);
+  simW = w;
+  const mk = (data)=> new THREE.DataTexture(data, w, h, THREE.RGBAFormat, THREE.FloatType);
+  texPosA = mk(new Float32Array(w*h*4).fill(0));
+  texVelA = mk(new Float32Array(w*h*4).fill(0));
+  texRho  = mk(new Float32Array(w*h*4).fill(RHO0));
+  texPosA.minFilter=texPosA.magFilter=THREE.NearestFilter; texPosA.type=THREE.FloatType;
+  texVelA.minFilter=texVelA.magFilter=THREE.NearestFilter;
+  texRho.minFilter=texRho.magFilter=THREE.NearestFilter;
+  texPosB = texPosA.clone(); texVelB = texVelA.clone(); texPosB.needsUpdate=true;
+  fboPos = new THREE.WebGLRenderTarget(w,h,{type:THREE.FloatType, format:THREE.RGBAFormat, minFilter:THREE.NearestFilter, magFilter:THREE.NearestFilter, depthBuffer:false});
+  fboVel = fboPos.clone(); fboRho = new THREE.WebGLRenderTarget(w,h,{type:THREE.FloatType,format:THREE.RGBAFormat,minFilter:THREE.NearestFilter,magFilter:THREE.NearestFilter,depthBuffer:false});
+  fboReduce = new THREE.WebGLRenderTarget(1,1,{type:THREE.FloatType,format:THREE.RGBAFormat,depthBuffer:false});
+  // neighbor textures R32UI
+  const nw = Math.min(4096, 1024);
+  const nh = Math.ceil((n*glParams.maxN)/nw);
+  texNei = new THREE.DataTexture(new Uint32Array(nw*nh).fill(0xffffffff), nw, nh, THREE.RedIntegerFormat, THREE.UnsignedIntType);
+  texNei.internalFormat = 'R32UI'; texNei.minFilter=texNei.magFilter=THREE.NearestFilter;
+  const ch = Math.ceil(n/nw2())||1;
+  function nw2(){return 1024;}
+  texCnt = new THREE.DataTexture(new Uint32Array(1024*ch).fill(0), 1024, ch, THREE.RedIntegerFormat, THREE.UnsignedIntType);
+  texCnt.internalFormat='R32UI'; texCnt.minFilter=texCnt.magFilter=THREE.NearestFilter;
+}
+
+/* quad / points draw helpers */
+let simScene = new THREE.Scene(), simCam = new THREE.OrthographicCamera(-1,1,1,-1,0,1);
+function drawPoints(mat, target, n){
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n*3).fill(0),3));
+  const mesh = new THREE.Points(geo, mat);
+  simScene.add(mesh);
+  renderer.setRenderTarget(target);
+  renderer.render(simScene, simCam);
+  renderer.setRenderTarget(null);
+  simScene.remove(mesh); mesh.geometry.dispose();
+}
+</script>
+</body>
+</html>
