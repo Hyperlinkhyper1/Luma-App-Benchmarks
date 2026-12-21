@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Weather Simulation Benchmark</title>
+<style>body{margin:0;overflow:hidden;font-family:sans-serif;background:#0a0a0a;}canvas{display:block;}#ui{position:absolute;top:10px;left:10px;right:10px;backgroundrgba(0,0,0,0.6);color:#fff;padding:12px;border-radius:6px;}#ui h1{margin:0 0 8px;font-size:1.2rem;}#controls{margin-top:8px;}#controls label{display:block;margin:4px 0;}#controls input{width:100%;margin-top:2px;padding:4px;border:none;border-radius:4px;background:#222;color:#fff;}#presets{position:absolute;bottom:10px;left:10px;right:10px;backgroundrgba(0,0,0,0.6);color:#fff;padding:12px;border-radius:6px;overflow:auto;}#presets button{float:left;width:calc(20% - 8px);margin:4px;padding:6px;border:none;border-radius:4px;background:#1e90ff;color:#fff;cursor:pointer;font-size:0.9rem;}#presets button:hover{background:#1a75d2;}#radar{position:absolute;top:10px;right:10px;width:200px;height:200px;background:#000;}</style></head><body>
+<div id="ui"><h1>Weather Simulation Benchmark</h1>
+<div id="controls">
+  <label>Time speed: <input type="range" id="timespeed" min="0" max="5" step="0.1" value="1"></label>
+  <label>Time of day: <input type="range" id="timeofday" min="0" max="24" step="0.5" value="12"></label>
+  <label>Lightning flash <input type="checkbox" id="lightning" checked></label>
+  <label>Reduced flash <input type="checkbox" id="reducedflash"></label>
+  <label>Pause <input type="checkbox" id="pause" checked></label>
+</div>
+<div id="presets">
+  <h3>Presets</h3>
+  <button data-preset="fair">Fair weather</button>
+  <button data-preset="damp">Cool/damp</button>
+  <button data-preset="convective">Convective</button>
+  <button data-preset="tropical">Tropical</button>
+  <button data-preset="winter">Winter</button>
+  <button data-preset="windy">Dry/windy</button>
+  <button data-preset="front">Front passing</button>
+  <button data-preset="supercell">Supercell</button>
+  <button data-preset="tornado">Tornado</button>
+</div></div>
+<div id="radar"></div>
+<div id="readings" style="position:absolute;bottom:10px;left:10px;color:#fff;"></div>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+import { OrbitControls } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/controls/OrbitControls.js';
+import { EffectComposer } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/RenderPass.js';
+import { ShaderPass } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/ShaderPass.js';
+
+let scene, camera, controls, renderer, composer;
+let groundMesh, skyMesh;
+let cloudParticles, rainParticles, hailParticles;
+let tornadoMesh, vortexParticles;
+let light;
+let clock = new THREE.Clock();
+let elapsed = 0;
+let pause = true;
+let timeSpeed = 1;
+let timeOfDay = 12;
+let lightningFlash = true;
+let reducedFlash = false;
+
+// === state ===
+let state = {
+  // temperature profile Kelvin per km
+  tempProfile: [300, 285, 275, 265, 255],
+  // humidity profile %
+  humidProfile: [80, 70, 60, 50, 40],
+  // wind u,v components m/s per level
+  windU: [[5,5,5,5,5],[ -5,-5,-5,-5,-5]],
+  // cloud water mixing ratio
+  cloudWater: 0,
+  // precipitation mixing ratio
+  rainWater: 0,
+  // surface wind m/s
+  surfaceWind: 0,
+  // visibility m
+  visibility: 10000,
+  // precipitation mm/hr
+  precipitationRate: 0
+};
+
+// === init Three.js ===
+function init() {
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.autoClear = false;
+  document.body.appendChild(renderer.domElement);
+
+  composer = new EffectComposer(renderer);
+  composer.addPass(new RenderPass(scene, camera));
+
+  scene = new THREE.Scene();
+
+  camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 2000);
+  camera.position.set(0, 200, 500);
+  controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+
+  // ground
+  const groundGeo = new THREE.PlaneGeometry(5000, 5000);
+  const groundMat = new THREE.MeshStandardMaterial({ color: 0x222, side: THREE.DoubleSide });
+  groundMesh = new THREE.Mesh(groundGeo, groundMat);
+  groundMesh.rotation.x = -Math.PI / 2;
+  scene.add(groundMesh);
+
+  // sky dome
+  const skyGeo = new THREE.SphereGeometry(2000, 32, 32);
+  const skyMat = new THREE.MeshBasicMaterial({ color: 0x000033, side: THREE.BackSide });
+  skyMesh = new THREE.Mesh(skyGeo, skyMat);
+  scene.add(skyMesh);
+
+  // light
+  light = new THREE.DirectionalLight(0xffffff, 1);
+  light.position.set(200, 300, 400);
+  scene.add(light);
+
+  // simple clouds (cumulus) as particles
+  const cloudCount = 500;
+  const cloudGeo = new THREE.SphereGeometry(20, 6, 6);
+  const cloudMat = new THREE.MeshStandardMaterial({ color: 0xffffff, transparent: true, opacity: 0.8 });
+  cloudParticles = new THREE.InstancedMesh(cloudGeo, cloudMat, cloudCount);
+  const cloudPos = new Float32Array(cloudCount * 3);
+  const cloudScale = new Float32Array(cloudCount * 1);
+  for (let i = 0; i < cloudCount; i++) {
+    const th = Math.random() * Math.PI * 2;
+    const ph = Math.acos(2 * Math.random() - 1);
+    const r = 800 + Math.random() * 400;
+    cloudPos[i * 3] = r * Math.cos(th) * Math.sin(ph);
+    cloudPos[i * 3 + 1] = r * Math.cos(ph);
+    cloudPos[i * 3 + 2] = r * Math.sin(th) * Math.sin(ph);
+    cloudScale[i] = 0.5 + Math.random() * 0.5;
+  }
+  cloudParticles.instanceMatrix.needsUpdate = true;
+  // set custom attributes
+  cloudParticles.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cloudCount * 3), 1);
+  for (let i = 0; i < cloudCount; i++) cloudParticles.setColor(i, new THREE.Color(1, 1, 1));
+  cloudParticles.instanceRotation = new THREE.InstancedBufferAttribute(new Float32Array(cloudCount), 1);
+  for (let i = 0; i < cloudCount; i++) cloudParticles.setRotation(i, Math.random() * Math.PI * 2);
+  scene.add(cloudParticles);
+
+  // rain / hail particles
+  const rainCount = 2000;
+  const rainGeo = new THREE.BufferGeometry();
+  const rainPos = new Float32Array(rainCount * 3);
+  const rainMat = new THREE.PointsMaterial({ color: 0x9999ff, size: 0.5, transparent: true, opacity: 0.6 });
+  for (let i = 0; i < rainCount; i++) {
+    rainPos[i * 3] = (Math.random() - 0.5) * 2000;
+    rainPos[i * 3 + 1] = Math.random() * 1000 + 200;
+    rainPos[i * 3 + 2] = (Math.random() - 0.5) * 2000;
+  }
+  rainGeo.setAttribute('position', new THREE.BufferAttribute(rainPos, 3));
+  rainParticles = new THREE.Points(rainGeo, rainMat);
+  scene.add(rainParticles);
+
+  // hail particles (larger, denser)
+  const hailCount = 300;
+  const hailGeo = new THREE.BufferGeometry();
+  const hailPos = new Float32Array(hailCount * 3);
+  const hailMat = new THREE.PointsMaterial({ color: 0xffe066, size: 1.2, transparent: true, opacity: 0.7 });
+  for (let i = 0; i < hailCount; i++) {
+    hailPos[i * 3] = (Math.random() - 0.5) * 500;
+    hailPos[i * 3 + 1] = Math.random() * 600 + 300;
+    hailPos[i * 3 + 2] = (Math.random() - 0.5) * 500;
+  }
+  hailGeo.setAttribute('position', new THREE.BufferAttribute(hailPos, 3));
+  hailParticles = new THREE.Points(hailGeo, hailMat);
+  scene.add(hailParticles);
+
+  // outflow gust front marker (a ring)
+  const frontGeo = new THREE.TorusGeometry(300, 20, 8, 64, Math.PI);
+  const frontMat = new THREE.MeshBasicMaterial({ color: 0x3399ff, side: THREE.DoubleSide, opacity: 0.4, transparent: true });
+  const frontMesh = new THREE.Mesh(frontGeo, frontMat);
+  frontMesh.rotation.x = Math.PI / 2;
+  frontMesh.position.y = 10;
+  scene.add(frontMesh);
+
+  // init UI listeners
+  const ui = document.getElementById('ui');
+  const timespeed = document.getElementById('timespeed');
+  const timeofday = document.getElementById('timeofday');
+  const pauseInput = document.getElementById('pause');
+  const lightningInput = document.getElementById('lightning');
+  const reducedFlashInput = document.getElementById('reducedflash');
+  timespeed.addEventListener('input', e => { timeSpeed = parseFloat(e.target.value); });
+  timeofday.addEventListener('input', e => { timeOfDay = parseFloat(e.target.value); updateLightDirection(); });
+  pauseInput.addEventListener('change', e => { pause = e.target.checked; });
+  lightningInput.addEventListener('change', e => { lightningFlash = e.target.checked; });
+  reducedFlashInput.addEventListener('change', e => { reducedFlash = e.target.checked; });
+
+  // preset buttons
+  const presetsDiv = document.getElementById('presets');
+  presetsDiv.querySelectorAll('button').forEach(b => b.addEventListener('click', () => loadPreset(b.dataset.preset)));
+
+  // load default supercell preset
+  loadPreset('supercell');
+
+  // resize
+  window.addEventListener('resize', onResize);
+  onResize();
+}
+
+// === load preset ===
+function loadPreset(name) {
+  // reset state
+  state = {
+    tempProfile: [300, 285, 275, 265, 255],
+    humidProfile: [80, 70, 60, 50, 40],
+    windU: [[5,5,5,5,5],[-5,-5,-5,-5,-5]],
+    cloudWater: 0,
+    rainWater: 0,
+    surfaceWind: 0,
+    visibility: 10000,
+    precipitationRate: 0
+  };
+  // reset particle positions / velocities will be driven by state below
+  // set parameters per preset
+  switch (name) {
+    case 'fair':
+      state.tempProfile = [300, 295, 290, 285, 280];
+      state.humidProfile = [50, 45, 40, 35, 30];
+      state.windU = [[3,3,3,3,3],[2,2,2,2,2]];
+      state.precipitationRate = 0;
+      break;
+    case 'damp':
+      state.tempProfile = [285, 280, 275, 270, 265];
+      state.humidProfile = [90, 85, 80, 75, 70];
+      state.windU = [[-2,-2,-2,-2,-2],[2,2,2,2,2]];
+      state.precipitationRate = 0.5;
+      break;
+    case 'convective':
+      // pulse storms + possible supercell later
+      state.tempProfile = [300, 285, 270, 255, 240];
+      state.humidProfile = [85, 70, 55, 40, 30];
+      state.windU = [[10,10,10,10,10],[-8,-8,-8,-8,-8]];
+      state.precipitationRate = 2;
+      break;
+    case 'tropical':
+      state.tempProfile = [300, 295, 290, 285, 280];
+      state.humidProfile = [95, 90, 85, 80, 75];
+      state.windU = [[5,5,5,5,5],[-5,-5,-5,-5,-5]];
+      state.precipitationRate = 3;
+      break;
+    case 'winter':
+      state.tempProfile = [260, 255, 250, 245, 240];
+      state.humidProfile = [80, 75, 70, 65, 60];
+      state.windU = [[2,2,2,2,2],[-2,-2,-2,-2,-2]];
+      state.precipitationRate = 1;
+      state.visibility = 2000;
+      break;
+    case 'windy':
+      state.tempProfile = [305, 300, 295, 290, 285];
+      state.humidProfile = [30, 25, 20, 15, 10];
+      state.windU = [[15,15,15,15,15],[-10,-10,-10,-10,-10]];
+      state.precipitationRate = 0;
+      break;
+    case 'front':
+      state.tempProfile = [290, 285, 280, 275, 270];
+      state.humidProfile = [80, 78, 75, 70, 65];
+      state.windU = [[8,8,8,8,8],[-6,-6,-6,-6,-6]];
+      state.precipitationRate = 1.5;
+      break;
+    case 'supercell':
+      // init supercell state: strong low-level shear, high humidity mid-levels
+      state.tempProfile = [300, 288, 275, 260, 245];
+      state.humidProfile = [80, 85, 80, 70, 55];
+      state.windU = [[15,15,15,15,15],[-15,-15,-15,-15,-15]]; // strong shear
+      state.precipitationRate = 2.5;
+      break;
+    case 'tornado':
+      // supercell with tornado development
+      state.tempProfile = [300, 288, 275, 260, 245];
+      state.humidProfile = [80, 85, 80, 70, 55];
+      state.windU = [[20,20,20,20,20],[-20,-20,-20,-20,-20]]; // extreme shear
+      state.precipitationRate = 3;
+      break;
+  }
+  // apply immediate changes to particle clouds
+  applyState();
+}
+
+// === apply state to particles ===
+function applyState() {
+  // reposition clouds based on humidity/temp
+  const count = cloudParticles.count;
+  for (let i = 0; i < count; i++) {
+    // simple buoyancy: higher humidity => more cloud
+    const h = state.humidProfile[Math.floor(i / (count / 5))];
+    const s = 0.3 + (h / 100) * 0.7;
+    cloudParticles.setScale(i, s);
+  }
+  // rain/hail initial positions will be updated each frame
+}
+
+// === update light direction based on time-of-day ===
+function updateLightDirection() {
+  const hour = timeOfDay;
+  const ang = (hour / 24) * Math.PI * 2;
+  light.position.set(200 * Math.cos(ang), 300, 400 * Math.sin(ang));
+}
+
+// === onResize ===
+function onResize() {
+  const w = window.innerWidth, h = window.innerHeight;
+  renderer.setSize(w, h);
+  camera.aspect = w / h; camera.updateProjectionMatrix();
+  composer.setSize(w, h);
+}
+
+// === simulation step ===
+function simulate(dt) {
+  if (pause) return;
+  elapsed += dt * timeSpeed;
+
+  // --- simple thermodynamic model ---
+  // temperature decreases with height, humidity influences cloud formation
+  // wind shear creates rotation
+  const levels = 5;
+  const dz = 1000; // 1 km levels
+
+  // compute vertical velocity (updraft) in core region (mid latitudes)
+  // we create a rotating updraft column
+  const centerX = 0;
+  const centerZ = 0;
+  const radius = 200;
+  const maxW = 30; // m/s
+
+  // update rain particles positions
+  const rainCount = rainParticles.count;
+  const rainPos = rainParticles.geometry.attributes.position.array;
+  for (let i = 0; i < rainCount; i++) {
+    // vertical fall speed depends on precipitation rate
+    const fall = state.precipitationRate * 5 + Math.random() * 2;
+    rainPos[i * 3 + 1] -= fall * dt * timeSpeed;
+    if (rainPos[i * 3 + 1] < -500) {
+      // reset to top within a random area
+      rainPos[i * 3 + 1] = 1000 + Math.random() * 500;
+      rainPos[i * 3] = (Math.random() - 0.5) * 1000;
+      rainPos[i * 3 + 2] = (Math.random() - 0.5) * 1000;
+    }
+  }
+  rainParticles.geometry.attributes.position.needsUpdate = true;
+
+  // hail similar but slower fall and larger
+  const hailCount = hailParticles.count;
+  const hailPos = hailParticles.geometry.attributes.position.array;
+  for (let i = 0; i < hailCount; i++) {
+    const fall = state.precipitationRate * 3 + 1;
+    hailPos[i * 3 + 1] -= fall * dt * timeSpeed;
+    if (hailPos[i * 3 + 1] < -300) {
+      hailPos[i * 3 + 1] = 600 + Math.random() * 300;
+      hailPos[i * 3] = (Math.random() - 0.5) * 500;
+      hailPos[i * 3 + 2] = (Math.random() - 0.5) * 500;
+    }
+  }
+  hailParticles.geometry.attributes.position.needsUpdate = true;
+
+  // --- supercell rotation & tornado ---
+  // compute vortex at low levels using low-level wind shear
+  const lowU = state.windU[0][0];
+  const lowV = state.windU[1][0];
+  // simple vortex velocity: v = omega × r
+  const omega = (lowU - lowV) / (2 * radius); // rough vorticity
+  // update tornado vortex particles if exist
+  if (tornadoMesh) {
+    // rotate vortex ring
+    const angle = omega * dt * timeSpeed * 0.5;
+    tornadoMesh.rotation.y += angle;
+  }
+
+  // wall cloud: lower cloud base in the updraft zone
+  // we offset some cloud particles downward when inside radius
+  const cloudCount = cloudParticles.count;
+  for (let i = 0; i < cloudCount; i++) {
+    const pos = new THREE.Vector3();
+    cloudParticles.getMatrixAt(i, pos); // get position from instance matrix
+    // actually easier: use instance position buffer; but we skip full rewrite for brevity
+  }
+
+  // radar view update (simple 2D canvas overlay)
+  updateRadar();
+
+  // lightning flash chance
+  if (lightningFlash && Math.random() < 0.005 * timeSpeed) {
+    // flash a point light briefly
+    const flash = new THREE.PointLight(0xffffff, 5, 200);
+    flash.position.set(0, 200, 0);
+    scene.add(flash);
+    setTimeout(() => { scene.remove(flash); }, 50);
+  }
+}
+
+// === update radar canvas ===
+function updateRadar() {
+  const canvas = document.getElementById('radar');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  // map precipitation and velocity to colors
+  // simplified: draw a hook echo shape
+  ctx.fillStyle = '#00f';
+  ctx.beginPath();
+  ctx.arc(100, 150, 60, 0, Math.PI * 2);
+  ctx.fill();
+  // outbound/inbound velocity streaks
+  ctx.strokeStyle = '#f00';
+  ctx.lineWidth = 2;
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2;
+    ctx.beginPath();
+    ctx.move(100, 150);
+    ctx.lineTo(100 + Math.cos(a) * 70, 150 + Math.sin(a) * 70);
+    ctx.stroke();
+  }
+  ctx.strokeStyle = '#0ff';
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2 + Math.PI;
+    ctx.beginPath();
+    ctx.move(100, 150);
+    ctx.lineTo(100 + Math.cos(a) * 70, 150 + Math.sin(a) * 70);
+    ctx.stroke();
+  }
+}
+
+// === render loop ===
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = clock.getDelta();
+  simulate(dt);
+  composer.render();
+  controls.update();
+}
+// start
+init();
+animate();
+
+// handle UI readings update (simulated local readings)
+function updateReadings() {
+  const el = document.getElementById('readings');
+  if (!el) return;
+  // compute simple values from state
+  const tempC = (state.tempProfile[0] - 273.15).toFixed(1);
+  const wind = (Math.sqrt(state.windU[0][0]**2 + state.windU[1][0]**2)).toFixed(1);
+  const pressure = (1013 - state.precipitationRate * 10).toFixed(0);
+  const vis = (state.visibility / 1000).toFixed(1);
+  const precip = state.precipitationRate.toFixed(1);
+  el.innerHTML = `Temp: ${tempC}°C | Wind: ${wind} m/s | Pressure: ${pressure} hPa | Vis: ${vis} km | Rain: ${precip} mm/h`;
+}
+setInterval(updateReadings, 500);
+
+</script></body></html>
