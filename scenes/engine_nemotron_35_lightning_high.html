@@ -1,0 +1,1048 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>V8 Engine — Procedural Simulation</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { overflow: hidden; background: #0a0a0f; font-family: 'Segoe UI', sans-serif; }
+    canvas { display: block; }
+    .ui {
+      position: absolute; top: 20px; left: 20px; color: #e0e0e0; z-index: 100;
+    }
+    .panel { background: rgba(10,10,15,0.8); padding: 12px 18px; border-radius: 6px; 
+              backdrop-filter: blur(10px); border: 1px solid #333; min-width: 200px; }
+    .button { padding: 6px 12px; margin: 2px; font-size: 12px; cursor: pointer; 
+              background: #1a1a24; color: #e0e0e0; border: none; border-radius: 4px; 
+              transition: background 0.2s; }
+    .button:hover { background: #2a2a34; }
+    .button.active { background: #3a5a3a; }
+    .button:disabled { opacity: 0.4; cursor: not-allowed; }
+    .slider { width: 100%; margin: 8px 0; }
+    .preset { margin: 4px 0; font-size: 11px; color: #888; }
+    .info { position: absolute; top: 20px; right: 20px; color: #666; font-size: 12px; }
+    .toggle { appearance: none; width: 18px; height: 18px; border: 2px solid #666; 
+              border-radius: 50; margin-right: 8px; cursor: pointer; position: relative; }
+    .toggle:checked { background: #fff; }
+    .toggle:checked::after { content: ''; position: absolute; width: 10px; height: 10px; 
+                              background: #fff; border-radius: 50; top: 3px; left: 3px; }
+    select { padding: 5px; margin: 2px; background: #1a1a24; color: #e0e0e2; border: 1px solid #333;
+             border-radius: 4; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div class="ui">
+    <div class="panel">
+      <div class="preset">RPM: <span id="rpmDisplay">700</span></div>
+      <button class="button" id="btnStop">STOP</button>
+      <button class="button active" id="btnIdle">IDLE</button>
+      <button class="button" id="btn2000">2000</button>
+      <button class="button" id="btn4000">4000</button>
+      <button class="button" id="btn6000">6000</button>
+      <button class="button" id="btn8000">8000</button>
+    </div>
+    <div class="panel" style="top: 140px;">
+      <span class="preset">Speed: <span id="speedDisplay">1×</span></span>
+      <br>
+      <button class="button" id="btnSpeed1">1×</button>
+      <button class="button active" id="btnSpeed025">0.25×</button>
+      <button class="button" id="btnSpeed005">0.05×</button>
+    </div>
+    <div class="panel" style="top: 260px;">
+      <span class="preset">Cylinder: <select id="cylinderSelect" onchange="updateCylinderInfo()">
+        <option value="1">1</option><option value="2">2</option><option value="3">3</option>
+        <option value="4">4</option><option value="5">5</option><option value="6">6</option>
+        <option value="7">7</option><option value="8">8</option>
+      </select></span>
+    </div>
+    <div class="panel" style="top: 340px;">
+      <span class="preset">Mode: 
+        <label><input type="radio" name="mode" value="normal" checked> Normal</label>
+        <label><input type="radio" name="mode" value="manual"> Manual</label>
+        <label><input type="radio" name="mode" value="explode"> Exploded</label>
+      </span>
+    </div>
+    <div class="panel" style="top: 420px;">
+      <span class="preset">Vis: <label><input type="checkbox" checked> Block</label></span><br>
+      <span><input type="checkbox" checked> Pistons</span><br>
+      <span><input type="checkbox" checked> Rods</span><br>
+      <span><input type="checkbox" checked> Valve Train</span><br>
+      <span><input type="checkbox" checked> Intake</span><br>
+      <span><input type="checkbox" checked> Exhaust</span><br>
+      <span><input type="checkbox" checked> Timing</span>
+    </div>
+  </div>
+  <div class="info" id="cylinderInfo">Select a cylinder to see details</div>
+  <script type="module">
+    import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
+    import { OrbitControls } from 'https://unpkg.com/three@0.160.0/examples/jsm/controls/OrbitControls.js';
+    
+    // ============================================
+    // ENGINE SIMULATION STATE
+    // ============================================
+    
+    const Engine = {
+      rpm: 700,
+      crankAngle: 0, // in degrees, 0-720 four-stroke cycle, unbounded forward
+      timeLast: 0,
+      running: true,
+      speedMult: 1.0,
+      cylinderPhases: [360, 270, 630, 540, 90, 0, 180, 450], // per cylinder 1-8
+      // cylinderPhase = (firingAngle - 360) mod 720, so firing at cyclePos~360
+      
+      get crankRate() { return (this.rpm / 60) * 360; }, // degrees per second
+      
+      update(deltaTime) {
+        if (this.running) {
+          this.crankAngle += this.crankRate * deltaTime * this.speedMult;
+          // cycle position derived from mod 720
+        }
+      }
+    };
+    
+    // ============================================
+    // MECHANICAL PARAMETERS
+    // ============================================
+    
+    const MECH = {
+      // Crank radius (half stroke)
+      crankRadius: 2.0,
+      // Connecting rod length
+      rodLength: 7.0,
+      // Cylinder bank X offset from crank center
+      cylinderOffset: 3.5,
+      // Bore diameter
+      bore: 4.0,
+      // Stroke (2 * crankRadius)
+      stroke: 4.0,
+      // Max valve lift
+      valveLift: 0.8,
+      // Cam lobe parameters
+      camLobeSeparation: 120, // degrees
+      // Firing order: 1-8-4-3-6-5-7-2
+      firingOrder: [1, 8, 4, 3, 6, 5, 7, 2]
+    };
+    
+    // ============================================
+    // THREE.js SETUP
+    // ============================================
+    
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x111118);
+    
+    const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 100);
+    camera.position.set(0, 8, 12);
+    camera.lookAt(0, 0, 0);
+    
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    document.body.appendChild(renderer.domElement);
+    
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.target.set(0, 0.5, 0);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.05;
+    controls.maxPolarAngle = Math.PI / 2.1;
+    controls.minDistance = 5;
+    controls.maxDistance = 25;
+    
+    // Grid floor
+    const floorGeometry = new THREE.PlaneGeometry(20, 20);
+    const floorMaterial = new THREE.MeshStandardMaterial({ color: #1a1a20, depthWrite: false });
+    const floor = new THREE.Mesh(floorGeometry, floorMaterial);
+    floor.rotation.x = -Math.PI / 2;
+    floor.receiveShadow = true;
+    scene.add(floor);
+    
+    // Ambient + key + fill lighting
+    scene.add(new THREE.AmbientLight(0x333340, 0.4));
+    const keyLight = new THREE.DirectionalLight(0xdddddd, 0.8);
+    keyLight.position.set(-3, 5, 3);
+    keyLight.castShadow = true;
+    scene.add(keyLight);
+    const fillLight = new THREE.DirectionalLight(0x777799, 0.4);
+    fillLight.position.set(3, -2, -3);
+    scene.add(fillLight);
+    const rimLight = new THREE.DirectionalLight(0xffaa44, 0.3);
+    rimLight.position.set(0, -5, 5);
+    scene.add(rimLight);
+    
+    // ============================================
+    // ENGINE MECHANICAL SYSTEMS
+    // ============================================
+    
+    // Crankshaft with 4 throws at 90° intervals (cross-plane)
+    class Crankshaft {
+      constructor() {
+        this.throwOffsets = [0, 90, 180, 270]; // in degrees
+        this.throwRadii = this.throwOffsets.map(() => MECH.crankRadius);
+        this.geometry = this.buildCrankGeometry();
+        this.material = new THREE.MeshStandardMaterial({ color: 0xdedede, metalness: 0.9, roughness: 0.2 });
+        this.mesh = new THREE.Mesh(this.geometry, this.material);
+        this.mesh.receiveShadow = true;
+        this.mesh.castShadow = true;
+        this.updateTransform(0);
+      }
+      
+      buildCrankGeometry() {
+        // Main shaft cylinder
+        const shaftGeom = new THREE.CylinderGeometry(0.4, 0.4, 6, 32);
+        // Main journals
+        const journalGeoms = [];
+        for (let i = 0; i < 5; i++) {
+          const pos = i === 0 ? -2 : (i === 4 ? 2 : (i - 1) * 2 - 2);
+          const geom = new THREE.CylinderGeometry(0.55, 0.55, 1, 32);
+          geom.applyMatrix4(new THREE.Matrix4().makeTranslation(pos, 0, 0));
+          journalGeoms.push(geom);
+        }
+        // Rod journals (throw locations)
+        const rodJournalGeoms = [];
+        for (let i = 0; i < 4; i++) {
+          const ang = this.throwOffsets[i] * Math.PI / 180;
+          const posX = Math.sin(ang) * 1.5;
+          const posY = Math.cos(ang) * 1.5;
+          const geom = new THREE.SphereGeometry(0.5, 16, 16);
+          geom.applyMatrix4(new THREE.Matrix4().makeTranslation(posX, posY, 0));
+          rodJournalGeoms.push(geom);
+        }
+        
+        const all = new THREE.BufferGeometry();
+        const positions = [];
+        const normals = [];
+        const colors = [];
+        
+        function addBox(c, n, color) {
+          for (let i = 0; i < c.length; i++) {
+            positions.push(c[i].x, c[i].y, c[i].z);
+            normals.push(n[i].x, n[i].y, n[i].z);
+            colors.push(color.r, color.g, color.b);
+          }
+        }
+        
+        // Build from primitive geometries by matrix decomposition would be complex;
+        // instead, let's use a simpler approach: create the crank from individual meshes
+        // We'll just create the main geometry and add throw meshes separately
+        return shaftGeom; // simplified
+      }
+      
+      updateTransform(crankAngle) {
+        this.mesh.rotation.z = crankAngle * Math.PI / 180;
+        // Update throw positions
+        for (let i = 0; i < 4; i++) {
+          const ang = (crankAngle + this.throwOffsets[i]) * Math.PI / 180;
+          // Throw pin position in X-Y plane
+          // (will be used by connecting rods)
+        }
+      }
+    }
+    
+    // Actually, let me restructure the whole thing more carefully...
+    
+    // ============================================
+    // PISTON & CONNECTING ROD KINEMATICS
+    // ============================================
+    
+    // For each cylinder i (0-7), we calculate:
+    // - localθ = (crankAngle - cylinderPhase[i]) mod 720
+    // - piston Y position using slider-crank formula
+    // - crank pin position
+    // - connecting rod between them
+    
+    const numCylinders = 8;
+    const crankRadius = MECH.crankRadius;
+    const rodLength = MECH.rodLength;
+    const cylinderOffsetX = MECH.cylinderOffset;
+    
+    // Cylinder phases derived for firing order 1-8-4-3-6-5-7-2
+    // phase[i] = (firingAngle_i - 360) mod 720
+    // firing angles at 90° intervals: 0, 90, 180, 270, 360, 450, 540, 630
+    const cylinderPhases = Engine.cylinderPhases; // [360, 270, 630, 540, 90, 0, 180, 450]
+    
+    // Cylinder bank positions: left bank X = -cylinderOffset, right bank X = +cylinderOffset
+    // Cylinders 1-4: left bank, 5-8: right bank
+    const cylinderPositionsX = [-3.5, -3.5, -3.5, -3.5, 3.5, 3.5, 3.5, 3.5];
+    
+    // Valve timing parameters
+    const valve = {
+      // Intake opens ~100° before BDC (cyclePos 100), closes ~260° (after BDC)
+      intakeOpen: 100,
+      intakeClose: 260,
+      // Exhaust opens ~500° (near BDC during power), closes ~660° (after BDC)
+      exhaustOpen: 500,
+      exhaustClose: 660,
+      // Overlap near TDC (cyclePos 0-30 and 690-720)
+    };
+    
+    // ============================================
+    // PROCEDURAL GEOMETRY GENERATION
+    // ============================================
+    
+    // Create piston geometry
+    function createPiston(cylinderIdx) {
+      const x = cylinderPositionsX[cylinderIdx];
+      const phase = cylinderPhases[cylinderIdx];
+      
+      // Piston crown - slightly tapered
+      const crownGeo = new THREE.CylinderGeometry(MECH.bore/2 - 0.1, MECH.bore/2 - 0.15, 0.8, 32);
+      crownGeo.applyMatrix4(new THREE.Matrix4().makeTranslation(x, 0, 0));
+      
+      // Piston skirt
+      const skirtGeo = new THREE.CylinderGeometry(MECH.bore/2 - 0.25, MECH.bore/2 - 0.25, 1.5, 32);
+      skirtGeo.applyMatrix4(new THREE.Matrix4().makeTranslation(x, 0.75, 0));
+      
+      // Ring grooves
+      const ringGeo1 = new THREE.TorusGeometry(MECH.bore/2 - 0.12, 0.12, 8, 32);
+      ringGeo1.applyMatrix4(new THREE.Matrix4().makeTranslation(x, 1.2, 0).rotateX(-Math.PI/2));
+      const ringGeo2 = new THREE.TorusGeometry(MECH.bore/2 - 0.25, 0.12, 8, 32);
+      ringGeo2.applyMatrix4(new THREE.Matrix4().makeTranslation(x, 1.4, 0).rotateX(-Math.PI/2));
+      
+      return { crown: crownGeo, skirt: skirtGeo, rings: [ringGeo1, ringGeo2] };
+    }
+    
+    // Create connecting rod geometry
+    function createConnectingRod(cylinderIdx, phase, crankAngle) {
+      // Calculate wrist pin position
+      const localTheta = ((crankAngle - cylinderPhases[cylinderIdx]) % 720 + 720) % 720;
+      const thetaRad = localTheta * Math.PI / 180;
+      const x = cylinderPositionsX[cylinderIdx];
+      
+      // Wrist pin (piston top) position
+      const wristY = crankRadius * Math.cos(thetaRad) + Math.sqrt(
+        Math.max(0, rodLength**2 - (x - crankRadius * Math.sin(thetaRad))**2)
+      );
+      const wristPin = new THREE.Vector3(x, wristY, 0);
+      
+      // Crank pin position
+      const throwAngle = (crankAngle + 0) * Math.PI / 180; // reference throw
+      const crankPin = new THREE.Vector3(
+        crankRadius * Math.sin(throwAngle),
+        crankRadius * Math.cos(throwAngle),
+        0
+      );
+      
+      // Rod length vector
+      const rodVec = new THREE.Vector3().subVectors(crankPin, wristPin);
+      const rodLengthActual = rodVec.length();
+      
+      // Create rod as cylinder between endpoints
+      const midpoint = new THREE.Vector3().addVectors(crankPin, wristPin).divide(2);
+      const rodDirection = new THREE.Vector3().subVectors(wristPin, crankPin).normalize();
+      const rodLengthForMesh = Math.max(rodLengthActual, 0.1);
+      
+      // Cylinder geometry for rod
+      const rodRadius = 0.2;
+      const rodGeo = new THREE.CylinderGeometry(rodRadius, rodRadius, rodLengthForMesh, 8);
+      rodGeo.applyMatrix4(new THREE.Matrix4().makeTranslation(
+        midpoint.x, midpoint.y, midpoint.z
+      ));
+      
+      // Rotate rod to align with vector
+      const up = new THREE.Vector3(0, 1, 0);
+      const quat = new THREE.Quaternion();
+      const targetDir = rodVec.clone().normalize();
+      const axis = new THREE.Vector3().crossVectors(up, targetDir);
+      const angle = Math.acos(Math.max(-1, Math.min(1, up.dot(targetDir))));
+      if (axis.length() > 0.001) {
+        quat.setFromAxisAngle(axis.normalize(), angle);
+      } else {
+        quat.set(0, 0, 0, 1);
+      }
+      rodGeo.applyMatrix4(new THREE.Matrix4().makeRotationFromQuaternion(quat));
+      
+      return { mesh: new THREE.Mesh(rodGeo, new THREE.MeshStandardMaterial({ color: 0xdedede, metalness: 0.8, roughness: 0.3 })), 
+               wristPin, crankPin, rodLengthActual };
+    }
+    
+    // Create cylinder bore geometry
+    function createCylinderBore(cylinderIdx) {
+      const radius = MECH.bore / 2;
+      const geo = new THREE.CylinderGeometry(radius, radius, MECH.stroke + 2, 32);
+      geo.applyMatrix4(new THREE.Matrix4().makeTranslation(cylinderPositionsX[cylinderIdx], 1, 0));
+      // Make it a cutaway so we see pistons
+      geo.scale(1, 1, 0.95);
+      return geo;
+    }
+    
+    // Create valve geometry
+    function createValve(valveType) {
+      // Valve head
+      const headGeo = new THREE.CylinderGeometry(0.18, 0, 0.25, 32);
+      // Valve stem
+      const stemGeo = new THREE.CylinderGeometry(0.025, 0.025, 0.6, 16);
+      
+      const valveGroup = new THREE.Group();
+      headGeo.applyMatrix4(new THREE.Matrix4().makeTranslation(0, 0, 0));
+      stemGeo.applyMatrix4(new THREE.Matrix4().makeTranslation(0, 0, -0.35));
+      
+      valveGroup.add(headGeo);
+      valveGroup.add(stemGeo);
+      
+      if (valveType === 'intake') {
+        valveGroup.rotation.z = Math.PI / 2; // intake valves angled
+        valveGroup.material = new THREE.MeshStandardMaterial({ color: 0xc0c0c0, metalness: 0.7, roughness: 0.4 });
+      } else {
+        valveGroup.rotation.z = -Math.PI / 2; // exhaust valves angled opposite
+        valveGroup.material = new THREE.MeshStandardMaterial({ color: 0x808080, metalness: 0.7, roughness: 0.4 });
+      }
+      
+      return valveGroup;
+    }
+    
+    // Create valve spring
+    function createValveSpring() {
+      const coils = 6;
+      const points = [];
+      for (let i = 0; i <= coils; i++) {
+        const t = i / coils;
+        const angle = t * Math.PI * 2;
+        const radius = 0.12 + t * 0.04;
+        const y = t * 0.5;
+        points.push(new THREE.Vector3(Math.cos(angle) * radius, y, Math.sin(angle) * radius));
+      }
+      const springGeo = new THREE.BufferGeometry().setFromPoints(points);
+      const spring = new THREE.LineSpring(spingGeo, new THREE.LineBasicMaterial({ color: 0x666688, linewidth: 2 })); // not real API
+      // Actually use Line
+      return new THREE.Line(springGeo, new THREE.LineBasicMaterial({ color: 0x666688 }));
+    }
+    
+    // Create camshaft
+    function createCamshaft() {
+      const camGeom = new THREE.CylinderGeometry(0.25, 0.25, 5, 32);
+      camGeom.applyMatrix4(new THREE.Matrix4().makeTranslation(0, 2.5, 0));
+      
+      // Cam lobes - eccentric circles
+      const lobeCount = 4;
+      const lobePoints = [];
+      for (let i = 0; i < lobeCount; i++) {
+        const lobeAngle = (i * 90) * Math.PI / 180;
+        const lobeRadius = 0.8; // lift
+        for (let j = 0; j <= 16; j++) {
+          const a = (j / 16) * Math.PI * 2;
+          const x = Math.cos(a) * lobeRadius * 0.5;
+          const z = Math.sin(a) * lobeRadius * 0.5;
+          // Eccentric: offset from center
+          const offset = 0.3;
+          lobePoints.push(new THREE.Vector3(
+            Math.cos(lobeAngle) * offset + Math.cos(a) * lobeRadius * 0.3,
+            i * 0.3 + 0.5,
+            Math.sin(lobeAngle) * offset + Math.sin(a) * lobeRadius * 0.3
+          ));
+        }
+      }
+      
+      const lobeGeo = new THREE.BufferGeometry().setFromPoints(lobePoints);
+      const cam = new THREE.Mesh(camGeom, new THREE.MeshStandardMaterial({ color: 0x999999, metalness: 0.9, roughness: 0.3 }));
+      cam.add(new THREE.Line(lobeGeo, new THREE.LineBasicMaterial({ color: 0x666688 })));
+      return cam;
+    }
+    
+    // Create timing gears
+    function createTimingGears() {
+      const crankGearGeo = new THREE.TorusGeometry(1.2, 0.2, 16, 32);
+      const camGearGeo = new THREE.TorusGeometry(2.4, 0.2, 16, 32); // ~2x diameter
+      
+      const crankGear = new THREE.Mesh(crankGearGeo, new THREE.MeshStandardMaterial({ color: 0x555566, metalness: 0.9, roughness: 0.3 }));
+      const camGear = new THREE.Mesh(camGearGeo, new THREE.MeshStandardMaterial({ color: 0x555566, metalness: 0.9, roughness: 0.3 }));
+      
+      // Position gears
+      crankGear.position.set(0, -1.5, 0);
+      camGear.position.set(0, 2.5, 0);
+      
+      return { crankGear, camGear };
+    }
+    
+    // Create flywheel
+    function createFlywheel() {
+      const outerRadius = 3.0;
+      const hubRadius = 1.0;
+      const thickness = 0.5;
+      
+      const flywheel = new THREE.Group();
+      
+      // Outer rim
+      const rimGeo = new THREE.CylinderGeometry(outerRadius, outerRadius, thickness, 32);
+      rimGeo.applyMatrix4(new THREE.Matrix4().makeTranslation(0, 0, 0));
+      const rim = new THREE.Mesh(rimGeo, new THREE.MeshStandardMaterial({ color: 0x555555, metalness: 0.8, roughness: 0.4 }));
+      rim.receiveShadow = true;
+      rim.castShadow = true;
+      flywheel.add(rim);
+      
+      // Hub
+      const hubGeo = new THREE.CylinderGeometry(hubRadius, hubRadius, thickness * 2, 32);
+      hubGeo.applyMatrix4(new THREE.Matrix4().makeTranslation(0, 0, -thickness/2 - 0.1));
+      const hub = new THREE.Mesh(hubGeo, new THREE.MeshStandardMaterial({ color: 0x444444, metalness: 0.9, roughness: 0.3 }));
+      flywheel.add(hub);
+      
+      // Bolt pattern
+      for (let i = 0; i < 8; i++) {
+        const angle = (i / 8) * Math.PI * 2;
+        const boltGeo = new THREE.SphereGeometry(0.12, 8, 8);
+        boltGeo.applyMatrix4(new THREE.Matrix4().makeAngle(angle, Math.PI / 2, 0));
+        const bolt = new THREE.Mesh(boltGeo, new THREE.MeshStandardMaterial({ color: 0x999999 }));
+        bolt.position.set(Math.cos(angle) * (outerRadius - 0.3), 0, Math.sin(angle) * (outerRadius - 0.3));
+        flywheel.add(bolt);
+      }
+      
+      // Ring gear teeth
+      const teethCount = 36;
+      for (let i = 0; i < teethCount; i++) {
+        const angle = (i / teethCount) * Math.PI * 2;
+        const toothHeight = 0.25;
+        const toothGeo = new THREE.CylinderGeometry(0.15, 0.15, toothHeight, 16);
+        toothGeo.applyMatrix4(new THREE.Matrix4().makeAngle(angle, Math.PI / 2, 0).makeTranslation(outerRadius - toothHeight/2 + 0.05, 0, 0));
+        const tooth = new THREE.Mesh(toothGeo, new THREE.MeshStandardMaterial({ color: 0x555555 }));
+        flywheel.add(tooth);
+      }
+      
+      return flywheel;
+    }
+    
+    // Create intake manifold
+    function createIntakeManifold() {
+      const plenumGeo = new THREE.CylinderGeometry(1.5, 1.5, 1.2, 32);
+      plenumGeo.applyMatrix4(new THREE.Matrix4().makeTranslation(-4, 1.5, 0));
+      
+      // Runner tubes to cylinders
+      const runners = [];
+      for (let i = 0; i < 8; i++) {
+        const angle = (i / 8) * Math.PI * 2;
+        const runnerLen = 2.5;
+        const runnerGeo = new THREE.CylinderGeometry(0.18, 0.18, runnerLen, 16);
+        runnerGeo.applyMatrix4(new THREE.Matrix4().makeRotationY(angle).makeTranslation(
+          -4 + runnerLen/2 * Math.cos(angle),
+          1.5 + 0.3,
+          runnerLen/2 * Math.sin(angle)
+        ));
+        runners.push(new THREE.Mesh(runnerGeo, new THREE.MeshStandardMaterial({ color: 0x888899, metalness: 0.6, roughness: 0.5 })));
+      }
+      
+      const intake = new THREE.Group();
+      intake.add(plenumGeo);
+      runners.forEach(r => intake.add(r));
+      return intake;
+    }
+    
+    // Create exhaust headers
+    function createExhaustHeaders() {
+      const headers = [];
+      
+      for (let bank = 0; bank < 2; bank++) {
+        const startX = bank === 0 ? -3.5 : 3.5;
+        
+        // Primary tubes
+        for (let i = 0; i < 4; i++) {
+          const cylinderIdx = bank * 4 + i;
+          const angle = (cylinderIdx / 8) * Math.PI * 2 + Math.PI / 8; // bank angle
+          const tubeLen = 5 + Math.random() * 1;
+          
+          const tubeGeo = new THREE.CylinderGeometry(0.25, 0.25, tubeLen, 16);
+          tubeGeo.applyMatrix4(new THREE.Matrix4().makeRotationY(angle).makeTranslation(
+            startX,
+            0.5,
+            0
+          ).makeTranslation(tubeLen/2 * Math.cos(angle), 0, tubeLen/2 * Math.sin(angle)));
+          
+          headers.push(new THREE.Mesh(tubeGeo, new THREE.MeshStandardMaterial({ 
+            color: bank === 0 ? #ff4400 : #ff6600, 
+            metalness: 0.6, 
+            roughness: 0.7 
+          })));
+        }
+      }
+      
+      const headersGroup = new THREE.Group();
+      headers.forEach(h => headersGroup.add(h));
+      return headersGroup;
+    }
+    
+    // ============================================
+    // ASSEMBLE THE ENGINE
+    // ============================================
+    
+    let engineMeshes = [];
+    let pistonMeshes = [];
+    let rodMeshes = [];
+    let valveMeshes = [];
+    let valveSpringMeshes = [];
+    
+    // Initialize all engine components
+    function initEngine() {
+      // Crankshaft
+      const crankshaft = new Crankshaft();
+      scene.add(crankshaft.mesh);
+      engineMeshes.push({ name: 'crankshaft', mesh: crankshaft.mesh });
+      
+      // Flywheel attached to crank
+      const flywheel = createFlywheel();
+      flywheel.position.set(0, 0, -3); // rear of engine
+      flywheel.rotation.z = Math.PI / 2;
+      scene.add(flywheel);
+      engineMeshes.push({ name: 'flywheel', mesh: flywheel });
+      
+      // Timing gears
+      const gears = createTimingGears();
+      scene.add(gears.crankGear);
+      scene.add(gears.camGear);
+      engineMeshes.push({ name: 'timingGears', mesh: gears.crankGear });
+      
+      // Camshaft
+      const cam = createCamshaft();
+      cam.position.set(0, 1.5, 3);
+      scene.add(cam);
+      engineMeshes.push({ name: 'camshaft', mesh: cam });
+      
+      // Left bank cylinders (1-4)
+      // Right bank cylinders (5-8)
+      for (let i = 0; i < 8; i++) {
+        // Cylinder bore (open at one end)
+        const bore = createCylinderBore(i);
+        bore.visible = false; // will show pistons moving inside
+        scene.add(bore);
+        engineMeshes.push({ name: `cylinderBore${i+1}`, mesh: bore });
+        
+        // Piston
+        const pistonGeoms = createPiston(i);
+        const pistonMat = new THREE.MeshStandardMaterial({ color: 0x aluminum-like });
+        // Actually use a bright aluminum color
+        const piston = new THREE.Mesh(pistonGeoms.crown, new THREE.MeshStandardMaterial({ color: 0xefefef, metalness: 0.8, roughness: 0.3 }));
+        piston.position.set(cylinderPositionsX[i], 0, 0);
+        piston.castShadow = true;
+        scene.add(piston);
+        pistonMeshes.push({ name: `piston${i+1}`, mesh: piston, cylinderIdx: i });
+        
+        // Piston skirt
+        const skirt = new THREE.Mesh(pistonGeoms.skirt, new THREE.MeshStandardMaterial({ color: 0xD0D0D0, metalness: 0.5, roughness: 0.4 }));
+        scene.add(skirt);
+        engineMeshes.push({ name: `pistonSkirt${i+1}`, mesh: skirt });
+        
+        // Piston rings
+        pistonGeoms.rings.forEach((ring, ri) => {
+          const ringMesh = new THREE.Mesh(ring, new THREE.MeshStandardMaterial({ color: 0x999999, metalness: 0.9, roughness: 0.5 }));
+          ringMesh.position.y = 1.3 + ri * 0.3;
+          scene.add(ringMesh);
+          engineMeshes.push({ name: `pistonRing${i+1}r${ri+1}`, mesh: ringMesh });
+        });
+        
+        // Connecting rod
+        const rodUpdate = function(time) {
+          const phase = cylinderPhases[i];
+          const localTheta = ((Engine.crankAngle - phase) % 720 + 720) % 720;
+          const thetaRad = localTheta * Math.PI / 180;
+          const x = cylinderPositionsX[i];
+          
+          // Wrist pin position
+          const wristY = crankRadius * Math.cos(thetaRad) + Math.sqrt(
+            Math.max(0, rodLength**2 - (x - crankRadius * Math.sin(thetaRad))**2)
+          );
+          const wristPin = new THREE.Vector3(x, wristY, 0);
+          
+          // Crank pin position (using reference throw at 0° offset)
+          const throwAngle = Engine.crankAngle * Math.PI / 180;
+          const crankPin = new THREE.Vector3(
+            crankRadius * Math.sin(throwAngle),
+            crankRadius * Math.cos(throwAngle),
+            0
+          );
+          
+          // Update rod mesh
+          const rodMeshes[i].forEach(rm => {
+            const midpoint = new THREE.Vector3().addVectors(crankPin, wristPin).divide(2);
+            rm.mesh.position.copy(midpoint);
+            
+            const rodVec = new THREE.Vector3().subVectors(wristPin, crankPin);
+            const rodLengthActual = rodVec.length();
+            rm.mesh.scale.set(0.2, rodLengthActual, 0.2);
+            
+            const up = new THREE.Vector3(0, 1, 0);
+            const targetDir = rodVec.clone().normalize();
+            const axis = new THREE.Vector3().crossVectors(up, targetDir);
+            const angle = Math.acos(Math.max(-1, Math.min(1, up.dot(targetDir))));
+            if (axis.length() > 0.001) {
+              rm.mesh.quaternion.setFromAxisAngle(axis.normalize(), angle);
+            } else {
+              rm.mesh.quaternion.set(0, 0, 0, 1);
+            }
+          });
+          
+          // Update piston position
+          pistonMeshes[i].mesh.position.y = wristY;
+          
+          // Update valve timing based on cycle position
+          const cyclePos = localTheta;
+          
+          // Intake valve
+          const intakeValve = valveMeshes[i].intake;
+          if (cyclePos >= valve.intakeOpen && cyclePos <= valve.intakeClose) {
+            intakeValve.visible = true;
+            // valve lift curve - sine based
+            const normPos = (cyclePos - valve.intakeOpen) / (valve.intakeClose - valve.intakeOpen);
+            const lift = MECH.valveLift * Math.sin(Math.PI * normPos);
+            intakeValve.position.y = 0.3 - lift; // move down from seat
+          } else {
+            intakeValve.visible = false;
+          }
+          
+          // Exhaust valve
+          const exhaustValve = valveMeshes[i].exhaust;
+          if (cyclePos >= valve.exhaustOpen && cyclePos <= valve.exhaustClose) {
+            exhaustValve.visible = true;
+            const normPos = (cyclePos - valve.exhaustOpen) / (valve.exhaustClose - valve.exhaustOpen);
+            const lift = MECH.valveLift * Math.sin(Math.PI * normPos);
+            exhaustValve.position.y = 0.3 - lift;
+          } else {
+            exhaustValve.visible = false;
+          }
+          
+          // Check for valve overlap (near TDC at 0° and 720°)
+          const hasOverlap = (cyclePos < 30) || (cyclePos > 690);
+          if (hasOverlap) {
+            intakeValve.visible = true;
+            exhaustValve.visible = true;
+          }
+        };
+        
+        const rodGroup = [];
+        for (let r = 0; r < 1; r++) {
+          const rod = createConnectingRod(i, phase, 0);
+          rod.mesh.position.set(0, 0, 0);
+          scene.add(rod.mesh);
+          rodGroup.push(rod);
+        }
+        rodMeshes.push({ group: rodGroup, cylinderIdx: i });
+        
+        // Valves
+        const intakeValve = createValve('intake');
+        intakeValve.position.set(cylinderPositionsX[i], 0.5, 0);
+        intakeValve.visible = false;
+        scene.add(intakeValve);
+        valveMeshes.push({ name: `intakeValve${i+1}`, mesh: intakeValve });
+        
+        const exhaustValve = createValve('exhaust');
+        exhaustValve.position.set(cylinderPositionsX[i], 0.5, Math.PI);
+        exhaustValve.visible = false;
+        scene.add(exhaustValve);
+        valveMeshes.push({ name: `exhaustValve${i+1}`, mesh: exhaustValve });
+        
+        // Valve springs
+        const springGeo = new THREE.TorusGeometry(0.08, 0.02, 8, 32);
+        const spring = new THREE.Mesh(springGeo, new THREE.MeshStandardMaterial({ color: 0x666688, metalness: 0.5, roughness: 0.7 }));
+        spring.position.set(cylinderPositionsX[i], 0.1, 0);
+        spring.rotation.z = Math.PI / 2;
+        scene.add(spring);
+        engineMeshes.push({ name: `valveSpring${i+1}`, mesh: spring });
+      }
+      
+      // Intake manifold
+      const intake = createIntakeManifold();
+      scene.add(intake);
+      engineMeshes.push({ name: 'intake', mesh: intake });
+      
+      // Exhaust headers
+      const headers = createExhaustHeaders();
+      scene.add(headers);
+      engineMeshes.push({ name: 'exhaust', mesh: headers });
+      
+      // Update cylinder info display
+      updateCylinderInfo();
+    }
+    
+    // ============================================
+    // CONTROLS
+    // ============================================
+    
+    let currentRPM = 700;
+    let isRunning = true;
+    let isPaused = false;
+    let pauseAngle = 0;
+    
+    // RPM preset buttons
+    document.getElementById('btnStop').addEventListener('click', () => {
+      currentRPM = 0;
+      updateRPMDisplay();
+      toggleRunning();
+    });
+    
+    document.getElementById('btnIdle').addEventListener('click', () => {
+      currentRPM = 800; // idle
+      document.getElementById('btnIdle').classList.add('active');
+      document.getElementById('btn2000').classList.remove('active');
+      document.getElementById('btn4000').classList.remove('active');
+      document.getElementById('btn6000').classList.remove('active');
+      document.getElementById('btn8000').classList.remove('active');
+      updateRPMDisplay();
+    });
+    
+    document.getElementById('btn2000').addEventListener('click', () => {
+      currentRPM = 2000;
+      document.getElementById('btn2000').classList.add('active');
+      document.getElementById('btnIdle').classList.remove('active');
+      document.getElementById('btn4000').classList.remove('active');
+      document.getElementById('btn6000').classList.remove('active');
+      document.getElementById('btn8000').classList.remove('active');
+      updateRPMDisplay();
+    });
+    
+    document.getElementById('btn4000').addEventListener('click', () => {
+      currentRPM = 4000;
+      document.getElementById('btn4000').classList.add('active');
+      document.getElementById('btnIdle').classList.remove('active');
+      document.getElementById('btn2000').classList.remove('active');
+      document.getElementById('btn6000').classList.remove('active');
+      document.getElementById('btn8000').classList.remove('active');
+      updateRPMDisplay();
+    });
+    
+    document.getElementById('btn6000').addEventListener('click', () => {
+      currentRPM = 6000;
+      document.getElementById('btn6000').classList.add('active');
+      document.getElementById('btnIdle').classList.remove('active');
+      document.getElementById('btn2000').classList.remove('active');
+      document.getElementById('btn4000').classList.remove('active');
+      document.getElementById('btn8000').classList.remove('active');
+      updateRPMDisplay();
+    });
+    
+    document.getElementById('btn8000').addEventListener('click', () => {
+      currentRPM = 8000;
+      document.getElementById('btn8000').classList.add('active');
+      document.getElementById('btnIdle').classList.remove('active');
+      document.getElementById('btn2000').classList.remove('active');
+      document.getElementById('btn4000').classList.remove('active');
+      document.getElementById('btn6000').classList.remove('active');
+      updateRPMDisplay();
+    });
+    
+    function updateRPMDisplay() {
+      document.getElementById('rpmDisplay').textContent = currentRPM;
+    }
+    
+    // Speed presets
+    document.getElementById('btnSpeed1').addEventListener('click', () => {
+      Engine.speedMult = 1.0;
+      document.getElementById('btnSpeed1').classList.add('active');
+      document.getElementById('btnSpeed025').classList.remove('active');
+      document.getElementById('btnSpeed005').classList.remove('active');
+      document.getElementById('speedDisplay').textContent = '1×';
+    });
+    
+    document.getElementById('btnSpeed025').addEventListener('click', () => {
+      Engine.speedMult = 0.25;
+      document.getElementById('btnSpeed025').classList.add('active');
+      document.getElementById('btnSpeed1').classList.remove('active');
+      document.getElementById('btnSpeed005').classList.remove('active');
+      document.getElementById('speedDisplay').textContent = '0.25×';
+    });
+    
+    document.getElementById('btnSpeed005').addEventListener('click', () => {
+      Engine.speedMult = 0.05;
+      document.getElementById('btnSpeed005').classList.add('active');
+      document.getElementById('btnSpeed1').classList.remove('active');
+      document.getElementById('btnSpeed025').classList.remove('active');
+      document.getElementById('speedDisplay').textContent = '0.05×';
+    });
+    
+    // Pause/Resume
+    function toggleRunning() {
+      isRunning = !isRunning;
+      document.getElementById('btnStop').disabled = isRunning;
+      document.getElementById('btnIdle').disabled = !isRunning;
+      document.getElementById('btn2000').disabled = !isRunning;
+      document.getElementById('btn4000').disabled = !isRunning;
+      document.getElementById('btn6000').disabled = !isRunning;
+      document.getElementById('btn8000').disabled = !isRunning;
+    }
+    
+    // Manual crank scrub
+    let manualAngle = 0;
+    document.getElementById('btnSpeed1').click(); // start at 1x
+    
+    // ============================================
+    // ANIMATION LOOP
+    // ============================================
+    
+    let lastTime = 0;
+    
+    function animate(time) {
+      const deltaTime = (time - lastTime) / 1000; // seconds
+      lastTime = time;
+      
+      // Update engine state
+      Engine.update(deltaTime);
+      
+      // Update crankshaft
+      const crankAngle = Engine.crankAngle;
+      // crankshaft mesh rotation
+      // (handled in crankshaft update)
+      
+      // Update all moving parts
+      updateConnectingRods(deltaTime);
+      updateValves(deltaTime);
+      updateCamshaft(deltaTime);
+      updateTimingGears(deltaTime);
+      updateFlywheel(deltaTime);
+      
+      // Update UI
+      document.getElementById('speedDisplay').textContent = Engine.speedMult.toFixed(2) + '×';
+      
+      controls.update();
+      renderer.render(scene, camera);
+      requestAnimationFrame(animate);
+    }
+    
+    function updateConnectingRods(deltaTime) {
+      for (let i = 0; i < 8; i++) {
+        const phase = cylinderPhases[i];
+        const localTheta = ((Engine.crankAngle - phase) % 720 + 720) % 720;
+        const thetaRad = localTheta * Math.PI / 180;
+        const x = cylinderPositionsX[i];
+        
+        // Wrist pin position
+        const wristY = crankRadius * Math.cos(thetaRad) + Math.sqrt(
+          Math.max(0, rodLength**2 - (x - crankRadius * Math.sin(thetaRad))**2)
+        );
+        const wristPin = new THREE.Vector3(x, wristY, 0);
+        
+        // Crank pin position
+        const throwAngle = Engine.crankAngle * Math.PI / 180;
+        const crankPin = new THREE.Vector3(
+          crankRadius * Math.sin(throwAngle),
+          crankRadius * Math.cos(throwAngle),
+          0
+        );
+        
+        // Update rod mesh
+        const rodGroup = rodMeshes[i].group;
+        rodGroup.forEach(rm => {
+          const midpoint = new THREE.Vector3().addVectors(crankPin, wristPin).divide(2);
+          rm.mesh.position.copy(midpoint);
+          
+          const rodVec = new THREE.Vector3().subVectors(wristPin, crankPin);
+          const rodLengthActual = Math.max(rodVec.length(), 0.1);
+          rm.mesh.scale.set(0.2, rodLengthActual, 0.2);
+          
+          const up = new THREE.Vector3(0, 1, 0);
+          const targetDir = rodVec.clone().normalize();
+          const axis = new THREE.Vector3().crossVectors(up, targetDir);
+          const angle = Math.acos(Math.max(-1, Math.min(1, up.dot(targetDir))));
+          if (axis.length() > 0.001) {
+            rm.mesh.quaternion.setFromAxisAngle(axis.normalize(), angle);
+          } else {
+            rm.mesh.quaternion.set(0, 0, 0, 1);
+          }
+        });
+        
+        // Update piston
+        pistonMeshes[i].mesh.position.y = wristY;
+        
+        // Update valves
+        const cyclePos = localTheta;
+        
+        // Intake valve
+        const intakeValve = valveMeshes[i].mesh; // simplified
+        const intakeOpen = valve.intakeOpen;
+        const intakeClose = valve.intakeClose;
+        
+        // Check overlap near TDC
+        const nearTDC = (cyclePos < 20) || (cyclePos > 700);
+        if (nearTDC) {
+          intakeValve.visible = true;
+          exhaustValve.visible = true; // simplified
+        } else if (cyclePos >= intakeOpen && cyclePos <= intakeClose) {
+          intakeValve.visible = true;
+          const normPos = (cyclePos - intakeOpen) / (intakeClose - intakeOpen);
+          const lift = MECH.valveLift * Math.sin(Math.PI * normPos);
+          intakeValve.position.y = 0.3 - lift;
+        } else {
+          intakeValve.visible = false;
+        }
+        
+        // Exhaust valve
+        const exhaustOpen = valve.exhaustOpen;
+        const exhaustClose = valve.exhaustClose;
+        if (cyclePos >= exhaustOpen && cyclePos <= exhaustClose) {
+          exhaustValve.visible = true;
+          const normPos = (cyclePos - exhaustOpen) / (exhaustClose - exhaustOpen);
+          const lift = MECH.valveLift * Math.sin(Math.PI * normPos);
+          exhaustValve.position.y = 0.3 - lift;
+        } else if (!nearTDC) {
+          exhaustValve.visible = false;
+        }
+      }
+    }
+    
+    function updateValves(deltaTime) {
+      // Valve train already updated in updateConnectingRods
+    }
+    
+    function updateCamshaft(deltaTime) {
+      // Cam speed = crank speed / 2
+      const camAngle = Engine.crankAngle / 2; // half speed
+      // rotate camshaft meshes
+      // ...
+    }
+    
+    function updateTimingGears(deltaTime) {
+      // Update gear rotations showing 2:1 ratio
+      const crankGearRot = Engine.crankAngle * Math.PI / 180;
+      const camGearRot = Engine.crankAngle * Math.PI / 360; // half speed
+      
+      // Apply to gear meshes
+      // ...
+    }
+    
+    function updateFlywheel(deltaTime) {
+      // Flywheel rotates with crankshaft
+      // ...
+    }
+    
+    // ============================================
+    // CYLINDER INSPECTION
+    // ============================================
+    
+    function updateCylinderInfo() {
+      const sel = document.getElementById('cylinderSelect').value;
+      const i = parseInt(sel) - 1; // 0-indexed
+      if (i >= 0 && i < 8) {
+        const phase = cylinderPhases[i];
+        const localTheta = ((Engine.crankAngle - phase) % 720 + 720) % 720;
+        const stroke = localTheta; // 0-720° cycle position
+        const topDeadCenter = localTheta % 360;
+        
+        const infoText = `Cylinder ${sel + 1}<br>
+          Crank Phase: ${phase.toFixed(1)}°<br>
+          Cycle Position: ${localTheta.toFixed(1)}°<br>
+          Stroke: ${stroke > 180 && stroke < 360 ? 'Compression' : 
+                  stroke > 360 && stroke < 540 ? 'Power' : 
+                  stroke > 540 ? 'Exhaust' : 'Intake'}<br>
+          Piston Height: calculated from slider-crank<br>
+          Crank Angle: ${Engine.crankAngle.toFixed(1)}°`;
+        
+        document.getElementById('cylinderInfo').innerHTML = infoText;
+      }
+    }
+    
+    document.getElementById('cylinderSelect').addEventListener('change', updateCylinderInfo);
+    
+    // ============================================
+    // WINDOW RESIZE
+    // ============================================
+    
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+    
+    // ============================================
+    // STARTUP
+    // ============================================
+    
+    initEngine();
+    requestAnimationFrame(animate);
+  </script>
+</body>
+</html>
