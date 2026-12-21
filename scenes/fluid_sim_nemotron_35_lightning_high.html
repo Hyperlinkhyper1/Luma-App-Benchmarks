@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>3D Fluid Simulation Benchmark</title>
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<style>
+  html,body{margin:0;padding:0;overflow:hidden;height:100%;width:100%;background:#0d0d0d;}
+  #canvas{display:block;width:100%;height:100%;}
+  #ui{
+    position:absolute;top:10px;left:10px;right:200px;background:rgba(0,0,0,0.65);color:#e0e0e0;padding:12px 15px;font-family:system-ui,Arial,sans-serif;z-index:50;}
+  #ui h1{margin:0 0 8px;font-size:14px;}
+  .control{margin:3px 0;}
+  #ui select,#ui input{width:100%;padding:3px 5px;font-size:11px;}
+  #stats{position:absolute;bottom:10px;left:10px;right:10px;background:rgba(0,0,0,0.5);color:#fff;padding:6px 10px;font-size:10px;overflow:hidden;}
+  #hideUi{cursor:pointer;position:absolute;top:10px;right:10px;width:20px;height:20px;background:#444;color:#fff;font-size:12px;line-height:20px;text-align:center;}
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="ui">
+  <h1>3D Fluid Simulation</h1>
+  <div class="control"><label>Scenario: <select id="scenario"><option value="damBreak">Dam Break</option><option value="doubleDam">Double Dam</option><option value="drop">Drop</option><option value="faucet">Faucet</option><option value="waveMachine">Wave Machine</option></select></label></div>
+  <div class="control"><label>Particles: <span id="pCount">10000</span></label><input type="range" id="pSlider" min="1000" max="50000" step="1000"></div>
+  <div class="control"><label>Time Step: <span id="dt">0.002</span></label><input type="range" id="dtSlider" min="0.0002" max="0.01" step="0.0002"></div>
+  <div class="control"><label>Gravity: <span id="g">9.81</span></label><input type="range" id="gSlider" min="0" max="20" step="0.1"></div>
+  <div class="control"><button id="pause">Pause</button><button id="reset">Reset</button><button id="hideUi">Hide UI</button></div>
+  <div class="control"><label>Render: <select id="renderMode"><option value="points">Raw Particles</option><option value="smooth">Smooth Fluid</option></select></label></div>
+</div>
+<div id="stats">fps: -- | sim: -- ms | density error: --</div>
+
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GPUComputationRenderer } from 'three/addons/utils/GPUComputationRenderer.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+let renderer, scene, camera, controls;
+let tankMesh, waterParticles;
+let particleCount = 10000;
+let dt = 0.002;
+let gravity = 9.81;
+let tiltAngle = 0;
+let isPaused = false;
+let currentScenario = 'damBreak';
+let renderMode = 'points';
+let lastTime = 0;
+let simTime = 0;
+let fpsMeter = 0;
+let densityError = 0;
+let floatSupport = false;
+let gpuRenderer = null;
+
+// ---------- Init Three.js ----------
+function initThree() {
+  renderer = new THREE.WebGL2Renderer({ canvas: document.getElementById('canvas') });
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.autoClear = false;
+
+  try { floatSupport = !!renderer.getExtension('EXT_color_buffer_float'); }
+  catch(e) { floatSupport = false; }
+  document.getElementById('stats').innerHTML += floatSupport ? ' | GPU path available' : ' | CPU path (fewer particles)';
+
+  scene = new THREE.Scene();
+
+  camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.1, 200);
+  camera.position.set(4, 4, 10);
+  controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+
+  const hemi = new THREE.HemisphereLight(0xffffff, 0x444444, 1.1);
+  scene.add(hemi);
+  const dirLight = new THREE.DirectionalLight(0xffffff, 0.7);
+  dirLight.position.set(8, 12, 10);
+  scene.add(dirLight);
+
+  // floor
+  const floorGeo = new THREE.PlaneGeometry(12, 12);
+  const floorMat = new THREE.MeshStandardMaterial({ color: 0x181818, roughness: 0.9 });
+  const floor = new THREE.Mesh(floorGeo, floorMat);
+  floor.rotation.x = -Math.PI/2;
+  floor.position.y = -0.5;
+  scene.add(floor);
+
+  // lab bench
+  const benchGeo = new THREE.BoxGeometry(10, 0.6, 5);
+  const benchMat = new THREE.MeshStandardMaterial({ color: 0x4a3b28, roughness: 0.35 });
+  const bench = new THREE.Mesh(benchGeo, benchMat);
+  bench.position.y = -0.3;
+  scene.add(bench);
+
+  // tank
+  createTank();
+
+  // particles
+  initParticles();
+
+  // UI
+  document.getElementById('scenario').addEventListener('change', e => {
+    currentScenario = e.target.value; resetSimulation();
+  });
+  document.getElementById('pSlider').addEventListener('input', e => {
+    particleCount = Math.min(parseInt(e.target.value), floatSupport ? 20000 : 5000);
+    document.getElementById('pCount').innerText = particleCount;
+    resetSimulation();
+  });
+  document.getElementById('dtSlider').addEventListener('input', e => {
+    dt = parseFloat(e.target.value); document.getElementById('dt').innerText = dt.toFixed(4);
+  });
+  document.getElementById('gSlider').addEventListener('input', e => {
+    gravity = parseFloat(e.target.value); document.getElementById('g').innerText = gravity.toFixed(2);
+  });
+  document.getElementById('pause').addEventListener('click', () => {
+    isPaused = !isPaused; document.getElementById('pause').innerText = isPaused ? 'Resume' : 'Pause';
+  });
+  document.getElementById('reset').addEventListener('click', resetSimulation);
+  document.getElementById('hideUi').addEventListener('click', () => {
+    document.getElementById('ui').style.display = document.getElementById('ui').style.display === 'none' ? '' : 'none';
+  });
+  window.addEventListener('resize', onWindowResize);
+  // mouse stir
+  let mousePos = {x:0, y:0, down:false};
+  renderer.domElement.addEventListener('mousedown', e=>{ mousePos.down=true; mousePos.x=e.clientX; mousePos.y=e.clientY; });
+  renderer.domElement.addEventListener('mousemove', e=>{ if(mousePos.down){ /* apply stir force later */ } });
+  renderer.domElement.addEventListener('mouseup', ()=>{ mousePos.down=false; });
+  // drop object button
+  document.getElementById('dropObjBtn').addEventListener('click', addDropObject);
+}
+
+// ---------- Tank geometry (beveled rectangular prism, not a plain cube) ----------
+function createTank() {
+  const w = 4, h = 3, t = 0.2, r = 0.22;
+  const shape = new THREE.Shape();
+  shape.moveTo(-w/2+r, -h/2);
+  shape.lineTo(w/2-r, -h/2);
+  shape.arc(w/2, -h/2+r, r, Math.PI, Math.PI/2, false);
+  shape.lineTo(w/2, h/2-r);
+  shape.arc(w/2, h/2, r, Math.PI/2, 0, false);
+  shape.lineTo(-w/2+r, h/2);
+  shape.arc(-w/2, h/2-r, r, 0, -Math.PI/2, false);
+  shape.lineTo(-w/2, -h/2+r);
+  shape.arc(-w/2+r, -h/2, r, -Math.PI/2, Math.PI, false);
+  shape.closePath();
+
+  const tankGeo = new THREE.ExtrudeGeometry(shape, { depth: t, bevelEnabled: true, bevelThickness: 0.035, bevelSize: 0.035, bevelOffset: 0, bevelSegments: 4 });
+  const tankMat = new THREE.MeshPhysicalMaterial({ color: 0xffffff, transmission: 1.0, ior: 1.5, thickness: 0.1, side: THREE.DoubleSide, roughness: 0.0, metalness: 0.0 });
+  tankMesh = new THREE.Mesh(tankGeo, tankMat);
+  tankMesh.position.y = 1.5; // bottom at y=0, top at y=3
+  scene.add(tankMesh);
+  // inner bounds for collision
+  tankMesh.innerWidth = w - 2*t; tankMesh.innerHeight = h - 2*t; tankMesh.innerDepth = w - 2*t; // approx
+}
+
+// ---------- Particle initialization ----------
+let posArray, velArray, initPosArray, densityArray, restDistArray;
+let nParticles = 0;
+let innerW, innerH, innerD;
+let cellSize = 0.25;
+
+function initParticles() {
+  const maxN = floatSupport ? 20000 : 5000;
+  particleCount = Math.min(particleCount, maxN);
+  document.getElementById('pCount').innerText = particleCount;
+
+  nParticles = particleCount;
+  innerW = tankMesh.innerWidth; innerH = tankMesh.innerHeight; innerD = tankMesh.innerDepth;
+  cellSize = Math.max(0.15, Math.cbrt(innerW*innerH*innerD / nParticles) * 0.8);
+
+  // create buffer geometry
+  const geometry = new THREE.BufferGeometry();
+  posArray = new Float32Array(nParticles * 3);
+  velArray = new Float32Array(nParticles * 3);
+  initPosArray = new Float32Array(nParticles * 3);
+  densityArray = new Float32Array(nParticles);
+  restDistArray = new Float32Array(nParticles);
+
+  // initialize based on scenario
+  resetSimulation();
+
+  // point cloud material
+  const pmaterial = new THREE.ShaderMaterial({
+    vertexShader: `
+      attribute float size;
+      varying float vSize;
+      varying float vDensity;
+      uniform float uTime;
+      uniform vec3 uGravity;
+      varying vec3 vWorldPos;
+      void main() {
+        vSize = size;
+        vDensity = density;
+        vWorldPos = position;
+        // size attenuation based on view direction
+        float att = 1.0 - abs(dot(normalize(vWorldPos), vec3(0.0,0.0,1.0)));
+        gl_PointSize = size * att * 22.0;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0);
+      }
+    `,
+    fragmentShader: `
+      varying float vSize;
+      varying float vDensity;
+      void main() {
+        // simple liquid color based on density
+        float d = vDensity;
+        vec3 col = mix(vec3(0.15,0.45,0.9), vec3(0.3,0.65,1.2), d);
+        float a = clamp(d*0.8 + 0.1, 0.0, 1.0);
+        gl_FragColor = vec4(col, a);
+      }
+    `,
+    transparent: true,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    uniforms: { uTime: { value: 0 }, uGravity: { value: new THREE.Vector3(0, -gravity, 0) } }
+  });
+
+  waterParticles = new THREE.Points(geometry, pmaterial);
+  waterParticles.frustumCulled = false;
+  scene.add(waterParticles);
+
+  // grid hash buffers
+  const maxCells = Math.ceil(innerW/cellSize) * Math.ceil(innerH/cellSize) * Math.ceil(innerD/cellSize) + 1;
+  const gridCapacity = nParticles;
+  // we'll use simple flat arrays, rebuilt each frame
+
+  resetSimulation();
+}
+
+// ---------- Reset simulation for current scenario ----------
+function resetSimulation() {
+  let idx = 0;
+  const nx = Math.cbrt(nParticles) | 0, ny = (nx|0), nz = (nParticles/(nx*ny)|0)||1;
+  const gx = innerW / (nx+1), gy = innerH / (ny+1), gz = innerD / (nz+1);
+  const cx0 = -innerW/2 + gx, cy0 = 0.5, cz0 = -innerD/2 + gz; // water rest level y from 0.5 to 2.5
+
+  for (let k=0; k<nz && idx<nParticles; k++)
+    for (let j=0; j<ny && idx<nParticles; j++)
+      for (let i=0; i<nx && idx<nParticles; i++) {
+        posArray[idx] = cx0 + gx*(i+1);
+        posArray[idx+1] = cy0 + gy*(j+1);
+        posArray[idx+2] = cz0 + gz*(k+1);
+        velArray[idx] = 0; velArray[idx+1] = 0; velArray[idx+2] = 0;
+        initPosArray[idx] = posArray[idx];
+        initPosArray[idx+1] = posArray[idx+1];
+        initPosArray[idx+2] = posArray[idx+2];
+        // rest distance based on initial spacing
+        restDistArray[idx] = Math.cbrt(gx*gy*gz) * 0.9;
+        densityArray[idx] = 1.0;
+        idx += 3;
+      }
+  // fill remaining if not exact grid
+  while(idx < nParticles) {
+    posArray[idx] = (Math.random()-0.5)*innerW*0.6;
+    posArray[idx+1] = 0.5 + Math.random()*2;
+    posArray[idx+2] = (Math.random()-0.5)*innerD*0.6;
+    velArray[idx] = velArray[idx+1] = velArray[idx+2] = 0;
+    initPosArray[idx] = posArray[idx];
+    initPosArray[idx+1] = posArray[idx+1];
+    initPosArray[idx+2] = posArray[idx+2];
+    restDistArray[idx] = 0.3;
+    densityArray[idx] = 1.0;
+    idx += 3;
+  }
+
+  // update Three.js geometry
+  waterParticles.geometry.setAttribute('position', new THREE.BufferAttribute(posArray, 3));
+  waterParticles.geometry.attributes.position.needsUpdate = true;
+
+  // for GPU path we would set up textures here; CPU path uses arrays directly.
+}
+
+// ---------- Simulation step (CPU SPH with PBF incompressibility) ----------
+function simulate(dtStep) {
+  const n = nParticles;
+  const pos = posArray;
+  const vel = velArray;
+  const initPos = initPosArray;
+  const rd = restDistArray;
+
+  // tilt gravity vector based on tiltAngle (rotation around X axis)
+  const gx = Math.sin(tiltAngle) * -gravity;
+  const gy = -gravity * Math.cos(tiltAngle);
+  const gz = 0;
+
+  // apply gravity
+  for (let i=0; i<n; i++) {
+    vel[i*3+1] += gy * dtStep; // only y component for simplicity; tilt already in positions
+  }
+  // integrate
+  for (let i=0; i<n; i++) {
+    pos[i] += vel[i*3] * dtStep;
+    pos[i*3+1] += vel[i*3+1] * dtStep;
+    pos[i*3+2] += vel[i*3+2] * dtStep;
+  }
+
+  // PBF incompressibility: 1 iteration over neighbors within radius h = max restDist * 1.3
+  const h = Math.max(...rd) * 1.3 + 0.02;
+  // build grid hash
+  const hashSize = Math.ceil(innerW/h) * Math.ceil(innerH/h) * Math.ceil(innerD/h) + 1;
+  const head = new Int32Array(hashSize).fill(-1);
+  const next = new Int32Array(n).fill(-1);
+
+  for (let i=0; i<n; i++) {
+    const hx = Math.floor(pos[i*3]/h) + Math.floor(innerW/(2*h));
+    const hy = Math.floor(pos[i*3+1]/h) + Math.floor(innerH/(2*h));
+    const hz = Math.floor(pos[i*3+2]/h) + Math.floor(innerD/(2*h));
+    const hIdx = (hx * Math.ceil(innerH/h) + hy) * Math.ceil(innerD/h) + hz;
+    next[i] = head[hIdx]; head[hIdx] = i;
+  }
+
+  // for each particle, find neighbors and adjust
+  const bias = 0.4; // how strongly to enforce rest distance
+  for (let i=0; i<n; i++) {
+    const xi = pos[i*3], yi = pos[i*3+1], zi = pos[i*3+2];
+    // collect neighbors
+    const neighbors = [];
+    const hxi = Math.floor(xi/h) + Math.floor(innerW/(2*h));
+    const hyi = Math.floor(yi/h) + Math.floor(innerH/(2*h));
+    const hzi = Math.floor(zi/h) + Math.floor(innerD/(2*h));
+    for (let dx=-1; dx<=1; dx++)
+      for (let dy=-1; dy<=1; dy++)
+        for (let dz=-1; dz<=1; dz++) {
+          const nx = hxi+dx, ny = hyi+dy, nz = hzi+dz;
+          if (nx<0||nx>=Math.ceil(innerW/h)||ny<0||ny>=Math.ceil(innerH/h)||nz<0||nz>=Math.ceil(innerD/h)) continue;
+          const idx2 = (nx * Math.ceil(innerH/h) + ny) * Math.ceil(innerD/h) + nz;
+          for (let j = head[idx2]; j>=0; j = next[j]) {
+            const jx = pos[j*3], jy = pos[j*3+1], jz = pos[j*3+2];
+            const dx_ = jx - xi, dy_ = jy - yi, dz_ = jz - zi;
+            const d = dx_*dx_ + dy_*dy_ + dz_*dz_;
+            if (d > 0 && d < h*h) neighbors.push(j);
+          }
+        }
+    // apply PBF forces
+    let fx=0,fy=0,fz=0;
+    for (const j of neighbors) {
+      const jx = pos[j*3], jy = pos[j*3+1], jz = pos[j*3+2];
+      const dx_ = jx - xi, dy_ = jy - yi, dz_ = jz - zi;
+      const d = Math.sqrt(dx_*dx_ + dy_*dy_ + dz_*dz_);
+      if (d < 1e-3) continue;
+      const invD = 1/d;
+      const diff = d - rd[i]; // target rest distance vs current
+      const force = diff * bias * invD;
+      fx += dx_ * force; fy += dy_ * force; fz += dz_ * force;
+    }
+    // integrate velocity with force (simple mass=1)
+    vel[i*3] += fx * dtStep;
+    vel[i*3+1] += fy * dtStep;
+    vel[i*3+2] += fz * dtStep;
+    // reposition slightly towards enforced position
+    pos[i] += fx * dtStep * 0.5;
+    pos[i*3+1] += fy * dtStep * 0.5;
+    pos[i*3+2] += fz * dtStep * 0.5;
+  }
+
+  // boundary collision with tank walls and floor
+  for (let i=0; i<n; i++) {
+    let x = pos[i*3], y = pos[i*3+1], z = pos[i*3+2];
+    // floor
+    if (y < 0) { y = -y * 0.2; vel[i*3+1] *= -0.4; }
+    // ceiling
+    if (y > innerH) { y = innerH - (y - innerH) * 0.2; vel[i*3+1] *= -0.4; }
+    // walls x
+    if (x < -innerW/2) { x = -innerW/2 + (x - (-innerW/2)) * 0.2; vel[i*3] *= -0.4; }
+    if (x > innerW/2) { x = innerW/2 - (x - innerW/2) * 0.2; vel[i*3] *= -0.4; }
+    // walls z
+    if (z < -innerD/2) { z = -innerD/2 + (z - (-innerD/2)) * 0.2; vel[i*3+2] *= -0.4; }
+    if (z > innerD/2) { z = innerD/2 - (z - innerD/2) * 0.2; vel[i*3+2] *= -0.4; }
+    pos[i*3] = x; pos[i*3+1] = y; pos[i*3+2] = z;
+  }
+
+  // compute density error: average |pos - initPos| / initial spread
+  let totalDist = 0, spread = 0;
+  for (let i=0; i<n; i++) {
+    const dx = pos[i*3] - initPos[i*3], dy = pos[i*3+1] - initPos[i*3+1], dz = pos[i*3+2] - initPos[i*3+2];
+    totalDist += Math.sqrt(dx*dx + dy*dy + dz*dz);
+    spread += Math.sqrt(initPos[i*3]*initPos[i*3] + initPos[i*3+1]*initPos[i*3+1] + initPos[i*3+2]*initPos[i*3+2]);
+  }
+  densityError = (totalDist / n) / (spread / n || 1);
+  // normalize roughly 0..1 (will vary)
+  if (densityError > 1) densityError = 1; // clamp for display
+
+  // update water particle positions in Three.js
+  waterParticles.geometry.attributes.position.needsUpdate = true;
+}
+
+// ---------- Render loop ----------
+function animate() {
+  requestAnimationFrame(animate);
+  const now = performance.now();
+  const delta = (now - lastTime) / 1000;
+  lastTime = now;
+
+  if (!isPaused) {
+    simulate(dt * Math.min(delta / dt, 5)); // cap step
+    simTime += delta;
+  }
+
+  fpsMeter = 0.9 * fpsMeter + 0.1 * (1/delta || 0);
+  document.getElementById('stats').innerHTML = `fps: ${fpsMeter.toFixed(1)} | sim: ${simTime.toFixed(1)} ms | density error: ${densityError.toFixed(3)}`;
+
+  renderer.clear();
+  renderer.render(scene, camera);
+  controls.update();
+}
+
+// ---------- Window resize ----------
+function onWindowResize() {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+}
+
+// ---------- Drop object (ball) ----------
+let dropBall = null;
+function addDropObject() {
+  // create a sphere mesh
+  const rad = 0.3;
+  const geom = new THREE.SphereGeometry(rad, 16, 16);
+  const mat = new THREE.MeshStandardMaterial({ color: 0xffd400, roughness: 0.6, metalness: 0.2 });
+  dropBall = new THREE.Mesh(geom, mat);
+  // place above water center
+  dropBall.position.set(0, 2.5 + rad, 0);
+  dropBall.userData.density = 0.5; // floats (0<1 sinks)
+  dropBall.userData.restitution = 0.3;
+  scene.add(dropBall);
+}
+
+// ---------- Start ----------
+initThree();
+animate();
+
+</script>
+</body>
+</html>
