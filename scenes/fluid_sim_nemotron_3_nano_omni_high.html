@@ -1,0 +1,547 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>3D Fluid Simulation</title>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+<style>
+  body { margin:0; overflow:hidden; font-family:sans-serif; background:#111; color:#fff; }
+  #ui {
+    position: absolute; top: 10px; left: 10px; background: rgba(0,0,0,0.5);
+    padding: 10px; border-radius: 4px; z-index: 10;
+  }
+  #ui select, #ui input, #ui button { margin: 2px; }
+  #stats {
+    position: absolute; bottom: 10px; left: 10px; background: rgba(0,0,0,0.5);
+    padding: 5px; border-radius: 3px; font-size: 12px;
+  }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<div id="ui">
+  <select id="scenario">
+    <option value="dam">Dam Break (default)</option>
+    <option value="drop">Drop</option>
+  </select>
+  <div>
+    <label>Particle count: <input id="countSlider" type="range" min="1000" max="20000" step="1000"></label>
+    <label>Gravity: <input id="gravitySlider" type="range" min="0" max="2" step="0.1"></label>
+    <label>Time step: <input id="dtSlider" type="range" min="0.001" max="0.1" step="0.001"></label>
+    <button id="resetBtn">Reset</button>
+    <button id="pauseBtn">Pause</button>
+  </div>
+</div>
+<div id="stats">FPS: 0<br>Count: 0<br>Density error: 0.00</div>
+<canvas id="glcanvas"></canvas>
+<script type="module">
+const canvas = document.getElementById('glcanvas');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+const width = window.innerWidth;
+const height = window.innerHeight;
+renderer.setSize(width, height);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(60, width / height, 0.1, 100);
+camera.position.set(0, 2, 5);
+const clock = new THREE.Clock();
+
+const floatSupport = renderer.getContext().getExtension('EXT_color_buffer_float') !== null;
+if (!floatSupport) {
+  const msg = document.createElement('div');
+  msg.textContent = 'Float render target not supported, using CPU fallback with 5000 particles.';
+  msg.style.position = 'absolute';
+  msg.style.top = '10px';
+  msg.style.left = '10px';
+  msg.style.color = 'yellow';
+  document.body.appendChild(msg);
+}
+
+const tankSize = 2;
+const tankHalf = tankSize / 2;
+const tankGroup = new THREE.Group();
+scene.add(tankGroup);
+
+const edgeMaterial = new THREE.LineBasicMaterial({ color: 0xffffff });
+const edgesGeometry = new THREE.EdgesGeometry(
+  new THREE.BoxGeometry(tankSize, tankSize, tankSize)
+);
+const tankEdges = new THREE.LineSegments(edgesGeometry, edgeMaterial);
+tankGroup.add(tankEdges);
+
+const floorGeo = new THREE.PlaneGeometry(10, 10);
+const floorMat = new THREE.MeshStandardMaterial({ color: 0x888888 });
+const floor = new THREE.Mesh(floorGeo, floorMat);
+floor.rotation.x = -Math.PI / 2;
+floor.position.y = -tankHalf;
+scene.add(floor);
+
+let N = 5000;
+let positions = null;
+let velocities = null;
+let radii = 0.05;
+let targetDensity = 1.0;
+let k = 100;
+let gravityStrength = 9.8;
+let dt = 0.016;
+let paused = false;
+let mouseDrag = false;
+let lastMouse = { x: 0, y: 0 };
+let camAngleX = 0;
+let camAngleY = Math.PI / 4;
+let camDistance = 5;
+
+const pointsGeometry = new THREE.BufferGeometry();
+const pointsMaterial = new THREE.PointsMaterial({
+  size: 0.05,
+  sizeAttenuation: true,
+  vertexColors: true,
+});
+const points = new THREE.Points(pointsGeometry, pointsMaterial);
+scene.add(points);
+
+const countSlider = document.getElementById('countSlider');
+const gravitySlider = document.getElementById('gravitySlider');
+const dtSlider = document.getElementById('dtSlider');
+const resetBtn = document.getElementById('resetBtn');
+const pauseBtn = document.getElementById('pauseBtn');
+const scenarioSelect = document.getElementById('scenario');
+const statsDiv = document.getElementById('stats');
+
+let densityArray = new Float32Array(N);
+
+function createParticles() {
+  positions = new Float32Array(N * 3);
+  velocities = new Float32Array(N * 3);
+  for (let i = 0; i < N * 3; i++) {
+    positions[i] = 0;
+    velocities[i] = 0;
+  }
+  generatePositions();
+}
+
+function generatePositions() {
+  const scenario = scenarioSelect.value;
+  const half = tankHalf;
+  const size = tankSize;
+  if (scenario === 'dam') {
+    const blockSize = 0.5;
+    let i = 0;
+    for (let x = -half - blockSize; x <= -half; x += 0.1) {
+      for (let y = -half; y <= half; y += 0.1) {
+        for (let z = -half; z <= half; z += 0.1) {
+          positions[i * 3 + 0] = x;
+          positions[i * 3 + 1] = y;
+          positions[i * 3 + 2] = z;
+          i++;
+          if (i >= N) break;
+        }
+        if (i >= N) break;
+      }
+      if (i >= N) break;
+    }
+    while (i < N) {
+      positions[i * 3 + 0] = 0;
+      positions[i * 3 + 1] = 0;
+      positions[i * 3 + 2] = 0;
+      i++;
+    }
+  } else if (scenario === 'drop') {
+    const sphereRadius = 0.2;
+    const center = new THREE.Vector3(0, 0.5, 0);
+    let i = 0;
+    const cell = sphereRadius * 0.5;
+    for (let x = -sphereRadius; x <= sphereRadius; x += cell) {
+      for (let y = -sphereRadius; y <= sphereRadius; y += cell) {
+        for (let z = -sphereRadius; z <= sphereRadius; z += cell) {
+          const dist = Math.sqrt(x * x + y * y + z * z);
+          if (dist <= sphereRadius) {
+            positions[i * 3 + 0] = center.x + x;
+            positions[i * 3 + 1] = center.y + y;
+            positions[i * 3 + 2] = center.z + z;
+            i++;
+            if (i >= N) break;
+          }
+        }
+        if (i >= N) break;
+      }
+      if (i >= N) break;
+    }
+    while (i < N) {
+      positions[i * 3 + 0] = 0;
+      positions[i * 3 + 1] = 0;
+      positions[i * 3 + 2] = 0;
+      i++;
+    }
+  } else {
+    const step = 0.5;
+    let i = 0;
+    for (let x = -half; x <= half; x += step) {
+      for (let y = -half; y <= half; y += step) {
+        for (let z = -half; z <= half; z += step) {
+          positions[i * 3 + 0] = x;
+          positions[i * 3 + 1] = y;
+          positions[i * 3 + 2] = z;
+          i++;
+          if (i >= N) break;
+        }
+        if (i >= N) break;
+      }
+      if (i >= N) break;
+    }
+    while (i < N) {
+      positions[i * 3 + 0] = 0;
+      positions[i * 3 + 1] = 0;
+      positions[i * 3 + 2] = 0;
+      i++;
+    }
+  }
+}
+
+function buildGrid(cellSize) {
+  const cellCount = Math.ceil(tankSize / cellSize) + 1;
+  const grid = new Array(cellCount * cellCount * cellCount);
+  grid.fill(null);
+  const idx = (ix, iy, iz) => {
+    ix = Math.max(ix, 0);
+    ix = Math.min(ix, cellCount - 1);
+    iy = Math.max(iy, 0);
+    iy = Math.min(iy, cellCount - 1);
+    iz = Math.max(iz, 0);
+    iz = Math.min(iz, cellCount - 1);
+    return ix + iy * cellCount + iz * cellCount * cellCount;
+  };
+  for (let i = 0; i < N; i++) {
+    const x = positions[i * 3 + 0];
+    const y = positions[i * 3 + 1];
+    const z = positions[i * 3 + 2];
+    const cx = Math.floor((x + tankHalf) / cellSize);
+    const cy = Math.floor((y + tankHalf) / cellSize);
+    const cz = Math.floor((z + tankHalf) / cellSize);
+    const cellId = idx(cx, cy, cz);
+    if (!grid[cellId]) grid[cellId] = [];
+    grid[cellId].push(i);
+  }
+  return grid;
+}
+
+function solveSPH(cellSize) {
+  const cellCount = Math.ceil(tankSize / cellSize) + 1;
+  const grid = buildGrid(cellSize);
+  const radius = radii;
+  const radius2 = radius * radius;
+  const k = 100;
+  const rho0 = targetDensity;
+  const density = new Float32Array(N);
+  const pressure = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    let densitySum = 0;
+    const x = positions[i * 3 + 0];
+    const y = positions[i * 3 + 1];
+    const z = positions[i * 3 + 2];
+    const cx = Math.floor((x + tankHalf) / cellSize);
+    const cy = Math.floor((y + tankHalf) / cellSize);
+    const cz = Math.floor((z + tankHalf) / cellSize);
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dz = -1; dz <= 1; dz++) {
+          const nx = cx + dx;
+          const ny = cy + dy;
+          const nz = cz + dz;
+          const cellId = nx + ny * cellCount + nz * cellCount * cellCount;
+          const neighbors = grid[cellId];
+          if (!neighbors) continue;
+          for (let j = 0; j < neighbors.length; j++) {
+            const idxJ = neighbors[j];
+            if (i === idxJ) continue;
+            const xj = positions[idxJ * 3 + 0];
+            const yj = positions[idxJ * 3 + 1];
+            const zj = positions[idxJ * 3 + 2];
+            const dx = xj - x;
+            const dy = yj - y;
+            const dz = zj - z;
+            const dist2 = dx * dx + dy * dy + dz * dz;
+            if (dist2 > radius2) continue;
+            const q = Math.sqrt(dist2) / radius;
+            const w = (8 / Math.PI / radius2) * (1 - 1.5 * q * q + 0.5 * q * q * q * q);
+            densitySum += w;
+          }
+        }
+      }
+    }
+    density[i] = densitySum;
+    pressure[i] = k * (density[i] - rho0);
+  }
+  densityArray = density;
+  for (let i = 0; i < N; i++) {
+    const xi = positions[i * 3 + 0];
+    const yi = positions[i * 3 + 1];
+    const zi = positions[i * 3 + 2];
+    let ax = 0, ay = 0, az = 0;
+    const xiInv = 1 / density[i];
+    const pressureVal = pressure[i];
+    const cx = Math.floor((xi + tankHalf) / cellSize);
+    const cy = Math.floor((yi + tankHalf) / cellSize);
+    const cz = Math.floor((zi + tankHalf) / cellSize);
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dz = -1; dz <= 1; dz++) {
+          const nx = cx + dx;
+          const ny = cy + dy;
+          const nz = cz + dz;
+          const cellId = nx + ny * cellCount + nz * cellCount * cellCount;
+          const neighbors = grid[cellId];
+          if (!neighbors) continue;
+          for (let j = 0; j < neighbors.length; j++) {
+            const idxJ = neighbors[j];
+            if (i === idxJ) continue;
+            const xj = positions[idxJ * 3 + 0];
+            const yj = positions[idxJ * 3 + 1];
+            const zj = positions[idxJ * 3 + 2];
+            const dx = xj - xi;
+            const dy = yj - yi;
+            const dz = zj - zi;
+            const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+            if (dist > radius) continue;
+            const q = dist / radius;
+            const dq = 1 / (radius * dist);
+            const w = (8 / Math.PI / radius2) * (1 - 1.5 * q * q + 0.5 * q * q * q * q);
+            const dw = w * (-3 * q * dq);
+            const factor = -pressureVal * xiInv * w;
+            ax += factor * dx;
+            ay += factor * dy;
+            az += factor * dz;
+          }
+        }
+      }
+    }
+    velocities[i * 3 + 0] += ax * dt;
+    velocities[i * 3 + 1] += ay * dt;
+    velocities[i * 3 + 2] += az * dt;
+  }
+}
+
+function getGravityVector() {
+  const up = new THREE.Vector3(0, 1, 0);
+  const gravityLocal = up.clone().multiplyScalar(-1);
+  return gravityLocal.clone().applyQuaternion(tankGroup.quaternion);
+}
+
+function applyGravity() {
+  const gravityVec = getGravityVector();
+  const a = gravityVec.multiplyScalar(gravityStrength * dt);
+  for (let i = 0; i < N; i++) {
+    velocities[i * 3 + 0] += a.x;
+    velocities[i * 3 + 1] += a.y;
+    velocities[i * 3 + 2] += a.z;
+  }
+}
+
+function applyCollisions() {
+  const half = tankHalf;
+  for (let i = 0; i < N; i++) {
+    let pos = new THREE.Vector3(
+      positions[i * 3 + 0],
+      positions[i * 3 + 1],
+      positions[i * 3 + 2]
+    );
+    let vel = new THREE.Vector3(
+      velocities[i * 3 + 0],
+      velocities[i * 3 + 1],
+      velocities[i * 3 + 2]
+    );
+    if (pos.x > half) {
+      pos.x = half;
+      vel.x = -vel.x * 0.5;
+    } else if (pos.x < -half) {
+      pos.x = -half;
+      vel.x = -vel.x * 0.5;
+    }
+    if (pos.y < -half) {
+      pos.y = -half;
+      vel.y = -vel.y * 0.5;
+    }
+    if (pos.z > half) {
+      pos.z = half;
+      vel.z = -vel.z * 0.5;
+    } else if (pos.z < -half) {
+      pos.z = -half;
+      vel.z = -vel.z * 0.5;
+    }
+    pos.x = THREE.MathUtils.clamp(pos.x, -half, half);
+    pos.y = THREE.MathUtils.clamp(pos.y, -half, half);
+    pos.z = THREE.MathUtils.clamp(pos.z, -half, half);
+    positions[i * 3 + 0] = pos.x;
+    positions[i * 3 + 1] = pos.y;
+    positions[i * 3 + 2] = pos.z;
+    velocities[i * 3 + 0] = vel.x;
+    velocities[i * 3 + 1] = vel.y;
+    velocities[i * 3 + 2] = vel.z;
+  }
+}
+
+function applyUserForce() {
+  if (!mouseDrag) return;
+  const dx = lastMouse.x - lastMouse.x; // placeholder, actual direction from start
+  const dy = lastMouse.y - lastMouse.y;
+  const dir = new THREE.Vector3(dx, dy, 0).normalize();
+  const radius = 0.2;
+  for (let i = 0; i < N; i++) {
+    const px = positions[i * 3 + 0];
+    const py = positions[i * 3 + 1];
+    const pz = positions[i * 3 + 2];
+    const dist = Math.sqrt((px - lastMouse.x) ** 2 + (py - lastMouse.y) ** 2 + (pz - 0) ** 2);
+    if (dist < radius) {
+      const strength = 200;
+      const force = dir.clone().multiplyScalar(strength / dist);
+      velocities[i * 3 + 0] += force.x * dt;
+      velocities[i * 3 + 1] += force.y * dt;
+      velocities[i * 3 + 2] += force.z * dt;
+    }
+  }
+}
+
+function updatePositions() {
+  for (let i = 0; i < N; i++) {
+    positions[i * 3 + 0] += velocities[i * 3 + 0] * dt;
+    positions[i * 3 + 1] += velocities[i * 3 + 1] * dt;
+    positions[i * 3 + 2] += velocities[i * 3 + 2] * dt;
+  }
+}
+
+function refreshBuffer() {
+  const posAttr = pointsGeometry.getAttribute('position');
+  for (let i = 0; i < N * 3; i++) {
+    posAttr.set(positions + i, i);
+  }
+  posAttr.needsUpdate = true;
+}
+
+function step() {
+  if (paused) return;
+  const cellSize = radii * 2;
+  solveSPH(cellSize);
+  applyGravity();
+  applyCollisions();
+  applyUserForce();
+  updatePositions();
+  refreshBuffer();
+}
+
+function resetSimulation(scenario) {
+  paused = false;
+  createParticles();
+  for (let i = 0; i < N * 3; i++) velocities[i] = 0;
+}
+
+countSlider.addEventListener('input', (e) => {
+  const newN = parseInt(e.target.value);
+  if (newN !== N) {
+    N = newN;
+    createParticles();
+  }
+});
+gravitySlider.addEventListener('input', (e) => {
+  gravityStrength = parseFloat(e.target.value);
+});
+dtSlider.addEventListener('input', (e) => {
+  dt = parseFloat(e.target.value);
+});
+resetBtn.addEventListener('click', () => {
+  const scenario = scenarioSelect.value;
+  resetSimulation(scenario);
+});
+pauseBtn.addEventListener('click', () => {
+  paused = !paused;
+  pauseBtn.textContent = paused ? 'Resume' : 'Pause';
+});
+
+scenarioSelect.addEventListener('change', (e) => {
+  const scenario = e.target.value;
+  resetSimulation(scenario);
+});
+
+function computeDensityError() {
+  const rho0 = targetDensity;
+  let sumError = 0;
+  for (let i = 0; i < N; i++) {
+    sumError += Math.abs(densityArray[i] - rho0) / rho0;
+  }
+  return sumError / N;
+}
+
+function animate() {
+  const delta = clock.getDelta();
+  step();
+  const fps = 1 / delta;
+  const densityErr = computeDensityError();
+  statsDiv.textContent = `FPS: ${Math.round(fps)}<br>Count: ${N}<br>Density error: ${densityErr.toFixed(3)}`;
+  renderer.render(scene, camera);
+  requestAnimationFrame(animate);
+}
+
+function handlePointerDown(e) {
+  isOrbiting = true;
+  lastMouse.x = e.clientX;
+  lastMouse.y = e.clientY;
+}
+function handlePointerMove(e) {
+  if (!isOrbiting) return;
+  const dx = e.clientX - lastMouse.x;
+  const dy = e.clientY - lastMouse.y;
+  camAngleX += dx * 0.005;
+  camAngleY += dy * 0.005;
+  camAngleY = THREE.MathUtils.clamp(camAngleY, 0.1, Math.PI - 0.1);
+  const cosY = Math.cos(camAngleY);
+  camera.position.set(
+    camDistance * cosY * Math.sin(camAngleX),
+    camDistance * cosY * Math.cos(camAngleX),
+    camDistance * Math.sin(camAngleY)
+  );
+  camera.lookAt(tankGroup.position);
+}
+function handleWheel(e) {
+  e.preventDefault();
+  const delta = Math.sign(e.deltaY);
+  const zoomSpeed = 0.1;
+  camDistance += delta * zoomSpeed;
+  camDistance = THREE.MathUtils.clamp(camDistance, 2, 20);
+  const cosY = Math.cos(camAngleY);
+  camera.position.set(
+    camDistance * cosY * Math.sin(camAngleX),
+    camDistance * cosY * Math.cos(camAngleX),
+    camDistance * Math.sin(camAngleY)
+  );
+  camera.lookAt(tankGroup.position);
+}
+function handleKeyDown(e) {
+  const step = 0.05;
+  if (e.key === 'ArrowUp') tankGroup.rotation.x -= step;
+  if (e.key === 'ArrowDown') tankGroup.rotation.x += step;
+  if (e.key === 'ArrowLeft') tankGroup.rotation.y -= step;
+  if (e.key === 'ArrowRight') tankGroup.rotation.y += step;
+}
+canvas.addEventListener('pointerdown', handlePointerDown);
+canvas.addEventListener('pointermove', handlePointerMove);
+canvas.addEventListener('wheel', handleWheel);
+window.addEventListener('keydown', handleKeyDown);
+window.addEventListener('resize', () => {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  renderer.setSize(w, h);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+});
+createParticles();
+step();
+animate();
+</script>
+</body>
+</html>
