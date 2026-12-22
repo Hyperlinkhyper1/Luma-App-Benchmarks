@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Procedural V8 Engine Benchmark</title>
+    <style>
+        body, html { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #111; font-family: sans-serif; }
+        #canvas { display: block; width: 100vw; height: 100vh; }
+        #ui { position: absolute; top: 10px; left: 10px; color: white; background: rgba(0,0,0,0.7); padding: 15px; border-radius: 8px; pointer-events: auto; z-index: 10; width: 280px; }
+        .control { margin-bottom: 10px; }
+        label { display: block; font-size: 12px; margin-bottom: 4px; }
+        input[type=range] { width: 100%; }
+        button { background: #444; color: white; border: none; padding: 5px 10px; cursor: pointer; margin-right: 5px; }
+        button:hover { background: #666; }
+        .stats { font-family: monospace; font-size: 11px; margin-top: 10px; color: #aaa; }
+    </style>
+</head>
+<body>
+    <div id="ui">
+        <div class="control">
+            <label id="rpm-label">RPM: 700</label>
+            <input type="range" id="rpm-slider" min="0" max="8000" value="700">
+        </div>
+        <div class="control">
+            <button id="stop-btn">STOP</button>
+            <button id="idle-btn">IDLE</button>
+            <button id="max-btn">MAX</button>
+        </div>
+        <div class="control">
+            <label>Speed</label>
+            <button onclick="speed = 1.0">1x</button>
+            <button onclick="speed = 0.25">0.25x</button>
+            <button onclick="speed = 0.05">0.05x</button>
+        </div>
+        <div class="control">
+            <label>Crank Angle</label>
+            <input type="range" id="crank-slider" min="0" max="719" value="0">
+        </div>
+        <div class="stats" id="stats"></div>
+    </div>
+    <canvas id="canvas"></canvas>
+
+    <script type="module">
+        import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
+        import { OrbitControls } from 'https://unpkg.com/three@0.160.0/examples/jsm/controls/OrbitControls.js';
+
+        // --- CONSTANTS & CONFIG ---
+        const R_CRANK = 0.5; // Crank throw radius
+        const L_ROD = 1.8;   // Connecting rod length
+        const BORE_AXIS_ANGLE = Math.PI / 4; // 45 degrees
+        const CYL_OFFSET_Z = 1.0;
+        const BANK_ANGLE = 90 * Math.PI / 180;
+        
+        let crankAngle = 0; // 0 to 720
+        let rpm = 700;
+        let speed = 1.0;
+        let isManual = false;
+        let paused = false;
+
+        // --- ENGINE STATE ---
+        // Firing Order: 1-8-4-3-6-5-7-2
+        // Throws: 1:0 deg, 2:90 deg, 3:270 deg, 4:180 deg
+        const cylinderConfigs = [
+            { id: 1, bank: 0, throwIdx: 0, phase: 0 },   // 1
+            { id: 8, bank: 1, throwIdx: 3, phase: 90 },  // 8 (90 deg after 1)
+            { id: 4, bank: 0, throwIdx: 1, phase: 180 }, // 4 (180 deg after 1)
+            { id: 3, bank: 0, throwIdx: 2, phase: 270 }, // 3
+            { id: 6, bank: 1, throwIdx: 3, phase: 360 }, // 6
+            { id: 5, bank: 1, throwIdx: 0, phase: 450 }, // 5
+            { id: 7, bank: 1, throwIdx: 2, phase: 540 }, // 7
+            { id: 2, bank: 0, throwIdx: 1, phase: 630 }  // 2
+        ];
+
+        // --- SCENE SETUP ---
+        const canvas = document.getElementById('canvas');
+        const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.shadowMap.enabled = true;
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(45, window.innerWidth/window.innerHeight, 0.1, 100);
+        camera.position.set(5, 5, 5);
+        const controls = new OrbitControls(camera, canvas);
+        scene.add(new THREE.AmbientLight(0xffffff, 0.5));
+        const dirLight = new THREE.DirectionalLight(0xffffff, 1);
+        dirLight.position.set(5, 10, 5);
+        scene.add(dirLight);
+
+        // --- PROCEDURAL MATERIALS ---
+        const matBlock = new THREE.MeshPhongMaterial({ color: 0x333333 });
+        const matCrank = new THREE.MeshPhongMaterial({ color: 0x555555, shininess: 100 });
+        const matPiston = new THREE.MeshPhongMaterial({ color: 0xaaaaaa, shininess: 50 });
+        const matRod = new THREE.MeshPhongMaterial({ color: 0x888888 });
+        const matEmission = new THREE.MeshBasicMaterial({ color: 0xff4400 });
+
+        // --- ENGINE COMPONENTS ---
+        const engineGroup = new THREE.Group();
+        scene.add(engineGroup);
+
+        const crankshaftGroup = new THREE.Group();
+        engineGroup.add(crankshaftGroup);
+
+        // Crankshaft Geometry
+        function createCrankshaft() {
+            const group = new THREE.Group();
+            for(let i=0; i<4; i++) {
+                const throwGroup = new THREE.Group();
+                throwGroup.position.z = -1.5 + i * 1.0;
+                
+                // Webs
+                const web = new THREE.Mesh(new THREE.CylinderGeometry(0.6, 0.6, 0.2, 16), matCrank);
+                web.rotation.x = Math.PI/2;
+                throwGroup.add(web);
+                
+                // Throw Journal
+                const journal = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 0.8, 16), matCrank);
+                journal.position.x = R_CRANK;
+                journal.rotation.z = Math.PI/2;
+                throwGroup.add(journal);
+                
+                group.add(throwGroup);
+            }
+            return group;
+        }
+        const crankshaft = createCrankshaft();
+        crankshaftGroup.add(crankshaft);
+
+        // Pistons and Rods
+        const pistons = [];
+        const rods = [];
+        
+        function createPistonAssembly(cylConfig) {
+            const pGroup = new THREE.Group();
+            const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, L_ROD, 8), matRod);
+            rod.position.y = -L_ROD/2;
+            const rodWrapper = new THREE.Group();
+            rodWrapper.add(rod);
+            
+            const piston = new THREE.Mesh(new THREE.CylinderGeometry(0.35, 0.35, 0.5, 16), matPiston);
+            piston.position.y = 0.25;
+            pGroup.add(piston);
+            pGroup.add(rodWrapper);
+
+            return { group: pGroup, rod: rodWrapper, piston: piston, config: cylConfig };
+        }
+
+        cylinderConfigs.forEach(config => {
+            const assembly = createPistonAssembly(config);
+            engineGroup.add(assembly.group);
+            pistons.push(assembly);
+        });
+
+        // --- ANIMATION LOGIC ---
+        function getPistonPos(angle) {
+            // angle in radians
+            const x = R_CRANK * Math.cos(angle);
+            const y = Math.sqrt(Math.max(0, L_ROD * L_ROD - (R_CRANK * Math.sin(angle)) ** 2));
+            return { x: R_CRANK * Math.sin(angle), y: y + R_CRANK * Math.cos(angle) };
+        }
+
+        let lastTime = performance.now();
+
+        function animate() {
+            requestAnimationFrame(animate);
+            const now = performance.now();
+            const dt = (now - lastTime) / 1000;
+            lastTime = now;
+
+            if (!paused && !isManual) {
+                crankAngle = (crankAngle + (rpm * 6 * dt * speed)) % 720;
+            }
+
+            // Update Crankshaft
+            crankshaftGroup.rotation.z = -crankAngle * Math.PI / 180;
+            
+            // Update Pistons/Rods
+            pistons.forEach(p => {
+                const config = p.config;
+                // Calculate crankshaft throw angle for this cylinder
+                // Base angle + Offset based on throwIdx
+                const throwOffsets = [0, 90, 270, 180];
+                const baseAngle = (crankAngle + throwOffsets[config.throwIdx]) * Math.PI / 180;
+                
+                // Bank orientation
+                const bankSign = (config.bank === 0) ? -1 : 1;
+                const bankAngle = bankSign * (Math.PI / 4);
+                
+                // Kinematics
+                const pos = getPistonPos(baseAngle);
+                
+                // Position in Engine Space
+                const crankZ = -1.5 + config.throwIdx * 1.0;
+                const crankX = pos.x;
+                const crankY = pos.y;
+                
+                // Rotate to bank
+                const rotX = Math.cos(bankAngle) * crankX - Math.sin(bankAngle) * crankY;
+                const rotY = Math.sin(bankAngle) * crankX + Math.cos(bankAngle) * crankY;
+                
+                p.group.position.set(rotX, rotY, crankZ);
+                p.group.rotation.z = bankAngle;
+                
+                // Rod LookAt
+                const wristPin = new THREE.Vector3(0, L_ROD, 0); // Simplified relative
+                // Actually, just point rod at crank journal
+                p.rod.lookAt(new THREE.Vector3(crankX, crankY, 0));
+                p.rod.rotation.x += Math.PI/2;
+                
+                // Combustion flash
+                const cyclePos = (crankAngle - config.phase + 720) % 720;
+                if(cyclePos > 360 && cyclePos < 400) {
+                    p.piston.material = matEmission;
+                } else {
+                    p.piston.material = matPiston;
+                }
+            });
+
+            document.getElementById('stats').innerText = `Angle: ${Math.floor(crankAngle)}°\nRPM: ${rpm}`;
+            renderer.render(scene, camera);
+        }
+
+        // --- UI HANDLERS ---
+        document.getElementById('rpm-slider').oninput = (e) => { rpm = e.target.value; document.getElementById('rpm-label').innerText = `RPM: ${rpm}`; };
+        document.getElementById('crank-slider').oninput = (e) => { crankAngle = parseFloat(e.target.value); isManual = true; };
+        document.getElementById('stop-btn').onclick = () => { rpm = 0; isManual = false; };
+        document.getElementById('idle-btn').onclick = () => { rpm = 700; isManual = false; };
+        document.getElementById('max-btn').onclick = () => { rpm = 8000; isManual = false; };
+
+        animate();
+    </script>
+</body>
+</html>
