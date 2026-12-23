@@ -5,7 +5,11 @@
 <title>Minecraft Models Benchmark</title>
 <style>
   html,body{margin:0;padding:0;overflow:hidden;background:#101018;font-family:sans-serif}
-  #overview,#viewer{position:fixed;top:0;bottom:0;left:0:right:0}
+  #viewer{position:fixed;top:0;bottom:0;left:0;right:0}
+  #overview{position:fixed;z-index:1;bottom:60px;left:0;right:0}
+  #panel,#texturePanel,#controls,#animPanel{z-index:1}
+  #textureCanvas{max-width:100%;max-height:40vh}
+  .ctrl-btn{color:#d0d0d8}
   #overview{display:flex;flex-wrap:wrap;gap:8px;padding:12px;justify-content:center}
   .model-btn{width:80px;height:80px;border:2px solid #303040;background:#181820;color:#c0c0c8;border-radius:6px;cursor:pointer;font-size:12px;display:flex;align-items:flex-end;justify-content:center;flex-direction:column;transition:background .2s}
   .model-btn.selected{border-color:#ffd700;background:#202030}
@@ -72,7 +76,7 @@ let showGrid = false;
 let isDay = true;
 
 // ----- Texture generation -----
-function createCanvas(w, h) { return document.createElement('canvas').getContext('2d', {willReadFrequently:true}); }
+function createCanvas(w, h) { const cv = document.createElement('canvas'); cv.width = w; cv.height = h; return cv.getContext('2d', {willReadFrequently:true}); }
 function pixel(ctx, x, y, color) { ctx.fillStyle = color; ctx.fillRect(x, y, 1, 1); }
 
 // Wood texture (16x) for supply_crate
@@ -222,13 +226,14 @@ class ModelRenderer {
     this.controls.enableDamping = true;
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x101020);
-    this.light = new THREE.DirectionalLight(0xffffff, 0.8);
-    this.light.position.set(5, 5, 5);
+    this.light = new THREE.DirectionalLight(0xffffff, 2.4);
+    this.light.position.set(3, 6, 5);
     this.scene.add(this.light);
-    this.ambient = new THREE.AmbientLight(0x202030, 0.5);
+    this.ambient = new THREE.AmbientLight(0xb0b0c8, 1.6);
     this.scene.add(this.ambient);
     this.group = new THREE.Group();
     this.scene.add(this.group);
+    this.textures = {};
     this.gridHelper = new THREE.GridHelper(2, 16, 0x404060, 0x202040);
     this.group.add(this.gridHelper);
     this.resize();
@@ -242,10 +247,11 @@ class ModelRenderer {
   setModel(modelData) {
     // clean group
     this.group.clear();
+    this.group.rotation.set(0,0,0); this.group.position.set(0,0,0); this.group.scale.set(1,1,1);
     // add grid if requested
     if(showGrid) { const g = new THREE.GridHelper(2, 16, 0x404060, 0x202040); this.group.add(g); }
     // add directional light based on time of day
-    const dt = isDay ? 0.8 : 0.3;
+    const dt = isDay ? 2.4 : 0.9;
     this.light.intensity = dt;
     this.light.color.setHex(isDay ? 0xffffff : 0x3040a0);
     // render model
@@ -263,7 +269,9 @@ class ModelRenderer {
     const center = box.getCenter(new THREE.Vector3());
     const size = box.getSize(new THREE.Vector3());
     const maxDim = Math.max(size.x, size.y, size.z);
-    this.camera.position.set(maxDim*1.5, maxDim*1.5, maxDim*1.5);
+    // a gui pose already turns the model towards +z
+    if(this.group.rotation.y) this.camera.position.set(center.x, center.y, center.z+maxDim*2);
+    else this.camera.position.set(center.x+maxDim*1.2, center.y+maxDim*0.9, center.z+maxDim*1.2);
     this.camera.lookAt(center);
     this.controls.target.copy(center);
     this.controls.update();
@@ -275,6 +283,8 @@ class ModelRenderer {
     for(const [name, t] of Object.entries(textures)) {
       const threeTex = t.tex;
       threeTex.name = name;
+      threeTex.colorSpace = THREE.SRGBColorSpace;
+      threeTex.repeat.y = Math.min(1, threeTex.image.width/threeTex.image.height); // one frame of a strip
       this.textures[name] = threeTex;
     }
     // create elements
@@ -290,84 +300,39 @@ class ModelRenderer {
     }
   }
   _addElement(el, texMap) {
-    const { from, to, rotation, faces } = el;
-    // create a group per element
-    const elGroup = new THREE.Group();
-    // apply element rotation
+    const { from, to, rotation, faces = {} } = el;
+    const size = from.map((v,i)=> Math.abs(to[i]-v)/16 || 0.002);
+    const center = from.map((v,i)=> (v+to[i])/32);
+    const geo = new THREE.BoxGeometry(...size);
+    // BoxGeometry group order, with the other names the model data uses for a side
+    const order = [['east','side'],['west'],['up','top'],['down'],['south','front'],['north']];
+    const lookup = name => texMap[name.replace('#','')];
+    const listed = Object.values(faces).find(f=> lookup(f.texture));
+    // sides the element leaves out take its first texture (or the model's first one)
+    const fallback = listed ? lookup(listed.texture) : Object.values(texMap)[0];
+    const uvAttr = geo.attributes.uv;
+    const mats = order.map((names, i)=> {
+      const face = names.map(n=> faces[n]).find(Boolean);
+      const [u1,v1,u2,v2] = (face ? face.uv : [0,0,16,16]).map(v=> v/16);
+      uvAttr.setXY(i*4, u1, 1-v1); uvAttr.setXY(i*4+1, u2, 1-v1);
+      uvAttr.setXY(i*4+2, u1, 1-v2); uvAttr.setXY(i*4+3, u2, 1-v2);
+      return new THREE.MeshLambertMaterial({ map: (face && lookup(face.texture)) || fallback });
+    });
+    const mesh = new THREE.Mesh(geo, mats);
+    mesh.position.set(...center);
     if(rotation) {
-      const { axis, angle } = rotation;
-      const a = angle * Math.PI / 180;
-      const origin = rotation.origin || [0,0,0];
-      elGroup.position.set(origin[0], origin[1], origin[2]);
-      if(axis === 'x') elGroup.rotation.x = a;
-      else if(axis === 'y') elGroup.rotation.y = a;
-      else if(axis === 'z') elGroup.rotation.z = a;
-      elGroup.position.sub(new THREE.Vector3(...origin));
-    }
-    // determine element bounds size
-    const min = new THREE.Vector3(...from.map(v=>v/16));
-    const max = new THREE.Vector3(...to.map(v=>v/16));
-    const size = max.sub(min);
-    // for each face specified
-    const faceNames = ['north','south','west','east','up','down'];
-    for(const faceName of faceNames) {
-      const face = faces && faces[faceName];
-      if(!face) continue;
-      const { uv, texture: texName, rotation: faceRot } = face;
-      const tex = texMap[texName];
-      if(!tex) continue;
-      // create plane
-      const plane = new THREE.PlaneGeometry(1, 1);
-      // set UVs to face uv rectangle normalized
-      const [u1,v1,u2,v2] = uv; // uv is [x1,y1,x2,y2] from 0 to 16
-      const w = tex.image.width;
-      const h = tex.image.height;
-      // normalize uv to 0-1
-      const nu1 = u1/16, nv1 = v1/16, nu2 = u2/16, nv2 = v2/16;
-      // set plane uv manually
-      plane.setAttribute('uv', new THREE.BufferAttribute(new Float32Array([
-        nu1, nv1, nu2, nv1, nu2, nv2, nu1, nv2
-      ]), 2));
-      const mat = new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide, transparent: true });
-      // determine plane position and rotation based on faceName and faceRot
-      let pos = new THREE.Vector3(), rot = new THREE.Euler();
-      const faceCenter = min.clone().add(max).multiplyScalar(0.5);
-      const halfSize = size.multiplyScalar(0.5);
-      switch(faceName) {
-        case 'north': // -z face
-          pos.set(faceCenter.x, faceCenter.y, min.z);
-          rot.z = (faceRot||0) * Math.PI/180;
-          break;
-        case 'south': // +z face
-          pos.set(faceCenter.x, faceCenter.y, max.z);
-          rot.z = (faceRot||0) * Math.PI/180;
-          break;
-        case 'west': // -x face
-          pos.set(min.x, faceCenter.y, faceCenter.z);
-          rot.y = (faceRot||0) * Math.PI/180;
-          break;
-        case 'east': // +x face
-          pos.set(max.x, faceCenter.y, faceCenter.z);
-          rot.y = (faceRot||0) * Math.PI/180;
-          break;
-        case 'up': // +y face
-          pos.set(faceCenter.x, max.y, faceCenter.z);
-          rot.x = (faceRot||0) * Math.PI/180;
-          break;
-        case 'down': // -y face
-          pos.set(faceCenter.x, min.y, faceCenter.z);
-          rot.x = (faceRot||0) * Math.PI/180;
-          break;
+      const a = rotation.angle * Math.PI / 180;
+      if(rotation.origin) {
+        const o = new THREE.Vector3(...rotation.origin).divideScalar(16);
+        const ax = new THREE.Vector3(+(rotation.axis==='x'), +(rotation.axis==='y'), +(rotation.axis==='z'));
+        mesh.position.sub(o).applyAxisAngle(ax, a).add(o);
       }
-      const mesh = new THREE.Mesh(plane, mat);
-      mesh.position.copy(pos);
-      mesh.rotation.copy(rot);
-      elGroup.add(mesh);
+      mesh.rotation[rotation.axis] = a;
     }
-    this.group.add(elGroup);
+    this.group.add(mesh);
   }
   toggleGrid() { showGrid = !showGrid; this._resetGrid(); }
-  _resetGrid() { this.group.remove(this.gridHelper); if(showGrid) { const g = new THREE.GridHelper(2, 16, 0x404060, 0x202040); this.group.add(g); } }
+  _resetGrid() { this.group.children.filter(c=>c.isGridHelper).forEach(c=>this.group.remove(c)); if(showGrid) { const g = new THREE.GridHelper(2, 16, 0x404060, 0x202040); this.group.add(g); } }
   toggleDayNight() { isDay = !isDay; document.getElementById('dayNightBtn').textContent = isDay?'Day':'Night'; }
   animate(delta) {
     animTime += delta;
@@ -559,6 +524,8 @@ updateOverview();
 
 prevBtn.onclick = ()=> showModel(currentModel - 1);
 nextBtn.onclick = ()=> showModel(currentModel + 1);
+document.getElementById('gridBtn').onclick = ()=> renderer.toggleGrid();
+document.getElementById('dayNightBtn').onclick = ()=>{ renderer.toggleDayNight(); showModel(currentModel); };
 overviewBtn.onclick = ()=>{ updateOverview(); texturePanel.style.display='none'; animPanel.style.display='none'; };
 
 // ----- Validation function -----

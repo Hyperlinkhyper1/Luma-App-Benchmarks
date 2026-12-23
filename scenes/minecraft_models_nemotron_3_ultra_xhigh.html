@@ -83,7 +83,7 @@ function uuid(){return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g,c=
 // ============================================================
 class PixelTexture{
 constructor(w,h,frames=1){this.w=w;this.h=h;this.frames=frames;this.canvas=document.createElement('canvas');this.canvas.width=w;this.canvas.height=h*frames;this.ctx=this.canvas.getContext('2d');this.ctx.imageSmoothingEnabled=false;this.data=this.ctx.getImageData(0,0,w,h*frames);this.pixels=new Uint32Array(this.data.data.buffer);this.palette=[];}
-setPalette(colors){this.palette=colors.map(c=>{if(typeof c==='string'){const m=c.match(/^#?([\da-f]{2})([\da-f]{2})([\da-f]{2})$/i);return m?((255<<24)|(parseInt(m[1],16)<<16)|(parseInt(m[2],16)<<8)|parseInt(m[3],16)):0xffffffff;}return c;});return this;}
+setPalette(colors){this.palette=colors.map(c=>{if(typeof c==='string'){const m=c.match(/^#?([\da-f]{2})([\da-f]{2})([\da-f]{2})$/i);return m?((255<<24)|(parseInt(m[1],16)<<16)|(parseInt(m[2],16)<<8)|parseInt(m[3],16)):0xffffffff;}return c;}).map(c=>((c&0xff00ff00)|((c>>>16)&255)|((c&255)<<16))>>>0);return this;} // canvas pixels are ABGR
 px(x,y,frame,colorIdx){if(x<0||x>=this.w||y<0||y>=this.h)return;const idx=(frame*this.h+y)*this.w+x;this.pixels[idx]=this.palette[colorIdx]||0;}
 rect(x,y,w,h,frame,colorIdx){for(let yy=0;yy<h;yy++)for(let xx=0;xx<w;xx++)this.px(x+xx,y+yy,frame,colorIdx);}
 line(x1,y1,x2,y2,frame,colorIdx){const dx=Math.abs(x2-x1),dy=Math.abs(y2-y1);const sx=x1<x2?1:-1,sy=y1<y2?1:-1;let err=dx-dy;while(true){this.px(x1,y1,frame,colorIdx);if(x1===x2&&y1===y2)break;const e2=2*err;if(e2>-dy){err-=dy;x1+=sx}if(e2<dx){err+=dx;y1+=sy}}}
@@ -165,6 +165,7 @@ const models = [];
 function el(name, from, to, faces, rotation=null, shade=true, rescale=false, light=0){
 const e={name,from,to,faces:{}};
 for(const [face,data] of Object.entries(faces)){
+if(!data)continue;
 e.faces[face]={uv:data.uv,texture:data.tex};
 if(data.rot)e.faces[face].rotation=data.rot;
 if(data.cull)e.faces[face].cullface=data.cull;
@@ -614,6 +615,7 @@ elements.push(el(`stair_e_t${tier}_${s}`,[15-tier*1.5,stepY,tier*1.5+s],[16-tier
 }
 }
 }
+}
 
 // ===== FOUR PYLONS =====
 const pylonBases=[[3,16,3],[13,16,3],[3,16,13],[13,16,13]];
@@ -764,6 +766,7 @@ south:face([0,0,1,2],'#cable'),
 east:face([0,0,1,2],'#cable'),
 west:face([0,0,1,2],'#cable')
 }));
+}
 }
 }
 // Horizontal pipes connecting
@@ -930,6 +933,7 @@ if(animationMeta[metaKey]){
 tex.mcmeta = animationMeta[metaKey];
 tex.frames = frames;
 }
+}
 });
 });
 
@@ -946,7 +950,7 @@ let currentTick = 0;
 let modelMeshes = [];
 let textureAtlases = new Map();
 let animationTextures = new Map();
-let gridHelper, outlineHelper;
+let gridHelper, outlineHelper, hemi, dir;
 
 const canvas = document.getElementById('canvas');
 const loadingEl = document.getElementById('loading');
@@ -983,14 +987,14 @@ controls = new OrbitControls(camera, canvas);
 controls.enableDamping = true;
 controls.dampingFactor = 0.05;
 controls.enablePan = true;
-controls.minDistance = 3;
+controls.minDistance = 0.5;
 controls.maxDistance = 100;
 controls.target.set(0, 8, 0);
 
 // Lights - mimic Minecraft shading
-const hemi = new THREE.HemisphereLight(0xffffff, 0x444466, 1.2);
+hemi = new THREE.HemisphereLight(0xffffff, 0x8888aa, 2.4);
 scene.add(hemi);
-const dir = new THREE.DirectionalLight(0xffffff, 0.8);
+dir = new THREE.DirectionalLight(0xffffff, 1.6);
 dir.position.set(100, 200, 50);
 scene.add(dir);
 const dir2 = new THREE.DirectionalLight(0x88aaff, 0.3);
@@ -1038,6 +1042,7 @@ function buildModelMesh(modelData, textures){
 const {elements, textures: texRefs} = modelData;
 const geom = new THREE.BufferGeometry();
 const positions = [];
+const indices = [];
 const uvs = [];
 const normals = [];
 const colors = [];
@@ -1076,7 +1081,9 @@ const tex = textures[texName];
 if(!tex) return;
 
 const uv = face.uv || [0,0,16,16];
-const uvNorm = uv.map(v => v/16); // Normalize to 0-1 for atlas lookup
+const uvSpan = Math.max(...uv) > 16 ? 64 : 16; // the engine writes its uvs in texels of a 64px sheet
+const uvNorm = uv.map(v => Math.min(1, v/uvSpan)); // Normalize to 0-1 for atlas lookup
+const cell = textureAtlas.textures[texName];
 
 // Face vertices (local to element)
 let verts = [];
@@ -1091,11 +1098,12 @@ case 'down':  verts = [[0,0,0],[1,0,0],[1,0,1],[0,0,1]]; break;
 
 const rot = face.rotation || 0;
 const uvRot = (rot/90)%4;
-const uvCoords = fd.uvMap(uvNorm);
+const [ua,va,ub,vb] = fd.uvMap(uvNorm);
+const uvCoords = [ua,vb, ub,vb, ub,va, ua,va]; // corners in the order of verts, v runs down
 const uvsFace = [];
 for(let i=0;i<4;i++){
 const idx = (i + uvRot) % 4;
-uvsFace.push(uvCoords[idx*2], uvCoords[idx*2+1]);
+uvsFace.push(cell.atlasX + uvCoords[idx*2]*cell.width, cell.atlasY + uvCoords[idx*2+1]*cell.frameHeight);
 }
 
 verts.forEach((v, vi) => {
@@ -1127,9 +1135,11 @@ z = vec.z + rotMat.origin.z;
 }
 
 positions.push(x, y, z);
+if(vi === 3) indices.push(faceIndex*4, faceIndex*4+1, faceIndex*4+2, faceIndex*4, faceIndex*4+2, faceIndex*4+3);
 uvs.push(uvsFace[vi*2], uvsFace[vi*2+1]);
 normals.push(...fd.normal);
-colors.push(FACE_SHADING[faceName] * (shade ? 1 : 1));
+const tone = shade && !emission ? FACE_SHADING[faceName] : 1;
+colors.push(tone, tone, tone);
 faceIds.push(faceIndex);
 shadeFlags.push(shade ? 1 : 0);
 emissionFlags.push(emission / 15);
@@ -1147,20 +1157,22 @@ if(el.rotation && el.rescale){
 geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
 geom.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
 geom.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
-geom.setAttribute('color', new THREE.Float32BufferAttribute(colors, 1));
+geom.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
 geom.setAttribute('faceId', new THREE.Float32BufferAttribute(faceIds, 1));
 geom.setAttribute('shadeFlag', new THREE.Float32BufferAttribute(shadeFlags, 1));
 geom.setAttribute('emission', new THREE.Float32BufferAttribute(emissionFlags, 1));
 geom.setAttribute('uv2', new THREE.Float32BufferAttribute(uv2, 4));
+geom.setIndex(indices);
 geom.computeBoundingSphere();
 
 const material = new THREE.MeshStandardMaterial({
+map: textureAtlas.threeTexture,
 vertexColors: true,
 roughness: 0.9,
 metalness: 0.1,
 side: THREE.DoubleSide,
 transparent: true,
-alphaTest: 0.5,
+alphaTest: 0.1,
 depthWrite: true
 });
 
@@ -1194,7 +1206,9 @@ width: tex.canvas.width / atlasCanvas.width,
 height: tex.canvas.height / atlasCanvas.height,
 frames: tex.frames || 1,
 frameHeight: tex.canvas.height / (tex.frames || 1) / atlasCanvas.height,
-mcmeta: tex.mcmeta
+mcmeta: tex.mcmeta,
+source: tex.canvas,
+pxY: i * maxH
 };
 });
 
@@ -1204,6 +1218,7 @@ threeTex.minFilter = THREE.NearestFilter;
 threeTex.wrapS = THREE.ClampToEdgeWrapping;
 threeTex.wrapT = THREE.ClampToEdgeWrapping;
 threeTex.colorSpace = THREE.SRGBColorSpace;
+threeTex.flipY = false;
 atlas.threeTexture = threeTex;
 
 return atlas;
@@ -1218,7 +1233,7 @@ currentTick += delta * TICK_RATE * tickSpeed;
 const tick = Math.floor(currentTick);
 
 modelMeshes.forEach(({mesh, textureAtlas}) => {
-if(!mesh.material.uniforms) return;
+if(!mesh.visible) return;
 const atlas = textureAtlas;
 Object.values(atlas.textures).forEach(tex => {
 if(tex.mcmeta && tex.frames > 1){
@@ -1243,9 +1258,17 @@ const frame = typeof frames[frameIdx] === 'object' ? frames[frameIdx].index : fr
 const nextFrame = typeof frames[(frameIdx+1)%frames.length] === 'object' ? frames[(frameIdx+1)%frames.length].index : frames[(frameIdx+1)%frames.length];
 const progress = interpolate ? (cycleTick - accum) / (typeof frames[frameIdx] === 'object' ? frames[frameIdx].time || frameTime : frameTime) : 0;
 
-// Update texture offset in shader via uniform
-if(mesh.material.uniforms.uAnimOffset){
-mesh.material.uniforms.uAnimOffset.value.set(tex.atlasY + frame * tex.frameHeight, tex.atlasY + nextFrame * tex.frameHeight, progress);
+// Draw the current frame (blended into the next) over the texture's cell in the atlas
+const step = frame + '/' + nextFrame + '/' + progress;
+if(tex.step !== step){
+tex.step = step;
+const g = atlas.canvas.getContext('2d'), w = tex.source.width, fh = tex.source.height / tex.frames;
+g.clearRect(0, tex.pxY, w, fh);
+g.drawImage(tex.source, 0, frame*fh, w, fh, 0, tex.pxY, w, fh);
+g.globalAlpha = progress;
+g.drawImage(tex.source, 0, nextFrame*fh, w, fh, 0, tex.pxY, w, fh);
+g.globalAlpha = 1;
+atlas.threeTexture.needsUpdate = true;
 }
 }
 });
@@ -1379,11 +1402,15 @@ function countElements(model){
 return model.elements ? model.elements.length : 0;
 }
 
+// the buttons call these by name
+Object.assign(window, {showOverview, prevModel, nextModel, toggleTurntable, toggleGrid, toggleOutlines, toggleDayNight, downloadPack, toggleUI, togglePause, stepTick, setSpeed});
+
 function selectModel(idx){
 currentModelIdx = idx;
 modelMeshes.forEach((mm, i) => mm.mesh.visible = i === idx);
-camera.position.set(20, 15, 20);
-controls.target.set(0, 8, 0);
+const ball = modelMeshes[idx].mesh.geometry.boundingSphere;
+controls.target.copy(ball.center);
+camera.position.copy(ball.center).add(new THREE.Vector3(1, 0.75, 1).normalize().multiplyScalar(ball.radius*2.7));
 updateDetail();
 updateTextureView();
 document.querySelectorAll('.model-item').forEach((el,i)=>el.classList.toggle('active',i===idx));
@@ -1415,8 +1442,8 @@ document.getElementById('btnOutlines').classList.toggle('active', outlineHelper?
 function toggleDayNight(){
 const isNight = scene.background.getHex() === 0x0a0a1e;
 scene.background.setHex(isNight ? 0x1a1a2e : 0x0a0a1e);
-hemi.intensity = isNight ? 1.2 : 0.3;
-dir.intensity = isNight ? 0.8 : 0.1;
+hemi.intensity = isNight ? 2.4 : 0.6;
+dir.intensity = isNight ? 1.6 : 0.2;
 document.getElementById('btnDayNight').textContent = isNight ? 'Day' : 'Night';
 }
 
@@ -1648,8 +1675,8 @@ const delta = (time - lastTime) / 1000;
 lastTime = time;
 
 if(turntable){
-controls.target.y = 8;
-controls.rotateLeft(turntableSpeed * delta);
+const arm = camera.position.clone().sub(controls.target).applyAxisAngle(new THREE.Vector3(0,1,0), turntableSpeed * delta);
+camera.position.copy(controls.target).add(arm);
 }
 
 updateAnimations(delta);
