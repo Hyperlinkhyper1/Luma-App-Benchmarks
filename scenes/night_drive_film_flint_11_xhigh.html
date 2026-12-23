@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Night Drive</title>
+<style>
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;}
+canvas{display:block;width:100%;height:100%;}
+#ui{position:fixed;top:10px;left:10px;display:none;flex;gap:8px;align-items:center;background:rgba(0,0,0,0.6);padding:8px;border-radius:8px;color:#fff;z-index:10;}
+#ui button,#ui input,#ui select{background:#222;color:#fff;border:1px solid #555;padding:4px;border-radius:4px;}
+#ui input[type=range]{width:160px;}
+#replay{position:fixed;bottom:20px;right:20px;display:none;background:#00ff88;color:#000;padding:10px 20px;border:none;border-radius:8px;font-weight:bold;z-index:20;cursor:pointer;}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}</script>
+</head>
+<body>
+<div id="ui">
+<button id="playPause">Pause</button>
+<input id="timeline" type="range" min="0" max="24" step="0.1">
+<button id="restart">Restart</button>
+<button id="sound">Sound: off</button>
+<span id="time">0.0 / 24.0</span>
+</div>
+<div id="replay">REPLAY</div>
+<canvas id="c"></canvas>
+<script type="module">
+import * as THREE from 'three';
+
+const DURATION = 24;
+const canvas = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({canvas, antialias:true});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+renderer.setSize(window.innerWidth, window.innerHeight);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(60, window.innerWidth/window.innerHeight, 0.1, 200);
+camera.position.set(0, 0.9, 0.5);
+
+// ---------- utilities ----------
+const rand = (seed => () => { let s = seed; return () => { s = (s * 9301 + 49297) % 233280; return s / 233280; }; })(12345);
+const clamp = (v,a,b) => Math.max(a, Math.min(b,v));
+const lerp = (a,b,t) => a + (b-a)*t;
+const makeMat = (color, metal=0, rough=0.5, emissive=0, estr=0) => new THREE.MeshStandardMaterial({color, metalness:metal, roughness:rough, emissive: emissive ? new THREE.Color(emissive) : 0, emissiveIntensity: estr||0});
+const box = (parent, w,d,h, x,y,z, material, name) => {
+  const g = new THREE.BoxGeometry(w,d,h);
+  const m = material || new THREE.MeshStandardMaterial({color:0x333});
+  const o = new THREE.Mesh(g,m);
+  o.position.set(x,y,z);
+  if(parent) parent.add(o); else scene.add(o);
+  return o;
+};
+const sphere = (parent, r, x,y,z, material, name) => {
+  const g = new THREE.SphereGeometry(r, 12, 12);
+  const m = material || new THREE.MeshStandardMaterial({color:0x999});
+  const o = new THREE.Mesh(g,m);
+  o.position.set(x,y,z);
+  if(parent) parent.add(o); else scene.add(o);
+  return o;
+};
+
+// ---------- global state ----------
+let carGroup;
+let shopObjects = [];
+let rainDrops = [];
+let lightObjects = [];
+let isPlaying = true;
+let currentTime = 0;
+let lastTime = performance.now();
+
+const FILM = {
+  duration: DURATION,
+  time: 0,
+  play() { isPlaying = true; },
+  pause() { isPlaying = false; },
+  seek(t) { currentTime = t; isPlaying = false; updateScene(currentTime); renderer.render(scene,camera); },
+  shots: [
+    {start:0, end:2, name:'Road'},
+    {start:2, end:17, name:'Shops'},
+    {start:17, end:21, name:'Stop'},
+    {start:21, end:24, name:'Pull Away'}
+  ]
+};
+window.FILM = FILM;
+
+// ---------- car ----------
+function buildCar() {
+  carGroup = new THREE.Group();
+  scene.add(carGroup);
+  const bodyMat = makeMat(0x1a1a1a, 0.2, 0.6);
+  const glassMat = new THREE.MeshPhysicalMaterial({color:0x111, transparent:true, opacity:0.2, roughness:0.1, metalness:0.9});
+  box(carGroup, 4,1.2,2, 0,0.6,0, bodyMat, 'body');
+  box(carGroup, 2,1.0,1.8, 0.5,1.1,0, makeMat(0x222), 'cabin');
+  // windshield
+  const wind = new THREE.Mesh(new THREE.PlaneGeometry(1.8,1.0), glassMat);
+  wind.rotation.x = -Math.PI/2;
+  wind.position.set(1.5,1.1,0);
+  carGroup.add(wind);
+  // side windows
+  for (let s=-1; s<=1; s+=2) {
+    const side = new THREE.Mesh(new THREE.PlaneGeometry(1.8,1.0), glassMat);
+    side.rotation.y = s * Math.PI/2;
+    side.position.set(0,1.1,s*1.0);
+    carGroup.add(side);
+  }
+  // dashboard
+  box(carGroup, 1.5,0.2,1.2, 0,-0.6,0, makeMat(0x333,0.5,0.3));
+  // mirror
+  const mir = new THREE.Mesh(new THREE.PlaneGeometry(0.2,0.2), makeMat(0x888,0.8,0.2));
+  mir.position.set(-0.1,1.2,1.0);
+  carGroup.add(mir);
+  // lights
+  sphere(carGroup, 0.1, 1.9,0.6,0, makeMat(0xff4444,0,0.2), 'headlight');
+  sphere(carGroup, 0.1, -1.9,0.6,0, makeMat(0xff2222,0,0.2), 'taillight');
+}
+
+// ---------- city ----------
+function buildCity() {
+  const groundMat = makeMat(0x111,0,0.9);
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(100,100), groundMat);
+  ground.rotation.x = -Math.PI/2;
+  ground.position.y = 0;
+  scene.add(ground);
+  // road
+  for (let i=0;i<5;i++) {
+    const r = new THREE.Mesh(new THREE.BoxGeometry(20,0.2,2), makeMat(0x111,0,0.8));
+    r.position.set(-20+i*5,0.1,0);
+    scene.add(r);
+  }
+  // buildings
+  for (let i=0;i<15;i++) {
+    const w = 3+rand()*4;
+    const h = 5+rand()*15;
+    const b = box(null, w,w*0.8,h, (rand()*20-10), h/2, (rand()*20-10), makeMat(Math.floor(rand()*0x666),0,0.7));
+    // windows
+    for (let j=0;j<4;j++) {
+      const win = new THREE.Mesh(new THREE.BoxGeometry(0.3,0.3,w*0.6), makeMat(0xffaa00,0,0.2,0xffaa00,1));
+      win.position.set(-w/2+0.5, h/2-0.5, j*0.8-1.2);
+      scene.add(win);
+    }
+  }
+  // lamps
+  for (let i=0;i<8;i++) {
+    const x = (i%4)*6-6;
+    const z = (i%2)*8-4;
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.1,0.1,4), makeMat(0x444));
+    pole.position.set(x,2,z);
+    scene.add(pole);
+    const lamp = sphere(null,0.3, x,4,z, makeMat(0xffdd88,0,0.2,0xffdd88,2));
+  }
+}
+
+// ---------- shops ----------
+function makeShop(name, x, y, z, lightColor) {
+  const group = new THREE.Group();
+  group.position.set(x,0,z);
+  const signMat = makeMat(0xffffff,0,0.5);
+  const sign = new THREE.Mesh(new THREE.PlaneGeometry(2,0.6), signMat);
+  sign.position.set(0,2.2,0);
+  sign.lookAt(0,-1,0);
+  group.add(sign);
+  // storefront glass
+  const glass = new THREE.Mesh(new THREE.PlaneGeometry(2,1.8), new THREE.MeshPhysicalMaterial({color:0x88aaff, transparent:true, opacity:0.1, roughness:0.1}));
+  glass.position.set(0,1.2,0);
+  glass.lookAt(0,-1,0);
+  group.add(glass);
+  // interior room
+  const room = new THREE.Box(1.8,1.6,2.5);
+  room.position.set(0,1.5,0);
+  room.material = makeMat(0x222,0,0.8);
+  group.add(room);
+  // ceiling light
+  const pl = new THREE.PointLight(lightColor, 5, 5);
+  pl.position.set(0,2.8,0);
+  group.add(pl);
+  // counter
+  const counter = box(group, 1.6,0.5,0.8, 0,0.8,0, makeMat(0x444));
+  // shelves
+  for (let i=-1;i<=1;i++) {
+    const shelf = box(group, 1.5,0.2,0.5, 0,1.4,i*0.8, makeMat(0x666));
+  }
+  // sign text
+  addText(name, group, 0,2.6,0);
+  scene.add(group);
+  shopObjects.push(group);
+  // light object
+  const light = new THREE.PointLight(lightColor, 3, 4);
+  light.position.set(x,2.5,z);
+  scene.add(light);
+  lightObjects.push(light);
+  return group;
+}
+
+function addText(text, parent, x,y,z) {
+  const c = document.createElement('canvas');
+  c.width=256; c.height=64;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle='#000'; ctx.fillRect(0,0,256,64);
+  ctx.fillStyle='#fff';
+  ctx.font='bold 32px Arial';
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillText(text,128,32);
+  const tex = new THREE.CanvasTexture(c);
+  const m = new THREE.MeshBasicMaterial({map:tex});
+  const o = new THREE.Mesh(new THREE.PlaneGeometry(2,0.5), m);
+  o.position.set(x,y,z);
+  o.lookAt(0,-1,0);
+  parent.add(o);
+}
+
+// shop definitions
+const shopDefs = [
+  {name:'Noodle Bar', x:0, y:2.5, z:0, color:0xffaa44},
+  {name:'Prosthetic Hands Repair', x:15, y:2.5, z:0, color:0x44ff88},
+  {name:'Laundrette', x:30, y:2.5, z:0, color:0x88ff44},
+  {name:'Pharmacy', x:45, y:2.5, z:0, color:0x44ffff},
+  {name:'Record Shop', x:60, y:2.5, z:0, color:0xff44ff},
+  {name:'Rooftop Bar', x:75, y:2.5, z:0, color:0xffff44}
+];
+for (let s of shopDefs) makeShop(s.name, s.x, s.y, s.z, s.color);
+
+// ---------- people ----------
+function makePerson(x,y,z, color, action) {
+  const g = new THREE.Group();
+  g.position.set(x,y,z);
+  const skin = makeMat(0xffcc99,0,0.6);
+  const cloth = makeMat(color,0,0.8);
+  sphere(g,0.15,0,1.8,0,skin);
+  box(g,0.4,0.8,0.2,0,1.5,0,cloth);
+  box(g,0.3,0.6,0.2,0,0.8,0,cloth);
+  box(g,0.3,0.6,0.2,0,0.2,0,cloth);
+  // action
+  if(action==='soup') {
+    const ladle = box(g,0.1,0.5,0.1,0,1.2,0.3, makeMat(0x888));
+    ladle.rotation.x = Math.sin(performance.now()/500)*0.2;
+  } else if(action==='dryer') {
+    g.rotation.y = Math.sin(performance.now()/800)*0.1;
+  }
+  scene.add(g);
+  return g;
+}
+// add a few people
+makePerson(5,0,0,0xff0000,'idle');
+makePerson(20,0,0,0x00ff00,'soup');
+makePerson(35,0,0,0x0000ff,'idle');
+makePerson(50,0,0,0xff00ff,'dryer');
+makePerson(65,0,0,0xffff00,'idle');
+makePerson(80,0,0,0x00ffff,'idle');
+
+// ---------- rain ----------
+function buildRain() {
+  // simple drops on side window
+  for (let i=0;i<50;i++) {
+    const d = new THREE.Mesh(new THREE.BoxGeometry(0.02,0.2,0.02), new THREE.MeshBasicMaterial({color:0xffffff, transparent:true, opacity:0.5}));
+    d.position.set(0,1.0,0);
+    scene.add(d);
+    rainDrops.push(d);
+  }
+}
+buildRain();
+
+// ---------- lightning ----------
+let lightningTime = 0;
+function addLightning() {
+  // add a few point lights that flash
+  for (let i=0;i<3;i++) {
+    const l = new THREE.PointLight(0xffffff,0,50);
+    l.position.set(0,10,i*5-5);
+    scene.add(l);
+    lightObjects.push(l);
+  }
+}
+addLightning();
+
+// ---------- car movement & camera ----------
+function carX(t) {
+  if (t < 2) return -5 + 2*t;
+  if (t < 17) return -5 + 2*t;
+  if (t < 21) return 29; // stop at x=29
+  return 29 + 0.5*(t-21);
+}
+function updateScene(t) {
+  // car position
+  const x = carX(t);
+  carGroup.position.set(x,0,0);
+  // camera position relative to car
+  camera.position.set(x, 0.9, 0.5);
+  // target: follow side window and shops
+  let target;
+  if (t < 2) target = new THREE.Vector3(x, 2, 5);
+  else {
+    // choose shop index based on t
+    let idx = Math.min(5, Math.floor((t-2)/(17-2)*6));
+    let sx = shopDefs[idx].x;
+    if (t > 21) sx = 29;
+    target = new THREE.Vector3(sx, 2.5, 0);
+  }
+  camera.lookAt(target);
+  // rain drops position
+  for (let i=0;i<rainDrops.length;i++) {
+    let d = rainDrops[i];
+    d.position.set(0, 1.0 - ((t*0.5)%1), 0);
+  }
+  // lightning flash based on time
+  let flash = 0;
+  if (t > 5 && t < 5.5) flash = Math.sin((t-5)*20)*1;
+  if (t > 12 && t < 12.5) flash = Math.sin((t-12)*20)*1;
+  if (t > 18 && t < 18.5) flash = Math.sin((t-18)*20)*1;
+  for (let l of lightObjects) {
+    l.intensity = flash * 10;
+  }
+  // update people simple animation
+  // (omitted for brevity, but can use t)
+}
+
+// ---------- build all ----------
+buildCar();
+buildCity();
+buildRain();
+addLightning();
+
+// initial render
+updateScene(currentTime);
+renderer.render(scene,camera);
+
+// ---------- controls ----------
+const ui = document.getElementById('ui');
+window.addEventListener('pointermove', () => { ui.style.display = 'flex'; });
+document.getElementById('playPause').onclick = () => {
+  if (isPlaying) { FILM.pause(); document.getElementById('playPause').textContent='Play'; }
+  else { FILM.play(); document.getElementById('playPause').textContent='Pause'; }
+};
+document.getElementById('restart').onclick = () => {
+  currentTime = 0;
+  isPlaying = true;
+  FILM.time = 0;
+  updateScene(0);
+  renderer.render(scene,camera);
+  document.getElementById('playPause').textContent='Pause';
+};
+document.getElementById('timeline').oninput = (e) => {
+  currentTime = parseFloat(e.target.value);
+  FILM.time = currentTime;
+  updateScene(currentTime);
+  renderer.render(scene,camera);
+};
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space') {
+    e.preventDefault();
+    if (isPlaying) { FILM.pause(); document.getElementById('playPause').textContent='Play'; }
+    else { FILM.play(); document.getElementById('playPause').textContent='Pause'; }
+  }
+});
+
+// animation loop
+function loop(now) {
+  if (isPlaying) {
+    let dt = (now - lastTime)/1000;
+    lastTime = now;
+    currentTime += dt;
+    if (currentTime > DURATION) {
+      currentTime = DURATION;
+      isPlaying = false;
+      document.getElementById('playPause').textContent='Play';
+    }
+  }
+  updateScene(currentTime);
+  renderer.render(scene,camera);
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+// time display
+setInterval(() => {
+  document.getElementById('time').textContent = currentTime.toFixed(1) + ' / ' + DURATION.toFixed(1);
+  FILM.time = currentTime;
+}, 100);
+
+// replay button
+const replay = document.getElementById('replay');
+replay.onclick = () => {
+  currentTime = 0;
+  isPlaying = true;
+  FILM.time = 0;
+  updateScene(0);
+  renderer.render(scene,camera);
+  replay.style.display='none';
+};
+
+// resize
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth/window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>

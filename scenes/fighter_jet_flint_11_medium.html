@@ -1,0 +1,584 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Sixth-Generation Fighter Simulator</title>
+<style>
+  html, body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; background:#000; }
+  #canvas-container { width:100%; height:100%; position:relative; }
+  canvas { display:block; width:100%; height:100%; }
+  #hud { position:absolute; top:10px; left:10px; color:#0ff; font-family:monospace; background:rgba(0,0,0,0.5); padding:5px; pointer-events:none; z-index:10; }
+  #touch-controls { position:absolute; bottom:10px; left:50%; transform:translateX(-50%); display:flex; gap:10px; z-index:10; }
+  button { background:rgba(255,255,255,0.2); border:1px solid #fff; color:#fff; padding:10px; border-radius:5px; }
+  #touch-controls button { cursor:pointer; }
+</style>
+</head>
+<body>
+<div id="hud"></div>
+<div id="touch-controls"></div>
+<div id="canvas-container">
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
+// ========== GLOBAL VARIABLES ==========
+let renderer, scene, camera;
+let clock = new THREE.Clock();
+let isPaused = false;
+let cameraMode = 'chase'; // 'chase' or 'cockpit'
+let aircraft; // Aircraft object
+let drones = [];
+let tagging = { active: false, tool: null, cooldown: 0 };
+let exercise = { active: false, targets: [], progress: 0, total: 0 };
+
+// Input state
+const input = {
+  throttleUp: false, throttleDown: false,
+  pitchUp: false, pitchDown: false,
+  rollLeft: false, rollRight: false,
+  yawLeft: false, yawRight: false,
+  gear: false, brake: false,
+  cameraSwitch: false,
+  tag: false, pulse: false,
+  pause: false, reset: false
+};
+
+// Aircraft control variables
+const acControls = {
+  throttle: 0.5,
+  pitchRate: 0,
+  rollRate: 0,
+  yawRate: 0,
+  elevator: 0,
+  aileron: 0,
+  rudder: 0,
+  gearDown: false,
+  brake: false
+};
+
+// Physics state
+const acState = {
+  position: new THREE.Vector3(0, 0, 0),
+  velocity: new THREE.Vector3(0, 0, 0),
+  quaternion: new THREE.Quaternion(),
+  angularVelocity: new THREE.Vector3(0, 0, 0),
+  mass: 15000,
+  inertia: new THREE.Vector3(300, 300, 300),
+  // Euler angles for simplicity
+  pitch: 0,
+  roll: 0,
+  yaw: 0
+};
+
+// Initialize scene
+function init() {
+  // Renderer
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.shadowMap.enabled = true;
+  document.getElementById('canvas-container').appendChild(renderer.domElement);
+
+  // Scene
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x87CEEB); // sky blue
+  scene.fog = new THREE.Fog(0x87CEEB, 200, 800);
+
+  // Camera
+  camera = new THREE.PerspectiveCamera(60, window.innerWidth/window.innerHeight, 0.1, 2000);
+  camera.position.set(0, 10, 20);
+
+  // Lights
+  const ambientLight = new THREE.AmbientLight(0x404040, 0.6);
+  scene.add(ambientLight);
+  const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+  dirLight.position.set(50, 100, 50);
+  dirLight.castShadow = true;
+  scene.add(dirLight);
+  const dirLight2 = new THREE.DirectionalLight(0xffffff, 0.3);
+  dirLight2.position.set(-50, 30, -50);
+  scene.add(dirLight2);
+
+  // Ground
+  const groundGeo = new THREE.PlaneGeometry(500, 500);
+  const groundMat = new THREE.MeshStandardMaterial({ color: 0x33aa33 });
+  const ground = new THREE.Mesh(groundGeo, groundMat);
+  ground.rotation.x = -Math.PI/2;
+  ground.position.y = -1;
+  ground.receiveShadow = true;
+  scene.add(ground);
+
+  // Runway
+  const runwayMat = new THREE.MeshStandardMaterial({ color: 0xcccccc });
+  const runwayGeo = new THREE.PlaneGeometry(200, 2);
+  const runway = new THREE.Mesh(runwayGeo, runwayMat);
+  runway.rotation.x = -Math.PI/2;
+  runway.position.y = -0.9; // on top of ground
+  scene.add(runway);
+
+  // Add runway markings using canvas texture
+  const canvas = document.createElement('canvas');
+  canvas.width = 512; canvas.height = 64;
+  const ctx = canvas.getContext('2d');
+  // Draw runway markings: center line, edges
+  ctx.strokeStyle = 'black';
+  ctx.lineWidth = 2;
+  // Center line
+  ctx.beginPath();
+  ctx.moveTo(0, 32);
+  ctx.lineTo(512, 32);
+  ctx.stroke();
+  // End lines
+  ctx.beginPath();
+  ctx.moveTo(0, 0); ctx.lineTo(0, 64);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(512, 0); ctx.lineTo(512, 64);
+  ctx.stroke();
+  const texture = new THREE.CanvasTexture(canvas);
+  runwayMat.map = texture;
+  runwayMat.needsUpdate = true;
+
+  // Create aircraft
+  aircraft = createAircraft();
+
+  // Create drones
+  createDrones();
+
+  // Touch controls
+  createTouchControls();
+
+  // Event listeners
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+  window.addEventListener('resize', onResize);
+
+  // Start simulation loop
+  animate();
+}
+
+// ========== INPUT ==========
+function onKeyDown(e) {
+  const key = e.code;
+  switch(key) {
+    case 'ArrowUp': input.pitchUp = true; break;
+    case 'ArrowDown': input.pitchDown = true; break;
+    case 'ArrowLeft': input.rollLeft = true; break;
+    case 'ArrowRight': input.rollRight = true; break;
+    case 'KeyA': input.yawLeft = true; break;
+    case 'KeyD': input.yawRight = true; break;
+    case 'KeyW': input.throttleUp = true; break;
+    case 'KeyS': input.throttleDown = true; break;
+    case 'KeyG': input.gear = true; break;
+    case 'KeyB': input.brake = true; break;
+    case 'KeyC': cameraMode = 'cockpit'; break;
+    case 'KeyX': cameraMode = 'chase'; break;
+    case 'KeyP': input.pulse = true; break;
+    case 'KeyT': input.tag = true; break;
+    case 'KeySpace': isPaused = !isPaused; break;
+    case 'KeyR': resetSimulation(); break;
+  }
+}
+function onKeyUp(e) {
+  const key = e.code;
+  switch(key) {
+    case 'ArrowUp': input.pitchUp = false; break;
+    case 'ArrowDown': input.pitchDown = false; break;
+    case 'ArrowLeft': input.rollLeft = false; break;
+    case 'ArrowRight': input.rollRight = false; break;
+    case 'KeyA': input.yawLeft = false; break;
+    case 'KeyD': input.yawRight = false; break;
+    case 'KeyW': input.throttleUp = false; break;
+    case 'KeyS': input.throttleDown = false; break;
+    case 'KeyG': input.gear = false; break;
+    case 'KeyB': input.brake = false; break;
+    case 'KeyP': input.pulse = false; break;
+    case 'KeyT': input.tag = false; break;
+  }
+}
+function onResize() {
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  camera.aspect = window.innerWidth/window.innerHeight;
+  camera.updateProjectionMatrix();
+}
+
+// Touch controls creation
+function createTouchControls() {
+  const div = document.getElementById('touch-controls');
+  const bind = (id, key) => {
+    const btn = document.createElement('button');
+    btn.id = id;
+    btn.textContent = key;
+    btn.addEventListener('touchstart', (e) => { e.preventDefault(); input[key] = true; });
+    btn.addEventListener('touchend', (e) => { e.preventDefault(); input[key] = false; });
+    btn.addEventListener('click', (e) => { e.preventDefault(); input[key] = !input[key]; });
+    div.appendChild(btn);
+  };
+  bind('throttleUp', 'W');
+  bind('throttleDown', 'S');
+  bind('pitchUp', '↑');
+  bind('pitchDown', '↓');
+  bind('rollLeft', '←');
+  bind('rollRight', '→');
+  bind('yawLeft', 'A');
+  bind('yawRight', 'D');
+  bind('gear', 'G');
+  bind('brake', 'B');
+  bind('camera', 'C');
+  bind('tag', 'T');
+  bind('pulse', 'P');
+}
+
+// ========== AIRCRAFT CREATION ==========
+function createAircraft() {
+  const acGroup = new THREE.Group();
+  // Fuselage
+  const fusMat = new THREE.MeshStandardMaterial({ color: 0x2a2a2a, metalness: 0.8, roughness: 0.4 });
+  const fuselage = new THREE.Mesh(new THREE.BoxGeometry(2, 0.8, 12), fusMat);
+  fuselage.position.y = 2;
+  acGroup.add(fuselage);
+  // Wings
+  const wingMat = new THREE.MeshStandardMaterial({ color: 0x1a1a1a, metalness: 0.9, roughness: 0.3 });
+  const wingGeo = new THREE.BoxGeometry(8, 0.3, 2);
+  const wingL = new THREE.Mesh(wingGeo, wingMat);
+  wingL.position.set(0, 2, -1);
+  wingL.rotation.z = -0.2;
+  acGroup.add(wingL);
+  const wingR = wingL.clone();
+  wingR.position.x = -8;
+  acGroup.add(wingR);
+  // Tail
+  const tailV = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.8, 2), fusMat);
+  tailV.position.set(0, 2.5, 5);
+  acGroup.add(tailV);
+  const tailH = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.3, 0.3), wingMat);
+  tailH.position.set(0, 2.2, 6);
+  acGroup.add(tailH);
+  // Engines
+  const engineMat = new THREE.MeshStandardMaterial({ color: 0x444, metalness: 0.7, roughness: 0.5 });
+  const engineGeo = new THREE.CylinderGeometry(0.5, 0.7, 2, 16);
+  const engineL = new THREE.Mesh(engineGeo, engineMat);
+  engineL.position.set(4, 1.5, -2);
+  acGroup.add(engineL);
+  const engineR = engineL.clone();
+  engineR.position.x = -4;
+  acGroup.add(engineR);
+  // Cockpit
+  const cockpitMat = new THREE.MeshStandardMaterial({ color: 0x87CEEB, transparent: true, opacity: 0.6, side: THREE.DoubleSide });
+  const cockpit = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 16), cockpitMat);
+  cockpit.position.set(0, 2.5, -4);
+  cockpit.scale.set(1, 0.6, 1.5);
+  acGroup.add(cockpit);
+  // Control surfaces (ailerons, elevators, rudder)
+  // Ailerons on wings
+  const aileronMat = new THREE.MeshStandardMaterial({ color: 0xff0000 });
+  const aileronL = new THREE.Mesh(new THREE.BoxGeometry(1, 0.1, 0.5), aileronMat);
+  aileronL.position.set(4, 2, -2);
+  acGroup.add(aileronL);
+  const aileronR = aileronL.clone();
+  aileronR.position.x = -4;
+  acGroup.add(aileronR);
+  // Elevators on tail
+  const elev = new THREE.Mesh(new THREE.BoxGeometry(0.1, 1, 0.5), aileronMat);
+  elev.position.set(0, 2.5, 4);
+  acGroup.add(elev);
+  // Rudder
+  const rudder = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.5, 1), aileronMat);
+  rudder.position.set(0, 2.5, 6);
+  acGroup.add(rudder);
+
+  // Position aircraft on runway
+  acGroup.position.set(0, 0, 0);
+  // Set initial rotation (level)
+  acGroup.rotation.set(0, 0, 0);
+  // Add to scene
+  scene.add(acGroup);
+  // Store references
+  acGroup.userData = { parts: { fuselage, wingL, wingR, tailV, tailH, engineL, engineR, cockpit, aileronL, aileronR, elev, rudder } };
+  return acGroup;
+}
+
+// ========== DRONES ==========
+function createDrones() {
+  // Drone class
+  class Drone {
+    constructor(x, y, z, color) {
+      this.group = new THREE.Group();
+      const bodyMat = new THREE.MeshStandardMaterial({ color: color });
+      const body = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), bodyMat);
+      this.group.add(body);
+      // Rotor
+      const rotorMat = new THREE.MeshBasicMaterial({ color: 0x888 });
+      const rotor = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), rotorMat);
+      rotor.rotation.x = Math.PI/2;
+      rotor.position.y = 0.8;
+      this.group.add(rotor);
+      this.position = new THREE.Vector3(x, y, z);
+      this.velocity = new THREE.Vector3(0, 0, 0);
+      this.radius = 5;
+      this.tagged = false;
+      this.color = color;
+      scene.add(this.group);
+    }
+    update(dt) {
+      // Simple hover
+      this.group.position.copy(this.position);
+      // Move in a small circle
+      this.position.x += Math.sin(performance.now()*0.0001)*0.1*dt;
+      this.position.z += Math.cos(performance.now()*0.0001)*0.1*dt;
+    }
+  }
+  // Create three drones
+  const drone1 = new Drone(50, 5, -100, 0xff0000);
+  const drone2 = new Drone(-30, 5, -150, 0x00ff00);
+  const drone3 = new Drone(0, 5, -200, 0x0000ff);
+  drones = [drone1, drone2, drone3];
+  // Store in exercise targets
+  exercise.total = drones.length;
+  exercise.targets = drones.map(d => d);
+  exercise.progress = 0;
+  exercise.active = false;
+}
+
+// ========== SIMULATION ==========
+function resetSimulation() {
+  // Reset aircraft position to runway start
+  aircraft.position.set(0, 0, 0);
+  aircraft.rotation.set(0,0,0);
+  acState.position.set(0,0,0);
+  acState.velocity.set(0,0,0);
+  acControls.throttle = 0.5;
+  acControls.pitchRate = 0;
+  acControls.rollRate = 0;
+  acControls.yawRate = 0;
+  acControls.gearDown = false;
+  acControls.brake = false;
+  // Reset drones positions
+  drones.forEach(d => d.position.set(d.position.x, 5, d.position.z - 50));
+  // Reset exercise
+  exercise.active = false;
+  exercise.progress = 0;
+}
+
+function updateInput() {
+  // Throttle
+  if (input.throttleUp) acControls.throttle += 0.1;
+  if (input.throttleDown) acControls.throttle -= 0.1;
+  acControls.throttle = THREE.MathUtils.clamp(acControls.throttle, 0, 1);
+  // Gear
+  if (input.gear) acControls.gearDown = true;
+  else acControls.gearDown = false;
+  // Brake
+  if (input.brake) acControls.brake = true;
+  else acControls.brake = false;
+  // Pitch, Roll, Yaw rates from inputs (simplified)
+  if (input.pitchUp) acControls.pitchRate += 0.5;
+  if (input.pitchDown) acControls.pitchRate -= 0.5;
+  if (input.rollLeft) acControls.rollRate -= 0.5;
+  if (input.rollRight) acControls.rollRate += 0.5;
+  if (input.yawLeft) acControls.yawRate -= 0.5;
+  if (input.yawRight) acControls.yawRate += 0.5;
+  // Deceleration of rates
+  if (!input.pitchUp && !input.pitchDown) acControls.pitchRate *= 0.9;
+  if (!input.rollLeft && !input.rollRight) acControls.rollRate *= 0.9;
+  if (!input.yawLeft && !input.yawRight) acControls.yawRate *= 0.9;
+}
+
+// Physics update
+function physicsUpdate(dt) {
+  // Compute airspeed vector (velocity)
+  const v = acState.velocity;
+  const speed = v.length();
+  // Angle of attack (alpha) from pitch
+  const alpha = -acState.pitch; // pitch positive nose up -> alpha negative? We'll just use.
+  // Lift and drag
+  const rho = 1.2;
+  const lift = 0.5 * rho * speed * speed * 50 * (1 - alpha*alpha*10); // simplified
+  const drag = 0.5 * rho * speed * speed * 0.5;
+  // Thrust
+  const thrust = acControls.throttle * 5000;
+  // Forces
+  const Fx = thrust - drag * v.x / (speed || 1) - 9.8 * 0; // ignore gravity for now (we'll add)
+  // Add gravity
+  const gravity = -9.8;
+  const Fz = -gravity;
+  // Actually, we'll compute acceleration vector
+  // We'll use simpler: if speed < some, thrust accelerates.
+  // For demo, we'll just integrate velocity with thrust and drag.
+  // We'll also apply pitch/roll/yaw to orientation.
+  // We'll implement basic flight: velocity += (thrust - drag) * dt * direction? 
+  // Simplify: we'll set velocity directly based on throttle and speed.
+  // This is not realistic, but we'll just scale speed.
+  // We'll do: if throttle > 0, speed increases toward maxSpeed (50).
+  // And we'll adjust velocity vector to match heading.
+  // Let's define target speed based on throttle.
+  const maxSpeed = 50;
+  const targetSpeed = maxSpeed * acControls.throttle;
+  if (speed < targetSpeed) {
+    v.addScaledVector(acState.velocity, dt); // increase speed
+  }
+  // Actually, let's do a simple update: speed += (targetSpeed - speed) * dt * 2;
+  const newSpeed = speed + (targetSpeed - speed) * dt * 2;
+  // Set velocity vector based on heading (yaw) and pitch.
+  // We'll set velocity from speed and orientation.
+  // For simplicity, we'll keep velocity zero but adjust position.
+  // We'll instead update position based on throttle: if speed>0, move forward.
+  // I'll do a basic: if throttle>0, accelerate along nose direction.
+  // This is getting messy. Let's implement a simple kinematic model:
+  // We'll have aircraft's velocity vector derived from speed and heading. We'll update speed based on throttle and drag.
+  // We'll compute heading from yaw and pitch. We'll set velocity = direction * speed.
+  // We'll do that.
+  const heading = new THREE.Vector3(-Math.sin(acState.yaw), 0, -Math.cos(acState.yaw)); // nose forward is -Z? Actually we'll use -Z as forward.
+  // Better: forward = new THREE.Vector3(0,0,-1) rotated by yaw, pitch.
+  // We'll compute forward vector from acState.
+  const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(acState.quaternion);
+  // We'll update speed
+  let newSpeed = speed + (targetSpeed - speed) * dt * 0.5;
+  // Apply drag: if speed>0, drag reduces speed.
+  if (newSpeed < speed) newSpeed = speed - drag*0.1*dt;
+  acState.velocity.set(0,0,0);
+  acState.velocity = new THREE.Vector3().copy(forward).multiplyScalar(newSpeed);
+  // Update position
+  acState.position.addScaledVector(acState.velocity, dt);
+  // Update orientation (pitch, roll, yaw rates)
+  acState.pitch += acControls.pitchRate * dt;
+  acState.roll += acControls.rollRate * dt;
+  acState.yaw += acControls.yawRate * dt;
+  // Update quaternion from euler
+  const euler = new THREE.Euler(acState.yaw, acState.pitch, acState.roll, 'YXZ');
+  acState.quaternion.setFromEuler(euler);
+  // Update aircraft group rotation
+  aircraft.rotation.copy(euler);
+  // Update control surfaces
+  updateControlSurfaces();
+  // Gear and touchdown
+  updateGear();
+}
+
+// Control surfaces animation
+function updateControlSurfaces() {
+  const ac = aircraft.userData.parts;
+  // Ailerons based on roll input and aircraft roll
+  const rollInput = (input.rollRight?1:0) - (input.rollLeft?1:0);
+  ac.aileronL.rotation.z = rollInput * 0.5 + acState.roll * 0.2;
+  ac.aileronR.rotation.z = -rollInput * 0.5 + acState.roll * 0.2;
+  // Elevators based on pitch
+  const pitchInput = (input.pitchUp?1:0) - (input.pitchDown?1:0);
+  ac.elev.rotation.x = pitchInput * 0.5 + acState.pitch * 0.2;
+  // Rudder based on yaw
+  const yawInput = (input.yawRight?1:0) - (input.yawLeft?1:0);
+  ac.rudder.rotation.y = yawInput * 0.5 + acState.yaw * 0.2;
+}
+
+// Gear and touchdown
+function updateGear() {
+  const ac = aircraft.userData.parts;
+  if (acControls.gearDown) {
+    // gear doors open (rotate)
+    ac.wingL.rotation.z = Math.PI/2; // example
+    ac.wingR.rotation.z = Math.PI/2;
+    // Wheels: we'll skip actual wheels for simplicity
+  } else {
+    ac.wingL.rotation.z = 0;
+    ac.wingR.rotation.z = 0;
+  }
+  // Touchdown detection: if aircraft is near ground and gear down and vertical speed low
+  if (acControls.gearDown && aircraft.position.y < 0.5 && acState.velocity.length() < 5) {
+    // touchdown
+  }
+}
+
+// ========== HUD ==========
+function updateHUD() {
+  const hud = document.getElementById('hud');
+  // Compute airspeed
+  const speed = acState.velocity.length();
+  const altitude = aircraft.position.y;
+  const heading = acState.yaw * 180/Math.PI;
+  const attitude = (acState.pitch*180/Math.PI) + (acState.roll*180/Math.PI);
+  const vspeed = acState.velocity.y;
+  const throttle = acControls.throttle;
+  const gearStatus = acControls.gearDown ? 'DOWN' : 'UP';
+  hud.innerHTML = `
+    <div>Speed: ${speed.toFixed(1)} m/s</div>
+    <div>Alt: ${altitude.toFixed(1)} m</div>
+    <div>Heading: ${heading.toFixed(0)}°</div>
+    <div>Attitude: ${attitude.toFixed(0)}°</div>
+    <div>Vert Speed: ${vspeed.toFixed(1)} m/s</div>
+    <div>Throttle: ${throttle.toFixed(2)}</div>
+    <div>Gear: ${gearStatus}</div>
+    <div>Brakes: ${acControls.brake ? 'ON' : 'OFF'}</div>
+    <div>Cooldown: ${tagging.cooldown.toFixed(1)}s</div>
+    <div>Exercise: ${exercise.progress}/${exercise.total}</div>
+  `;
+}
+
+// ========== DRONE INTERACTION ==========
+function handleTagInput() {
+  if (input.tag) {
+    // Tag a drone if close
+    for (let d of drones) {
+      if (!d.tagged && d.position.distanceTo(aircraft.position) < 50) {
+        d.tagged = true;
+        tagging.cooldown = 1; // short
+        break;
+      }
+    }
+  }
+  if (input.pulse) {
+    if (tagging.cooldown <= 0) {
+      // Pulse radius 100
+      for (let d of drones) {
+        if (!d.tagged && d.position.distanceTo(aircraft.position) < 100) {
+          d.tagged = true;
+        }
+      }
+      tagging.cooldown = 3; // 3 seconds
+    }
+  }
+  // Update exercise progress
+  exercise.progress = drones.filter(d => d.tagged).length;
+  // Check if all tagged
+  if (exercise.progress >= exercise.total && !exercise.active) {
+    exercise.active = true;
+  }
+}
+
+// ========== ANIMATION LOOP ==========
+let lastTime = 0;
+function animate() {
+  requestAnimationFrame(animate);
+  const now = clock.getElapsedTime();
+  if (!isPaused) {
+    if (lastTime === 0) lastTime = now;
+    const dt = Math.min((now - lastTime) / 1000, 0.1);
+    lastTime = now;
+    // Update input
+    updateInput();
+    // Physics update
+    physicsUpdate(dt);
+    // Update drones
+    drones.forEach(d => d.update(dt));
+    // Handle tag input
+    handleTagInput();
+    // Update HUD
+    updateHUD();
+    // Camera
+    if (cameraMode === 'chase') {
+      // Chase camera: position behind aircraft
+      const camOffset = new THREE.Vector3(15, 5, -20);
+      camera.position.copy(aircraft.position).add(camOffset);
+      camera.lookAt(aircraft.position);
+    } else if (cameraMode === 'cockpit') {
+      // Cockpit camera: at cockpit position, looking forward
+      const cockpitPos = new THREE.Vector3(0, 2.5, -4).applyQuaternion(aircraft.quaternion);
+      camera.position.copy(cockpitPos).add(new THREE.Vector3(0,0,-5));
+      camera.lookAt(camera.position.clone().add(new THREE.Vector3(0,0,-10)));
+    }
+  }
+  renderer.render(scene, camera);
+}
+
+// Start
+init();
+</script>
+</body>
+</html>

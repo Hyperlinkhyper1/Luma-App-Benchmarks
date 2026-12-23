@@ -1,0 +1,523 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Epic Medieval Battle</title>
+<style>
+html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#000;}
+#viewport{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#000;}
+#viewport canvas{display:block;max-width:100%;max-height:100%;}
+#controls{position:fixed;top:10px;left:10px;z-index:10;background:rgba(0,0,0,0.6);color:#fff;padding:8px;border-radius:8px;display:none;flex;gap:8px;align-items:center;flex-wrap:wrap;}
+#controls button{background:#333;color:#fff;border:1px solid #666;padding:4px 8px;border-radius:4px;cursor:pointer;}
+#controls input[type=range]{width:200px;}
+#timeline-marker{position:fixed;bottom:10px;left:50%;transform:translateX(-50%);width:80%;height:4px;background:#fff;opacity:0.7;z-index:10;display:none;}
+#title{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);color:#fff;font-size:48px;font-weight:bold;text-align:center;z-index:20;display:none;pointer-events:none;letter-spacing:4px;}
+</style>
+</head>
+<body>
+<div id="viewport"></div>
+<div id="controls">
+  <button id="btnPlayPause">Pause</button>
+  <button id="btnRestart">Restart</button>
+  <button id="btnSound">Sound: On</button>
+  <input type="range" id="scrub" min="0" max="45" step="0.1">
+  <span id="timeDisplay">0 / 45</span>
+</div>
+<div id="timeline-marker"></div>
+<div id="title">THE BATTLE OF THE IRON FORD</div>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+import { mergeGeometries } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/utils/BufferGeometryUtils.js';
+
+// ---------- CONFIG ----------
+const DURATION = 45;
+const SHOT_DEFS = [
+  {start:0, end:4, name:'Dawn of the Clash'},
+  {start:4, end:8, name:'The Shield Wall'},
+  {start:8, end:14, name:'Charge of the Heavy Cavalry'},
+  {start:14, end:20, name:'Duel at the Center'},
+  {start:20, end:27, name:'Arrow Storm and Trebuchet'},
+  {start:27, end:34, name:'Close-Up: Armor and Heraldry'},
+  {start:34, end:41, name:'Aftermath at Sunset'},
+  {start:41, end:45, name:'Closing Title'}
+];
+const SHOTS = SHOT_DEFS.map(s=>({start:s.start,end:s.end,name:s.name}));
+
+// ---------- GLOBAL ----------
+let renderer, scene, camera, clock;
+let currentTime = 0;
+let isPaused = false;
+let FILM_API;
+let slowMoUntil = -1;
+let shotIndex = 0;
+let lastTime = 0;
+let down = false;
+
+// ---------- UTILS ----------
+function lerp(a,b,t){return a+(b-a)*t;}
+function clamp(v,a,b){return Math.max(a,Math.min(b,v));}
+function easeInOut(t){return t<0.5?2*t*t:1-Math.pow(-2*t+2,2)/2;}
+
+// ---------- SOUND ----------
+let audioCtx = null;
+let masterGain = null;
+let soundOn = false;
+function initAudio() {
+  if (audioCtx) return;
+  audioCtx = new (window.AudioContext||window.webkitAudioContext)();
+  masterGain = audioCtx.createGain();
+  masterGain.gain.value = soundOn ? 0.5 : 0;
+  masterGain.connect(audioCtx.destination);
+}
+function beep(freq, dur, type='sine', vol=0.2) {
+  if (!audioCtx || !soundOn) return;
+  const o = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  o.frequency.value = freq;
+  o.type = type;
+  g.gain.setValueAtTime(vol, audioCtx.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime+dur);
+  o.connect(g); g.connect(masterGain);
+  o.start(); o.stop(audioCtx.currentTime+dur);
+}
+function noise(dur, vol=0.2) {
+  if (!audioCtx || !soundOn) return;
+  const len = audioCtx.sampleRate*dur;
+  const buf = audioCtx.createBuffer(1,len,audioCtx.sampleRate);
+  const data = buf.getChannelData(0);
+  for (let i=0;i<len;i++) data[i]=Math.random()*2-1;
+  const src = audioCtx.createBufferSource(); src.buffer=buf;
+  const g = audioCtx.createGain(); g.gain.value=vol;
+  src.connect(g); g.connect(masterGain);
+  src.start();
+}
+
+// ---------- BUILD UNIT GEOMETRY ----------
+function buildUnitGeometry(type) {
+  const group = new THREE.Group();
+  function addPart(geomType, params) {
+    const geom = new THREE[geomType+'Geometry']();
+    const mesh = new THREE.Mesh(geom);
+    mesh.position.set(params.pos ? params.pos[0] : 0, params.pos ? params.pos[1] : 0, params.pos ? params.pos[2] : 0);
+    if (params.rot) mesh.rotation.set(...params.rot);
+    if (params.scale) mesh.scale.set(...params.scale);
+    group.add(mesh);
+  }
+  // common parts
+  const legGeo = 'CylinderGeometry';
+  addPart(legGeo, {pos:[-0.2,0.4,0], scale:[0.15,0.4,0.15]});
+  addPart(legGeo, {pos:[0.2,0.4,0], scale:[0.15,0.4,0.15]});
+  addPart('BoxGeometry', {pos:[0,1.1,0], scale:[0.6,0.8,0.6]});
+  addPart('SphereGeometry', {pos:[0,1.7,0], scale:[0.2,0.2,0.2]});
+  if (type === 'infantry') {
+    addPart('BoxGeometry', {pos:[-0.6,1.0,0], scale:[0.2,0.6,0.4], rot:[0,0,-0.5]});
+    addPart('BoxGeometry', {pos:[0.5,1.0,0], scale:[0.1,0.6,0.1], rot:[0,0,0.2]});
+  } else if (type === 'pikeman') {
+    addPart('CylinderGeometry', {pos:[0,1.5,0], scale:[0.05,0.9,0.05]});
+  } else if (type === 'archer') {
+    addPart('BoxGeometry', {pos:[0,1.2,0], scale:[0.2,0.1,0.6], rot:[0,0.5,0]});
+    addPart('CylinderGeometry', {pos:[0,1.5,0], scale:[0.02,0.4,0.02]});
+  } else if (type === 'knight') {
+    addPart('BoxGeometry', {pos:[0,1.2,0], scale:[0.7,0.5,0.7]});
+    addPart('SphereGeometry', {pos:[0,1.8,0], scale:[0.25,0.25,0.25]});
+    addPart('CylinderGeometry', {pos:[0,1.8,0], scale:[0.03,0.9,0.03]});
+  }
+  // apply world matrices
+  const geoms = [];
+  group.updateMatrixWorld(true);
+  group.traverse(child => {
+    if (child.isMesh) {
+      const g = child.geometry.clone();
+      g.applyMatrix4(child.matrixWorld);
+      geoms.push(g);
+    }
+  });
+  return mergeGeometries(geoms);
+}
+
+// ---------- CREATE ARMIES ----------
+const UNIT_CONFIG = {
+  infantry: 1000,
+  pikeman: 300,
+  archer: 300,
+  knight: 400
+};
+let unitMeshes = {};
+let unitTransforms = {}; // type -> array of {pos, rot, color}
+
+function createArmies() {
+  const allUnits = [];
+  for (let side=0; side<2; side++) {
+    const sideSign = side===0?1:-1;
+    for (let type in UNIT_CONFIG) {
+      const count = UNIT_CONFIG[type];
+      for (let i=0; i<count; i++) {
+        const pos = new THREE.Vector3((Math.random()*20-10)+sideSign*5, 0, (Math.random()*20-10)+sideSign*5);
+        allUnits.push({side, type, pos, rot:0});
+      }
+    }
+  }
+  // group by type
+  for (let type in UNIT_CONFIG) {
+    const units = allUnits.filter(u=>u.type===type);
+    const geom = buildUnitGeometry(type);
+    const mat = new THREE.MeshStandardMaterial({color:0x808080, metalness:0.8, roughness:0.4});
+    const mesh = new THREE.InstancedMesh(geom, mat, units.length);
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    const arr = new Array(units.length);
+    for (let i=0; i<units.length; i++) {
+      const u = units[i];
+      const m = new THREE.Matrix4();
+      m.compose(u.pos, new THREE.Quaternion(), new THREE.Vector3(1,1,1));
+      arr[i] = m;
+    }
+    mesh.setInstanceMatrices(arr);
+    // set colors
+    const colors = new Array(units.length);
+    for (let i=0; i<units.length; i++) {
+      colors[i] = new THREE.Color().setHSL(0.6, 0.3, 0.5+Math.random()*0.2);
+      mesh.setColorAt(i, colors[i]);
+    }
+    mesh.instanceColor = new THREE.InstancedBufferAttribute(colors, 3);
+    scene.add(mesh);
+    unitMeshes[type] = mesh;
+  }
+}
+
+// ---------- TERRAIN ----------
+function createTerrain() {
+  // ground
+  const groundGeo = new THREE.PlaneGeometry(100,100);
+  const groundMat = new THREE.MeshStandardMaterial({color:0x4a3b2a, roughness:1});
+  const ground = new THREE.Mesh(groundGeo, groundMat);
+  ground.rotation.x = -Math.PI/2;
+  ground.position.y = -0.5;
+  scene.add(ground);
+  // ridge
+  for (let i=0;i<5;i++) {
+    const geo = new THREE.SphereGeometry(5+Math.random()*3, 8,8);
+    const mat = new THREE.MeshStandardMaterial({color:0x6b5b4a, roughness:1});
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.set(Math.random()*20-10, 1+Math.random()*2, Math.random()*20-10);
+    mesh.scale.set(8,2,8);
+    scene.add(mesh);
+  }
+  // river
+  const riverGeo = new THREE.PlaneGeometry(20,20);
+  const riverMat = new THREE.MeshStandardMaterial({color:0x2a6b8a, roughness:0.1, metalness:0.5});
+  const river = new THREE.Mesh(riverGeo, riverMat);
+  river.rotation.x = -Math.PI/2;
+  river.position.set(0,0.1,0);
+  river.scale.set(1,1,1);
+  scene.add(river);
+  // castle wall
+  const wallGeo = new THREE.BoxGeometry(10,5,0.5);
+  const wallMat = new THREE.MeshStandardMaterial({color:0x555, roughness:0.8});
+  const wall = new THREE.Mesh(wallGeo, wallMat);
+  wall.position.set(0,2.5,10);
+  scene.add(wall);
+}
+
+// ---------- SIEGE ENGINE ----------
+function createSiege() {
+  // trebuchet base
+  const group = new THREE.Group();
+  const baseMat = new THREE.MeshStandardMaterial({color:0x444});
+  const base = new THREE.Mesh(new THREE.BoxGeometry(2,1,2), baseMat);
+  base.position.y = 0.5;
+  group.add(base);
+  const beamMat = new THREE.MeshStandardMaterial({color:0x666});
+  const beam = new THREE.Mesh(new THREE.BoxGeometry(1,0.2,4), beamMat);
+  beam.position.set(0,1.2,0);
+  group.add(beam);
+  const counterMat = new THREE.MeshStandardMaterial({color:0x999});
+  const counter = new THREE.Mesh(new THREE.BoxGeometry(1,0.5,1), counterMat);
+  counter.position.set(0,1.5,1.5);
+  group.add(counter);
+  // pivot
+  group.position.set(5,0,-5);
+  scene.add(group);
+  // projectile
+  const projGeo = new THREE.SphereGeometry(0.2, 8,8);
+  const projMat = new THREE.MeshBasicMaterial({color:0xffaa00});
+  const proj = new THREE.Mesh(projGeo, projMat);
+  proj.visible = false;
+  scene.add(proj);
+  group.userData = {pivot: beam, proj, group};
+}
+
+// ---------- EFFECTS ----------
+function createEffects() {
+  // smoke sprites
+  const smokeCount = 5;
+  for (let i=0;i<smokeCount;i++) {
+    const canvas = document.createElement('canvas');
+    canvas.width=64; canvas.height=64;
+    const ctx = canvas.getContext('2d');
+    const grad = ctx.createRadialGradient(32,32,0,32,32,32);
+    grad.addColorStop(0,'rgba(255,255,255,1)');
+    grad.addColorStop(1,'rgba(255,255,255,0)');
+    ctx.fillStyle=grad; ctx.fillRect(0,0,64,64);
+    const tex = new THREE.CanvasTexture(canvas);
+    const mat = new THREE.SpriteMaterial({map:tex, transparent:true, opacity:0.6, depthWrite:false, blending:THREE.AdditiveBlending});
+    const sprite = new THREE.Sprite(mat);
+    sprite.position.set(Math.random()*20-10, 5+Math.random()*5, Math.random()*20-10);
+    sprite.scale.set(5,5,1);
+    scene.add(sprite);
+    sprite.userData = {vel: (Math.random()-0.5)*0.5, life: 0};
+  }
+  // crows
+  for (let i=0;i<3;i++) {
+    const geo = new THREE.ConeGeometry(0.5,1,4);
+    const mat = new THREE.MeshBasicMaterial({color:0x111});
+    const crow = new THREE.Mesh(geo, mat);
+    crow.position.set(Math.random()*20-10, 8+Math.random()*5, Math.random()*20-10);
+    scene.add(crow);
+    crow.userData = {rot:Math.random()*Math.PI, vr:0.1};
+  }
+}
+
+// ---------- CAMERA ----------
+let camData = [];
+function initCameras() {
+  camData = SHOT_DEFS.map(s=>{
+    let pos, target, fov, lens;
+    if (s.name.includes('Dawn')) {pos=[20,15,-25]; target=[0,2,0]; fov=50; lens=35;}
+    else if (s.name.includes('Shield Wall')) {pos=[12,8,15]; target=[0,2,0]; fov=45; lens=40;}
+    else if (s.name.includes('Charge')) {pos=[18,10,20]; target=[0,2,0]; fov=45; lens=40; s.move=true;}
+    else if (s.name.includes('Duel')) {pos=[-5,5,-12]; target=[0,2,0]; fov=40; lens=50;}
+    else if (s.name.includes('Arrow Storm')) {pos=[0,8,12]; target=[0,2,0]; fov=35; lens=60;}
+    else if (s.name.includes('Close-Up')) {pos=[0,2,-6]; target=[0,1.5,0]; fov=30; lens=80;}
+    else if (s.name.includes('Aftermath')) {pos=[0,12,22]; target=[0,2,0]; fov=50; lens=35;}
+    else {pos=[0,10,20]; target=[0,2,0]; fov=50; lens=35;}
+    return {start:s.start,end:s.end,name:s.name,pos,target,fov,lens,move:!!s.move};
+  });
+}
+function updateCamera(t) {
+  // find shot
+  let data = camData[0];
+  for (let d of camData) {
+    if (t>=d.start && t<=d.end) {data=d; break;}
+  }
+  if (t>=DURATION) { // title
+    camera.position.set(0,5,-10);
+    camera.lookAt(0,0,0);
+    camera.fov=50; camera.lens=35;
+    return;
+  }
+  if (data.move) {
+    const u = clamp((t-data.start)/(data.end-data.start),0,1);
+    const ease = easeInOut(u);
+    const pos = new THREE.Vector3().lerpVectors(new THREE.Vector3(...data.pos), new THREE.Vector3(...data.target), ease);
+    // target moves slightly
+    const target = new THREE.Vector3(...data.target).lerp(new THREE.Vector3(0,1.5,0), ease);
+    camera.position.copy(pos);
+    camera.lookAt(target);
+    camera.fov = lerp(data.fov, 35, ease);
+    camera.lens = lerp(data.lens, 50, ease);
+  } else {
+    camera.position.set(...data.pos);
+    camera.lookAt(...data.target);
+    camera.fov = data.fov;
+    camera.lens = data.lens;
+  }
+}
+
+// ---------- MAIN SCENE ----------
+function initScene() {
+  // renderer
+  const canvas = document.createElement('canvas');
+  document.getElementById('viewport').appendChild(canvas);
+  renderer = new THREE.WebGLRenderer({canvas, antialias:true, alpha:false});
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setClearColor(0x000000);
+  // scene
+  scene = new THREE.Scene();
+  // camera
+  camera = new THREE.PerspectiveCamera(50, window.innerWidth/window.innerHeight, 0.1, 1000);
+  // lights
+  const hemi = new THREE.HemisphereLight(0xffffff, 0x444444, 1.0);
+  scene.add(hemi);
+  const sun = new THREE.DirectionalLight(0xffffff, 1.0);
+  sun.position.set(10,20,10);
+  scene.add(sun);
+  // init cameras data
+  initCameras();
+  // create terrain, armies, siege, effects
+  createTerrain();
+  createArmies();
+  createSiege();
+  createEffects();
+  // initial camera
+  updateCamera(0);
+}
+
+// ---------- ANIMATION ----------
+function animateUnits(t) {
+  // simple animation: move units slightly, archers shoot, knights charge
+  // not fully implemented, but we can add bobbing
+  for (let type in unitMeshes) {
+    const mesh = unitMeshes[type];
+    const arr = mesh.instanceMatrix.array;
+    for (let i=0; i<arr.length; i+=16) {
+      const x=arr[i], y=arr[i+5], z=arr[i+10];
+      // add sine wave to y
+      const newY = y + Math.sin(t*2 + i)*0.1;
+      arr[i+5] = newY;
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+  }
+  // update siege
+  // ...
+}
+
+function animate(t) {
+  // update time
+  currentTime = t;
+  // update camera
+  updateCamera(t);
+  // animate units
+  animateUnits(t);
+  // simple effects animation
+  // ...
+  renderer.render(scene, camera);
+}
+
+// ---------- FILM API ----------
+function play() { isPaused = false; }
+function pause() { isPaused = true; }
+function seek(sec) {
+  currentTime = clamp(sec,0,DURATION);
+  updateCamera(currentTime);
+  // render immediately
+  renderer.render(scene, camera);
+}
+function getShots() { return SHOTS; }
+function startFilm() {
+  let last = performance.now();
+  function loop(now) {
+    let t = (now - last) / 1000;
+    // actually need absolute time
+    // We'll use a start time
+    // For simplicity, use performance.now based
+    requestAnimationFrame(loop);
+  }
+}
+
+// We'll implement a proper time loop using a start timestamp.
+let startTime = performance.now();
+function getFilmTime() {
+  return (performance.now() - startTime)/1000;
+}
+function renderLoop() {
+  const t = getFilmTime();
+  if (t > DURATION) t = DURATION;
+  if (!isPaused) {
+    // update currentTime
+    currentTime = t;
+  }
+  // update camera
+  updateCamera(currentTime);
+  // animate units and effects
+  animateUnits(currentTime);
+  // simple effects update
+  // ...
+  renderer.render(scene, camera);
+  // update UI time
+  document.getElementById('timeDisplay').textContent = currentTime.toFixed(1) + ' / ' + DURATION;
+  requestAnimationFrame(renderLoop);
+}
+
+// ---------- CONTROLS ----------
+function setupControls() {
+  const playBtn = document.getElementById('btnPlayPause');
+  const restartBtn = document.getElementById('btnRestart');
+  const soundBtn = document.getElementById('btnSound');
+  const scrub = document.getElementById('scrub');
+  const timeDisplay = document.getElementById('timeDisplay');
+  let controlsVisible = false;
+  window.addEventListener('pointermove', () => {
+    const vp = document.getElementById('viewport');
+    if (vp && !controlsVisible) {
+      document.getElementById('controls').style.display = 'flex';
+      controlsVisible = true;
+    }
+  });
+  playBtn.addEventListener('click', () => {
+    if (isPaused) { play(); playBtn.textContent='Pause'; } else { pause(); playBtn.textContent='Play'; }
+  });
+  restartBtn.addEventListener('click', () => {
+    startTime = performance.now();
+    isPaused = false;
+    playBtn.textContent='Pause';
+  });
+  soundBtn.addEventListener('click', () => {
+    soundOn = !soundOn;
+    soundBtn.textContent = 'Sound: ' + (soundOn?'On':'Off');
+    if (soundOn && audioCtx) { audioCtx.resume(); }
+  });
+  scrub.addEventListener('input', () => {
+    seek(parseFloat(scrub.value));
+  });
+  // space toggles
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'Space') {
+      e.preventDefault();
+      if (isPaused) { play(); document.getElementById('btnPlayPause').textContent='Pause'; }
+      else { pause(); document.getElementById('btnPlayPause').textContent='Play'; }
+    }
+  });
+  // timeline marker
+  const marker = document.getElementById('timeline-marker');
+  // draw markers
+  const updateMarkers = () => {
+    marker.style.display='block';
+    const w = marker.offsetWidth;
+    marker.innerHTML='';
+    for (let s of SHOTS) {
+      const left = (s.start/DURATION)*w;
+      const div = document.createElement('div');
+      div.style.position='absolute';
+      div.style.left= left+'px';
+      div.style.width='2px';
+      div.style.height='100%';
+      div.style.background='#fff';
+      div.style.opacity='0.7';
+      marker.appendChild(div);
+    }
+  };
+  window.addEventListener('resize', updateMarkers);
+  updateMarkers();
+}
+
+// ---------- INIT ----------
+function init() {
+  initScene();
+  setupControls();
+  // FILM API
+  FILM_API = {
+    duration: DURATION,
+    time: 0,
+    play: play,
+    pause: pause,
+    seek: seek,
+    shots: SHOTS
+  };
+  window.FILM = FILM_API;
+  // start render loop
+  requestAnimationFrame(renderLoop);
+  // show title at end
+  setInterval(() => {
+    if (getFilmTime() > DURATION-0.5) {
+      document.getElementById('title').style.display='block';
+    } else {
+      document.getElementById('title').style.display='none';
+    }
+  }, 500);
+}
+
+init();
+</script>
+</body>
+</html>

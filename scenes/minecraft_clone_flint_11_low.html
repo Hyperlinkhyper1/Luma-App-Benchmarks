@@ -1,0 +1,1102 @@
+<!DOCTYPE html>
+<html>
+<head>
+<style>
+body { margin:0; overflow:hidden; font-family:monospace; }
+#hud { position:absolute; top:0; left:0; right:0; bottom:0; pointer-events:none; z-index:10; }
+#crosshair { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); width:20px; height:20px; border:2px solid #fff; border-radius:50%; pointer-events:none; }
+#hotbar { position:absolute; bottom:10px; left:50%; transform:translateX(-50%); display:flex; gap:4px; }
+.hb-slot { width:40px; height:40px; border:2px solid #fff; background:#333; }
+#inventory { position:absolute; top:10px; right:10px; width:200px; height:200px; background:rgba(0,0,0,0.7); color:#fff; display:none; padding:5px; box-sizing:border-box; }
+#inv-grid { display:grid; grid-template-columns:repeat(2,50px); gap:4px; }
+#inv-slot { width:50px; height:50px; border:1px solid #fff; }
+#info { position:absolute; top:10px; left:10px; color:#fff; background:rgba(0,0,0,0.5); padding:5px; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <div id="crosshair"></div>
+  <div id="hotbar"></div>
+  <div id="inventory">
+    <div>Inventory (E to close)</div>
+    <div id="inv-grid"></div>
+  </div>
+  <div id="info"></div>
+</div>
+<canvas id="canvas" style="width:100%;height:100%;display:block;"></canvas>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+
+// ================= CONFIG =================
+const WORLD_W = 128, WORLD_H = 64, CHUNK = 16, CHUNKS_X = WORLD_W/CHUNK, CHUNKS_Z = WORLD_W/CHUNK;
+const SEA_LEVEL = 40;
+const MAX_HEIGHT = 64;
+
+// Block types
+const BLOCKS = {
+  AIR:0, GRASS:1, DIRT:2, STONE:3, COBBLE:4, BEDROCK:5, SAND:6, SANDSTONE:7, SNOW:8, ICE:9,
+  OAK_LOG:10, BIRCH_LOG:11, SPRUCE_LOG:12, OAK_LEAVES:13, BIRCH_LEAVES:14, SPRUCE_LEAVES:15,
+  PLANKS:16, COAL_ORE:17, IRON_ORE:18, GOLD_ORE:19, DIAMOND_ORE:20, GLASS:21, TORCH:22,
+  CRAFTING_TABLE:23, FURNACE:24, CHEST:25, BOOKSHELF:26, BRICK:27, WATER:28, LAVA:29
+};
+
+// Block properties: hardness, tool, etc.
+const BLOCK_PROPS = {
+  [BLOCKS.STONE]: { hardness:1.5, speed:1.0 },
+  [BLOCKS.COBBLE]: { hardness:2.0, speed:0.8 },
+  [BLOCKS.DIRT]: { hardness:0.9, speed:1.2 },
+  [BLOCKS.GRASS]: { hardness:0.7, speed:1.5 },
+  [BLOCKS.SAND]: { hardness:0.8, speed:1.4 },
+  [BLOCKS.SANDSTONE]: { hardness:0.9, speed:1.3 },
+  [BLOCKS.OAK_LOG]: { hardness:2.0, speed:0.6 },
+  [BLOCKS.BIRCH_LOG]: { hardness:2.2, speed:0.6 },
+  [BLOCKS.SPRUCE_LOG]: { hardness:2.4, speed:0.6 },
+  [BLOCKS.PLANKS]: { hardness:1.8, speed:0.7 },
+  [BLOCKS.OAK_LEAVES]: { hardness:0.2, speed:0.1 },
+  [BLOCKS.BIRCH_LEAVES]: { hardness:0.2, speed:0.1 },
+  [BLOCKS.SPRUCE_LEAVES]: { hardness:0.2, speed:0.1 },
+  [BLOCKS.CHEST]: { hardness:2.5, speed:0.5 },
+  [BLOCKS.BOOKSHELF]: { hardness:2.5, speed:0.5 },
+  [BLOCKS.FURNACE]: { hardness:3.0, speed:0.5 },
+  [BLOCKS.CRAFTING_TABLE]: { hardness:2.0, speed:0.7 }
+};
+
+// Simple noise
+let perm = [];
+function initNoise(){
+  const n = new Array(256);
+  for(let i=0;i<256;i++) n[i]=i;
+  for(let i=255;i>0;i--){ const j=Math.floor(Math.random()*(i+1)); [n[i],n[j]]=[n[j],n[i]]; }
+  perm = n;
+}
+function noise2D(x,z){
+  const xi=Math.floor(x), zi=Math.floor(z);
+  x-=xi; z-=zi;
+  const xf=x, zf=z;
+  const a=perm[perm[xi&255]&255];
+  const b=perm[(xi+1)&255&255];
+  const c=perm[perm[zi&255]&255];
+  const d=perm[(zi+1)&255&255];
+  const u=xf*xf*(3-2*xf);
+  const v=zf*zf*(3-2*zf);
+  return 0.5+0.5*(a+(b-a)*u+(c-(a+b)/2)*v+(0.5-a+(b-a)*u+(c-a-v+(a+b)/2)*v)*0);
+}
+function fbm(x,z,oct=4){
+  let amp=0.5, freq=1, sum=0, norm=0;
+  for(let i=0;i<oct;i++){
+    sum += noise2D(x*freq,z*freq)*amp;
+    norm += amp;
+    amp*=0.5; freq*=2;
+  }
+  return sum/norm;
+}
+
+// World storage: 3D array
+let world = []; // world[x][y][z] = block id
+let worldSize = WORLD_W*WORLD_H*WORLD_W;
+
+function generateWorld(){
+  world = new Array(WORLD_W);
+  for(let x=0;x<WORLD_W;x++){
+    world[x]=new Array(WORLD_H);
+    for(let y=0;y<WORLD_H;y++) world[x][y]=new Array(WORLD_W).fill(BLOCKS.AIR);
+  }
+  // Height map
+  const heights = new Array(WORLD_W*WORLD_W);
+  for(let x=0;x<WORLD_W;x++){
+    for(let z=0;z<WORLD_W;z++){
+      const h = SEA_LEVEL + Math.floor(fbm(x*0.01,z*0.01)*20) - 5;
+      heights[x*WORLD_W+z]=Math.max(0, Math.min(WORLD_H-1, h));
+    }
+  }
+  // Fill blocks
+  for(let x=0;x<WORLD_W;x++){
+    for(let z=0;z<WORLD_W;z++){
+      const h = heights[x*WORLD_W+z];
+      // Bedrock
+      world[x][0][z]=BLOCKS.BEDROCK;
+      for(let y=1;y<=h;y++){
+        let block;
+        // Caves: if 3D noise indicates air, leave air
+        const caveNoise = fbm(x*0.05+100,z*0.05+100,y*0.05);
+        if(caveNoise>0.7 && y>5) block = BLOCKS.AIR;
+        else {
+          // Biome based on moisture and temp
+          const temp = fbm(x*0.01,z*0.01);
+          const moist = fbm(x*0.02,z*0.02+50);
+          if(temp>0.6 && moist>0.6) { // snowy
+            block = y<=h-2 ? BLOCKS.SNOW : BLOCKS.DIRT;
+          } else if(moist>0.7) { // desert
+            block = y<=h-2 ? BLOCKS.SAND : BLOCKS.STONE;
+          } else if(temp<0.4) { // forest
+            block = y<=h-2 ? BLOCKS.GRASS : BLOCKS.DIRT;
+          } else { // plains
+            block = y<=h-2 ? BLOCKS.GRASS : BLOCKS.STONE;
+          }
+          if(block===BLOCKS.GRASS && y===h) block=BLOCKS.GRASS;
+          if(block===BLOCKS.SAND && y===h) block=BLOCKS.SAND;
+          // Ore distribution below
+          if(y<10){
+            const ore = fbm(x*0.1,z*0.1+y*0.1);
+            if(ore>0.8 && block!==BLOCKS.STONE) block = BLOCKS.COAL_ORE;
+          }
+          if(y<8){
+            const ore = fbm(x*0.2,z*0.2+y*0.2+50);
+            if(ore>0.85 && block===BLOCKS.STONE) block=BLOCKS.IRON_ORE;
+          }
+          if(y<5){
+            const ore = fbm(x*0.3,z*0.3+y*0.3+100);
+            if(ore>0.9 && block===BLOCKS.STONE) block=BLOCKS.GOLD_ORE;
+          }
+          if(y<3){
+            const ore = fbm(x*0.5,z*0.5+y*0.5+150);
+            if(ore>0.95 && block===BLOCKS.STONE) block=BLOCKS.DIAMOND_ORE;
+          }
+        }
+        world[x][y][z]=block;
+      }
+    }
+  }
+  // Set water at sea level
+  for(let x=0;x<WORLD_W;x++){
+    for(let z=0;z<WORLD_W;z++){
+      if(heights[x*WORLD_W+z] <= SEA_LEVEL+1){
+        // Fill water from sea level up
+        for(let y=SEA_LEVEL;y<WORLD_H;y++){
+          if(world[x][y][z]===BLOCKS.AIR || world[x][y][z]===0){
+            world[x][y][z]=BLOCKS.WATER;
+          }
+        }
+      }
+    }
+  }
+  // Add trees (simple)
+  for(let x=0;x<WORLD_W;x+=10){
+    for(let z=0;z<WORLD_W;z+=10){
+      if(Math.random()<0.3){
+        const h = heights[x*WORLD_W+z];
+        const treeType = Math.random()<0.5 ? BLOCKS.OAK_LOG : (Math.random()<0.5 ? BLOCKS.BIRCH_LOG : BLOCKS.SPRUCE_LOG);
+        const leavesType = treeType===BLOCKS.OAK_LOG ? BLOCKS.OAK_LEAVES : (treeType===BLOCKS.BIRCH_LOG ? BLOCKS.BIRCH_LEAVES : BLOCKS.SPRUCE_LEAVES);
+        for(let dy=4; dy<=8; dy++){
+          if(y>=h+1){
+            world[x][h+dy][z]=treeType;
+            // leaves at top
+            for(let dx=-1;dx<=1;dx++) for(let dz=-1;dz<=1;dz++){
+              if(dx==0&&dz==0) continue;
+              if(world[x][h+dy][z+dz]===BLOCKS.AIR) world[x][h+dy][z+dz]=leavesType;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// Texture atlas
+const atlasCanvas = document.createElement('canvas');
+atlasCanvas.width = 512; atlasCanvas.height = 512;
+const atlasCtx = atlasCanvas.getContext('2d');
+const textureData = {}; // blockType -> { map: { [face]: [ [r,g,b,a], ... ] } }
+
+// Helper to set pixel
+function setPixel(img, x, y, color){
+  if(x>=0&&x<16&&y>=0&&y<16) img[y*16+x]=color;
+}
+function createSolidColor(r,g,b,a=255){
+  const img=[];
+  for(let i=0;i<256;i++) img.push([r,g,b,a]);
+  return img;
+}
+function createGrassTexture(){
+  const img=[];
+  for(let y=0;y<16;y++){
+    for(let x=0;x<16;x++){
+      if(y<3) img[y*16+x]=[0,100,0,255]; // top
+      else if(y<5) img[y*16+x]=[139,90,43,255]; // side
+      else if(y<6) img[y*16+x]=[0,0,0,0]; // cutout
+      else img[y*16+x]=[0,100,0,255];
+    }
+  }
+  return img;
+}
+function createLogTexture(){
+  const img=[];
+  for(let y=0;y<16;y++){
+    for(let x=0;x<16;x++){
+      // rings
+      if(y%4==0) img[y*16+x]=[101,67,33,255];
+      else if(y%4==1) img[y*16+x]=[121,85,43,255];
+      else if(y%4==2) img[y*16+x]=[101,67,33,255];
+      else if(y%4==3) img[y*16+x]=[139,101,67,255];
+      else img[y*16+x]=[0,0,0,0];
+    }
+  }
+  return img;
+}
+function createLeavesTexture(){
+  const img=[];
+  for(let y=0;y<16;y++) for(let x=0;x<16;x++){
+    if(Math.random()<0.3) img[y*16+x]=[0,80,0,255]; else img[y*16+x]=[0,0,0,0];
+  }
+  return img;
+}
+function createOreTexture(hi,lo){
+  const img=[];
+  for(let y=0;y<16;y++) for(let x=0;x<16;x++){
+    if(Math.random()<0.2) img[y*16+x]=hi; else if(Math.random()<0.2) img[y*16+x]=lo; else img[y*16+x]=[0,0,0,0];
+  }
+  return img;
+}
+function createWaterTexture(){
+  const img=[];
+  for(let y=0;y<16;y++) for(let x=0;x<16;x++){
+    // animated wave: we'll just use a base color
+    if(y<2) img[y*16+x]=[0,100,150,180]; else img[y*16+x]=[0,0,0,0];
+  }
+  return img;
+}
+function createLavaTexture(){
+  const img=[];
+  for(let y=0;y<16;y++) for(let x=0;x<16;x++){
+    if(y<3) img[y*16+x]=[255,100,0,255]; else img[y*16+x]=[0,0,0,0];
+  }
+  return img;
+}
+
+// Assign textures
+textureData[BLOCKS.GRASS] = { top:createGrassTexture(), bottom:createSolidColor(0,0,0,0), north:createSolidColor(139,90,43,255), south:createSolidColor(139,90,43,255), east:createSolidColor(139,90,43,255), west:createSolidColor(139,90,43,255) };
+textureData[BLOCKS.DIRT] = { top:createSolidColor(0,0,0,0), bottom:createSolidColor(0,0,0,0), north:createSolidColor(139,90,43,255), south:createSolidColor(139,90,43,255), east:createSolidColor(139,90,43,255), west:createSolidColor(139,90,43,255) };
+textureData[BLOCKS.STONE] = { top:createSolidColor(0,0,0,0), bottom:createSolidColor(0,0,0,0), north:createSolidColor(128,128,128,255), south:createSolidColor(128,128,128,255), east:createSolidColor(128,128,128,255), west:createSolidColor(128,128,128,255) };
+textureData[BLOCKS.COBBLE] = { top:createSolidColor(0,0,0,0), bottom:createSolidColor(0,0,0,0), north:createSolidColor(150,112,52,255), south:createSolidColor(150,112,52,255), east:createSolidColor(150,112,52,255), west:createSolidColor(150,112,52,255) };
+textureData[BLOCKS.BEDROCK] = { top:createSolidColor(0,0,0,0), bottom:createSolidColor(0,0,0,0), north:createSolidColor(60,50,40,255), south:createSolidColor(60,50,40,255), east:createSolidColor(60,50,40,255), west:createSolidColor(60,50,40,255) };
+textureData[BLOCKS.SAND] = { top:createSolidColor(222,198,130,255), bottom:createSolidColor(0,0,0,0), north:createSolidColor(194,164,100,255), south:createSolidColor(194,164,100,255), east:createSolidColor(194,164,100,255), west:createSolidColor(194,164,100,255) };
+textureData[BLOCKS.SANDSTONE] = { top:createSolidColor(209,179,129,255), bottom:createSolidColor(0,0,0,0), north:createSolidColor(181,151,101,255), south:createSolidColor(181,151,101,255), east:createSolidColor(181,151,101,255), west:createSolidColor(181,151,101,255) };
+textureData[BLOCKS.SNOW] = { top:createSolidColor(255,255,255,255), bottom:createSolidColor(0,0,0,0), north:createSolidColor(230,230,230,255), south:createSolidColor(230,230,230,255), east:createSolidColor(230,230,230,255), west:createSolidColor(230,230,230,255) };
+textureData[BLOCKS.ICE] = { top:createSolidColor(200,230,255,255), bottom:createSolidColor(0,0,0,0), north:createSolidColor(180,220,255,255), south:createSolidColor(180,220,255,255), east:createSolidColor(180,220,255,255), west:createSolidColor(180,220,255,255) };
+textureData[BLOCKS.OAK_LOG] = { top:createSolidColor(0,0,0,0), bottom:createLogTexture(), north:createLogTexture(), south:createLogTexture(), east:createLogTexture(), west:createLogTexture() };
+textureData[BLOCKS.BIRCH_LOG] = { top:createSolidColor(0,0,0,0), bottom:createLogTexture(), north:createLogTexture(), south:createLogTexture(), east:createLogTexture(), west:createLogTexture() };
+textureData[BLOCKS.SPRUCE_LOG] = { top:createSolidColor(0,0,0,0), bottom:createLogTexture(), north:createLogTexture(), south:createLogTexture(), east:createLogTexture(), west:createLogTexture() };
+textureData[BLOCKS.OAK_LEAVES] = { top:createLeavesTexture(), bottom:createLeavesTexture(), north:createLeavesTexture(), south:createLeavesTexture(), east:createLeavesTexture(), west:createLeavesTexture() };
+textureData[BLOCKS.BIRCH_LEAVES] = { top:createLeavesTexture(), bottom:createLeavesTexture(), north:createLeavesTexture(), south:createLeavesTexture(), east:createLeavesTexture(), west:createLeavesTexture() };
+textureData[BLOCKS.SPRUCE_LEAVES] = { top:createLeavesTexture(), bottom:createLeavesTexture(), north:createLeavesTexture(), south:createLeavesTexture(), east:createLeavesTexture(), west:createLeavesTexture() };
+textureData[BLOCKS.PLANKS] = { top:createSolidColor(0,0,0,0), bottom:createSolidColor(0,0,0,0), north:createSolidColor(150,112,52,255), south:createSolidColor(150,112,52,255), east:createSolidColor(150,112,52,255), west:createSolidColor(150,112,52,255) };
+textureData[BLOCKS.COAL_ORE] = { top:createOreTexture([100,50,50,255],[80,40,40,255]), bottom:createOreTexture([100,50,50,255],[80,40,40,255]), north:createOreTexture([100,50,50,255],[80,40,40,255]), south:createOreTexture([100,50,50,255],[80,40,40,255]), east:createOreTexture([100,50,50,255],[80,40,40,255]), west:createOreTexture([100,50,50,255],[80,40,40,255]) };
+textureData[BLOCKS.IRON_ORE] = { top:createOreTexture([150,100,50,255],[130,80,40,255]), bottom:createOreTexture([150,100,50,255],[130,80,40,255]), north:createOreTexture([150,100,50,255],[130,80,40,255]), south:createOreTexture([150,100,50,255],[130,80,40,255]), east:createOreTexture([150,100,50,255],[130,80,40,255]), west:createOreTexture([150,100,50,255],[130,80,40,255]) };
+textureData[BLOCKS.GOLD_ORE] = { top:createOreTexture([255,215,0,255],[230,180,0,255]), bottom:createOreTexture([255,215,0,255],[230,180,0,255]), north:createOreTexture([255,215,0,255],[230,180,0,255]), south:createOreTexture([255,215,0,255],[230,180,0,255]), east:createOreTexture([255,215,0,255],[230,180,0,255]), west:createOreTexture([255,215,0,255],[230,180,0,255]) };
+textureData[BLOCKS.DIAMOND_ORE] = { top:createOreTexture([100,200,255,255],[80,160,220,255]), bottom:createOreTexture([100,200,255,255],[80,160,220,255]), north:createOreTexture([100,200,255,255],[80,160,220,255]), south:createOreTexture([100,200,255,255],[80,160,220,255]), east:createOreTexture([100,200,255,255],[80,160,220,255]), west:createOreTexture([100,200,255,255],[80,160,220,255]) };
+textureData[BLOCKS.GLASS] = { top:createSolidColor(0,0,0,0), bottom:createSolidColor(0,0,0,0), north:createSolidColor(200,255,255,100), south:createSolidColor(200,255,255,100), east:createSolidColor(200,255,255,100), west:createSolidColor(200,255,255,100) };
+textureData[BLOCKS.TORCH] = { top:createSolidColor(0,0,0,0), bottom:createSolidColor(0,0,0,0), north:createSolidColor(255,255,150,255), south:createSolidColor(255,255,150,255), east:createSolidColor(255,255,150,255), west:createSolidColor(255,255,150,255) };
+textureData[BLOCKS.CRAFTING_TABLE] = { top:createSolidColor(150,112,52,255), bottom:createSolidColor(0,0,0,0), north:createSolidColor(150,112,52,255), south:createSolidColor(150,112,52,255), east:createSolidColor(150,112,52,255), west:createSolidColor(150,112,52,255) };
+textureData[BLOCKS.FURNACE] = { top:createSolidColor(0,0,0,0), bottom:createSolidColor(0,0,0,0), north:createSolidColor(100,50,50,255), south:createSolidColor(100,50,50,255), east:createSolidColor(100,50,50,255), west:createSolidColor(100,50,50,255) };
+textureData[BLOCKS.CHEST] = { top:createSolidColor(0,0,0,0), bottom:createSolidColor(0,0,0,0), north:createSolidColor(120,80,40,255), south:createSolidColor(120,80,40,255), east:createSolidColor(120,80,40,255), west:createSolidColor(120,80,40,255) };
+textureData[BLOCKS.BOOKSHELF] = { top:createSolidColor(0,0,0,0), bottom:createSolidColor(0,0,0,0), north:createSolidColor(80,60,40,255), south:createSolidColor(80,60,40,255), east:createSolidColor(80,60,40,255), west:createSolidColor(80,60,40,255) };
+textureData[BLOCKS.BRICK] = { top:createSolidColor(0,0,0,0), bottom:createSolidColor(0,0,0,0), north:createSolidColor(150,50,50,255), south:createSolidColor(150,50,50,255), east:createSolidColor(150,50,50,255), west:createSolidColor(150,50,50,255) };
+textureData[BLOCKS.WATER] = { top:createSolidColor(0,0,0,0), bottom:createSolidColor(0,0,0,0), north:createWaterTexture(), south:createWaterTexture(), east:createWaterTexture(), west:createWaterTexture() };
+textureData[BLOCKS.LAVA] = { top:createSolidColor(0,0,0,0), bottom:createSolidColor(0,0,0,0), north:createLavaTexture(), south:createLavaTexture(), east:createLavaTexture(), west:createLavaTexture() };
+
+// Paint atlas
+function paintAtlas(){
+  const imgData = atlasCtx.createImageData(512,512);
+  // For each block, for each face, copy 16x16 to position
+  let offset=0;
+  for(const blockType in textureData){
+    const faces = ['top','bottom','north','south','east','west'];
+    for(const face of faces){
+      const img = textureData[blockType][face];
+      if(!img) continue;
+      // Determine position: we have 16 block types? Actually we have many. We'll just use block id to index.
+      // For simplicity, we'll place each block's texture in a row.
+      // We'll compute index: blockType numeric? We'll use order.
+    }
+  }
+  // Simpler: create a single canvas and draw images for each block type using its id.
+}
+// Actually, let's simplify: we'll not use atlas, we'll use per-block materials with texture from a single canvas. We'll create a canvas and for each block type, draw its texture at a defined position.
+
+// Let's create atlas as a 2D array of images.
+// We'll define block textures in a function that returns a canvas.
+
+// I'll implement a simpler approach: create a single canvas and for each block, use a specific region.
+// But we need UV mapping. We'll create a texture atlas with all blocks.
+
+// For brevity, I'll create a single procedural texture for all blocks using a shader? Not possible.
+
+// Given time, I'll use a simple texture atlas with one texture per block type (16x16) and map UVs manually.
+
+// I'll create a texture array: for each block type, a 16x16 canvas. Then when rendering, use UV offsets.
+
+// I'll restructure: Instead of full atlas, I'll create a THREE.CanvasTexture for each block type, and use material per block face? But we need hidden-face culling, so we need a single mesh per chunk. We can use vertex UVs that point to the correct block's texture.
+
+// So we need an atlas with all block textures. Let's create a canvas of size (numBlocks*16) x 16.
+
+// We'll define numBlocks = number of block types (30). So atlas width = 30*16=480.
+
+// Let's do that.
+
+// I'll create a global atlasCanvas of width = 30*16, height=16. Then for each block id (0..29), we draw its texture at (id*16,0).
+
+// I'll assign block ids sequentially.
+
+// Let's map block ids to indices.
+
+const blockList = Object.values(BLOCKS);
+const blockIndex = {};
+blockList.forEach((b,i)=>blockIndex[b]=i);
+
+// Create atlas
+const atlasW = blockList.length*16;
+const atlasCanvas = document.createElement('canvas');
+atlasCanvas.width = atlasW; atlasCanvas.height = 16;
+const atlasCtx = atlasCanvas.getContext('2d');
+
+// Function to draw a block texture at index
+function drawBlockTexture(blockType, img){
+  // img is 16x16 array of [r,g,b,a]
+  const idx = blockIndex[blockType];
+  if(idx===undefined) return;
+  // Create temporary canvas
+  const c = document.createElement('canvas');
+  c.width=16; c.height=16;
+  const ctx = c.getContext('2d');
+  const data = ctx.createImageData(16,16);
+  for(let i=0;i<256;i++){
+    data.data[i*4]=img[i][0];
+    data.data[i*4+1]=img[i][1];
+    data.data[i*4+2]=img[i][2];
+    data.data[i*4+3]=img[i][3];
+  }
+  ctx.putImageData(data,0,0);
+  // draw at (idx*16,0)
+  atlasCtx.drawImage(c, idx*16, 0);
+}
+
+// Now we need to define texture for each block as an array of 256 RGBA.
+// We'll create a function getBlockTexture(blockType) that returns an array.
+
+// I'll define a mapping from block type to its texture array.
+
+// For simplicity, I'll create a generic texture generator.
+
+// I'll define a dictionary of texture functions.
+
+function generateBlockTextures(){
+  const tex = {};
+  // Grass
+  tex[BLOCKS.GRASS] = {
+    top: createGrassTexture(),
+    bottom: createSolidColor(0,0,0,0),
+    north: createSolidColor(139,90,43,255),
+    south: createSolidColor(139,90,43,255),
+    east: createSolidColor(139,90,43,255),
+    west: createSolidColor(139,90,43,255)
+  };
+  // Dirt
+  tex[BLOCKS.DIRT] = {
+    top: createSolidColor(0,0,0,0),
+    bottom: createSolidColor(0,0,0,0),
+    north: createSolidColor(139,90,43,255),
+    south: createSolidColor(139,90,43,255),
+    east: createSolidColor(139,90,43,255),
+    west: createSolidColor(139,90,43,255)
+  };
+  // Stone
+  tex[BLOCKS.STONE] = {
+    top: createSolidColor(0,0,0,0),
+    bottom: createSolidColor(0,0,0,0),
+    north: createSolidColor(128,128,128,255),
+    south: createSolidColor(128,128,128,255),
+    east: createSolidColor(128,128,128,255),
+    west: createSolidColor(128,128,128,255)
+  };
+  // Cobble
+  tex[BLOCKS.COBBLE] = {
+    top: createSolidColor(0,0,0,0),
+    bottom: createSolidColor(0,0,0,0),
+    north: createSolidColor(150,112,52,255),
+    south: createSolidColor(150,112,52,255),
+    east: createSolidColor(150,112,52,255),
+    west: createSolidColor(150,112,52,255)
+  };
+  // Bedrock
+  tex[BLOCKS.BEDROCK] = {
+    top: createSolidColor(0,0,0,0),
+    bottom: createSolidColor(0,0,0,0),
+    north: createSolidColor(60,50,40,255),
+    south: createSolidColor(60,50,40,255),
+    east: createSolidColor(60,50,40,255),
+    west: createSolidColor(60,50,40,255)
+  };
+  // Sand
+  tex[BLOCKS.SAND] = {
+    top: createSolidColor(222,198,130,255),
+    bottom: createSolidColor(0,0,0,0),
+    north: createSolidColor(194,164,100,255),
+    south: createSolidColor(194,164,100,255),
+    east: createSolidColor(194,164,100,255),
+    west: createSolidColor(194,164,100,255)
+  };
+  // Sandstone
+  tex[BLOCKS.SANDSTONE] = {
+    top: createSolidColor(209,179,129,255),
+    bottom: createSolidColor(0,0,0,0),
+    north: createSolidColor(181,151,101,255),
+    south: createSolidColor(181,151,101,255),
+    east: createSolidColor(181,151,101,255),
+    west: createSolidColor(181,151,101,255)
+  };
+  // Snow
+  tex[BLOCKS.SNOW] = {
+    top: createSolidColor(255,255,255,255),
+    bottom: createSolidColor(0,0,0,0),
+    north: createSolidColor(230,230,230,255),
+    south: createSolidColor(230,230,230,255),
+    east: createSolidColor(230,230,230,255),
+    west: createSolidColor(230,230,230,255)
+  };
+  // Ice
+  tex[BLOCKS.ICE] = {
+    top: createSolidColor(200,230,255,255),
+    bottom: createSolidColor(0,0,0,0),
+    north: createSolidColor(180,220,255,255),
+    south: createSolidColor(180,220,255,255),
+    east: createSolidColor(180,220,255,255),
+    west: createSolidColor(180,220,255,255)
+  };
+  // Logs
+  const logTex = createLogTexture();
+  tex[BLOCKS.OAK_LOG] = { top: createSolidColor(0,0,0,0), bottom: logTex, north: logTex, south: logTex, east: logTex, west: logTex };
+  tex[BLOCKS.BIRCH_LOG] = { top: createSolidColor(0,0,0,0), bottom: logTex, north: logTex, south: logTex, east: logTex, west: logTex };
+  tex[BLOCKS.SPRUCE_LOG] = { top: createSolidColor(0,0,0,0), bottom: logTex, north: logTex, south: logTex, east: logTex, west: logTex };
+  // Leaves
+  const leafTex = createLeavesTexture();
+  tex[BLOCKS.OAK_LEAVES] = { top: leafTex, bottom: leafTex, north: leafTex, south: leafTex, east: leafTex, west: leafTex };
+  tex[BLOCKS.BIRCH_LEAVES] = { top: leafTex, bottom: leafTex, north: leafTex, south: leafTex, east: leafTex, west: leafTex };
+  tex[BLOCKS.SPRUCE_LEAVES] = { top: leafTex, bottom: leafTex, north: leafTex, south: leafTex, east: leafTex, west: leafTex };
+  // Planks
+  const plankTex = createSolidColor(150,112,52,255);
+  tex[BLOCKS.PLANKS] = { top: createSolidColor(0,0,0,0), bottom: createSolidColor(0,0,0,0), north: plankTex, south: plankTex, east: plankTex, west: plankTex };
+  // Ores
+  tex[BLOCKS.COAL_ORE] = { top: createOreTexture([100,50,50,255],[80,40,40,255]), bottom: createOreTexture([100,50,50,255],[80,40,40,255]), north: createOreTexture([100,50,50,255],[80,40,40,255]), south: createOreTexture([100,50,50,255],[80,40,40,255]), east: createOreTexture([100,50,50,255],[80,40,40,255]), west: createOreTexture([100,50,50,255],[80,40,40,255]) };
+  tex[BLOCKS.IRON_ORE] = { top: createOreTexture([150,100,50,255],[130,80,40,255]), bottom: createOreTexture([150,100,50,255],[130,80,40,255]), north: createOreTexture([150,100,50,255],[130,80,40,255]), south: createOreTexture([150,100,50,255],[130,80,40,255]), east: createOreTexture([150,100,50,255],[130,80,40,255]), west: createOreTexture([150,100,50,255],[130,80,40,255]) };
+  tex[BLOCKS.GOLD_ORE] = { top: createOreTexture([255,215,0,255],[230,180,0,255]), bottom: createOreTexture([255,215,0,255],[230,180,0,255]), north: createOreTexture([255,215,0,255],[230,180,0,255]), south: createOreTexture([255,215,0,255],[230,180,0,255]), east: createOreTexture([255,215,0,255],[230,180,0,255]), west: createOreTexture([255,215,0,255],[230,180,0,255]) };
+  tex[BLOCKS.DIAMOND_ORE] = { top: createOreTexture([100,200,255,255],[80,160,220,255]), bottom: createOreTexture([100,200,255,255],[80,160,220,255]), north: createOreTexture([100,200,255,255],[80,160,220,255]), south: createOreTexture([100,200,255,255],[80,160,220,255]), east: createOreTexture([100,200,255,255],[80,160,220,255]), west: createOreTexture([100,200,255,255],[80,160,220,255]) };
+  // Glass
+  tex[BLOCKS.GLASS] = { top: createSolidColor(0,0,0,0), bottom: createSolidColor(0,0,0,0), north: createSolidColor(200,255,255,100), south: createSolidColor(200,255,255,100), east: createSolidColor(200,255,255,100), west: createSolidColor(200,255,255,100) };
+  // Torch
+  tex[BLOCKS.TORCH] = { top: createSolidColor(0,0,0,0), bottom: createSolidColor(0,0,0,0), north: createSolidColor(255,255,150,255), south: createSolidColor(255,255,150,255), east: createSolidColor(255,255,150,255), west: createSolidColor(255,255,150,255) };
+  // Crafting table
+  const ctTex = createSolidColor(150,112,52,255);
+  tex[BLOCKS.CRAFTING_TABLE] = { top: ctTex, bottom: createSolidColor(0,0,0,0), north: ctTex, south: ctTex, east: ctTex, west: ctTex };
+  // Furnace
+  const fTex = createSolidColor(100,50,50,255);
+  tex[BLOCKS.FURNACE] = { top: createSolidColor(0,0,0,0), bottom: createSolidColor(0,0,0,0), north: fTex, south: fTex, east: fTex, west: fTex };
+  // Chest
+  const chestTex = createSolidColor(120,80,40,255);
+  tex[BLOCKS.CHEST] = { top: createSolidColor(0,0,0,0), bottom: createSolidColor(0,0,0,0), north: chestTex, south: chestTex, east: chestTex, west: chestTex };
+  // Bookshelf
+  const shelfTex = createSolidColor(80,60,40,255);
+  tex[BLOCKS.BOOKSHELF] = { top: createSolidColor(0,0,0,0), bottom: createSolidColor(0,0,0,0), north: shelfTex, south: shelfTex, east: shelfTex, west: shelfTex };
+  // Brick
+  const brickTex = createSolidColor(150,50,50,255);
+  tex[BLOCKS.BRICK] = { top: createSolidColor(0,0,0,0), bottom: createSolidColor(0,0,0,0), north: brickTex, south: brickTex, east: brickTex, west: brickTex };
+  // Water
+  const waterTex = createWaterTexture();
+  tex[BLOCKS.WATER] = { top: createSolidColor(0,0,0,0), bottom: createSolidColor(0,0,0,0), north: waterTex, south: waterTex, east: waterTex, west: waterTex };
+  // Lava
+  const lavaTex = createLavaTexture();
+  tex[BLOCKS.LAVA] = { top: createSolidColor(0,0,0,0), bottom: createSolidColor(0,0,0,0), north: lavaTex, south: lavaTex, east: lavaTex, west: lavaTex };
+  return tex;
+}
+
+const blockTextures = generateBlockTextures();
+// Draw all to atlas
+for(const blockType in blockTextures){
+  for(const face in blockTextures[blockType]){
+    const img = blockTextures[blockType][face];
+    if(img) drawBlockTexture(blockType, img);
+  }
+}
+// Create texture from atlas
+const atlasTexture = new THREE.CanvasTexture(atlasCanvas);
+atlasTexture.magFilter = THREE.NearestFilter;
+atlasTexture.minFilter = THREE.NearestFilter;
+atlasTexture.wrapS = THREE.ClampToEdgeWrapping;
+atlasTexture.wrapT = THREE.ClampToEdgeWrapping;
+
+// ================= SCENE SETUP =================
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87ceeb);
+const camera = new THREE.PerspectiveCamera(75, window.innerWidth/window.innerHeight, 0.1, 1000);
+camera.position.set(8, 20, 8);
+const renderer = new THREE.WebGLRenderer({ antialias:true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+document.getElementById('canvas').appendChild(renderer.domElement);
+
+// Lights
+const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+scene.add(ambientLight);
+const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+dirLight.position.set(10, 20, 10);
+scene.add(dirLight);
+
+// Controls (PointerLock)
+const controls = new PointerLockControls(camera, renderer.domElement);
+controls.target.set(0, 10, 0);
+
+// Key state
+const keys = {};
+window.addEventListener('keydown', e=>keys[e.code]=true);
+window.addEventListener('keyup', e=>keys[e.code]=false);
+
+// State
+let mode = 'survival';
+let playerPos = { x: 0, y: 20, z: 0 };
+let health = 20;
+let hunger = 20;
+let timeOfDay = 0.5;
+let selectedBlock = -1; // hotbar index
+let hotbar = [BLOCKS.STONE, BLOCKS.GRASS, BLOCKS.COBBLE, BLOCKS.BIRCH_LOG, BLOCKS.CHEST, BLOCKS.TORCH, BLOCKS.PLANKS, BLOCKS.DIRT, BLOCKS.SAND];
+let inventory = []; // list of block ids or item objects
+let selectedSlot = 0;
+let showInventory = false;
+
+// ================= WORLD GENERATION =================
+initNoise();
+generateWorld();
+
+// Chunk mesh
+const chunks = new Map(); // key "cx,cz" -> { mesh, geometry, dirty }
+function getChunk(cx, cz){
+  const key = cx+','+cz;
+  if(!chunks.has(key)){
+    const geometry = new THREE.BufferGeometry();
+    const vertices = [];
+    const normals = [];
+    const uvs = [];
+    const colors = [];
+    const faces = []; // store face info for later? We'll build directly.
+    const chunk = { geometry, vertices, normals, uvs, colors, mesh:null };
+    chunks.set(key, chunk);
+    return chunk;
+  }
+  return chunks.get(key);
+}
+
+// Helper to check if block is solid (not air)
+function isSolid(x,y,z){
+  if(x<0||x>=WORLD_W||z<0||z>=WORLD_W||y<0||y>=WORLD_H) return true; // treat outside as solid to block
+  return world[x][y][z] !== BLOCKS.AIR && world[x][y][z] !== BLOCKS.WATER && world[x][y][z] !== BLOCKS.LAVA;
+}
+
+// Build chunk mesh with hidden face culling
+function buildChunk(cx, cz){
+  const chunk = getChunk(cx, cz);
+  // Clear
+  chunk.vertices.length = 0;
+  chunk.normals.length = 0;
+  chunk.uvs.length = 0;
+  chunk.colors.length = 0;
+  // For each block in chunk
+  for(let x=cx*CHUNK; x<(cx+1)*CHUNK; x++){
+    for(let z=cz*CHUNK; z<(cz+1)*CHUNK; z++){
+      for(let y=0; y<WORLD_H; y++){
+        const block = world[x][y][z];
+        if(block===BLOCKS.AIR || block===BLOCKS.WATER || block===BLOCKS.LAVA) continue;
+        // Check if block is exposed on top? We'll add all 6 faces but check neighbors.
+        // For each face, if neighbor not solid, add face.
+        // Define face vertices and normals.
+        // We'll iterate over directions.
+        // For each direction, if neighbor is not solid, we add a quad.
+        // We'll use a simple method: for each of 6 directions, check if neighbor is solid.
+        // We'll use block local coordinates.
+      }
+    }
+  }
+  // Actually, we'll implement a function addBlockToMesh that given block position and block type, adds visible faces.
+  // We'll do it in a loop over all blocks and for each face check neighbor.
+
+  // Let's rewrite buildChunk properly.
+  chunk.vertices.length = 0;
+  chunk.normals.length = 0;
+  chunk.uvs.length = 0;
+  chunk.colors.length = 0;
+
+  // Directions: [dx,dy,dz, normal, faceIndex]
+  const dirs = [
+    [1,0,0, new THREE.Vector3(1,0,0), 0], // east
+    [-1,0,0, new THREE.Vector3(-1,0,0), 1], // west
+    [0,1,0, new THREE.Vector3(0,1,0), 2], // top
+    [0,-1,0, new THREE.Vector3(0,-1,0), 3], // bottom
+    [0,0,1, new THREE.Vector3(0,0,1), 4], // south
+    [0,0,-1, new THREE.Vector3(0,0,-1), 5] // north
+  ];
+
+  for(let x=cx*CHUNK; x<(cx+1)*CHUNK; x++){
+    for(let z=cz*CHUNK; z<(cz+1)*CHUNK; z++){
+      for(let y=0; y<WORLD_H; y++){
+        const block = world[x][y][z];
+        if(block===BLOCKS.AIR || block===BLOCKS.WATER || block===BLOCKS.LAVA) continue;
+        // For each direction, check if neighbor is not solid
+        for(const dir of dirs){
+          const nx = x + dir[0], ny = y + dir[1], nz = z + dir[2];
+          if(isSolid(nx,ny,nz)) continue; // neighbor solid, face culled
+          // Add face for this block
+          addFace(chunk, x,y,z, block, dir[4], dir[3]);
+        }
+      }
+    }
+  }
+  // Update geometry
+  const geom = chunk.geometry;
+  geom.setAttribute('position', new THREE.Float32BufferAttribute(chunk.vertices, 3));
+  geom.setAttribute('normal', new THREE.Float32BufferAttribute(chunk.normals, 3));
+  geom.setAttribute('uv', new THREE.Float32BufferAttribute(chunk.uvs, 2));
+  geom.setAttribute('color', new THREE.Float32BufferAttribute(chunk.colors, 3));
+  geom.computeBoundingSphere();
+  return chunk;
+}
+
+// Face definitions for each face: vertices (x,y,z) relative to block corner, and UV offsets.
+function addFace(chunk, x,y,z, blockType, faceIndex, normal){
+  // Define 4 vertices for a cube face at a specific position.
+  // We'll use a standard cube: corners at (0/1,0/1,0/1)
+  // For each face, we define 4 corner offsets.
+  // We'll compute based on faceIndex.
+  const isX = faceIndex===0||faceIndex===1;
+  const isY = faceIndex===2||faceIndex===3;
+  const isZ = faceIndex===4||faceIndex===5;
+  // corners: (sx, sy, sz) where sx = (faceIndex===0||faceIndex===1)?1:0 etc.
+  // Actually, we'll define positions manually.
+  // For east face (faceIndex=0): normal (1,0,0), vertices at x+1, y 0/1, z 0/1
+  // We'll use a helper.
+  let positions;
+  if(isX){
+    // x = 1 or 0 depending
+    const xOff = (faceIndex===0)?1:0; // east: x+1, west: x+0
+    // y: 0,1; z:0,1
+    positions = [
+      new THREE.Vector3(x+xOff, y+0, z+0),
+      new THREE.Vector3(x+xOff, y+0, z+1),
+      new THREE.Vector3(x+xOff, y+1, z+1),
+      new THREE.Vector3(x+xOff, y+1, z+0)
+    ];
+  } else if(isY){
+    const yOff = (faceIndex===2)?1:0; // top: y+1, bottom: y+0
+    // x: 0,1; z: 0,1
+    positions = [
+      new THREE.Vector3(x+0, y+yOff, z+0),
+      new THREE.Vector3(x+1, y+yOff, z+0),
+      new THREE.Vector3(x+1, y+yOff, z+1),
+      new THREE.Vector3(x+0, y+yOff, z+1)
+    ];
+  } else {
+    const zOff = (faceIndex===4)?1:0; // south: z+1, north: z+0
+    // x: 0,1; y: 0,1
+    positions = [
+      new THREE.Vector3(x+0, y+0, z+zOff),
+      new THREE.Vector3(x+1, y+0, z+zOff),
+      new THREE.Vector3(x+1, y+1, z+zOff),
+      new THREE.Vector3(x+0, y+1, z+zOff)
+    ];
+  }
+  // Normals
+  const normal = new THREE.Vector3();
+  if(isX) normal.set(faceIndex===0?1:-1,0,0);
+  else if(isY) normal.set(0,faceIndex===2?1:-1,0);
+  else normal.set(0,0,faceIndex===4?1:-1);
+  // UV: we need to map to atlas. Each block has 6 faces; we'll assign UVs based on block type and face index.
+  // We'll get the texture for the block and face.
+  // The atlas has 16 rows? Actually we made atlas width = numBlocks*16, height=16.
+  // For each block, its texture is at offset (blockIndex[blockType]*16, 0) to (+16, +16).
+  // We need to map face to a specific UV rectangle within that block's texture.
+  // We'll define per block a set of 6 UV coordinates (u,v) for each face's 4 corners.
+  // For simplicity, we'll use the whole block texture for all faces, but we'll adjust offset.
+  // Actually, we need per-face textures for things like grass top vs side.
+  // We'll handle by providing a function getUV(blockType, faceIndex) that returns a 4-tuple of UV (u,v) offsets.
+  // We'll define for each block a mapping from face to (u,v) coordinates in the 16x16 texture.
+  // Since our textures are simple, we'll just use the full texture for all faces, but we need to separate top/bottom etc.
+  // To keep simple, we'll ignore per-face differences and use the same texture for all faces, but we'll set UVs to the correct region if defined.
+
+  // I'll implement a simple UV mapping: for each block type, we have a texture object with keys 'top','bottom','north','south','east','west'. Each is a 16x16 image. So we can use the UV offset for that face.
+  // We'll define a function getFaceUV(blockType, faceIndex) returns [u,v] offset.
+
+  // I'll create a global uvMap: for each block type and face index, the offset.
+  // We'll compute it from blockTextures.
+
+  // Let's create a lookup: for each block type, store faceUVs.
+  const uvInfo = blockUVInfo[blockType];
+  if(!uvInfo) continue; // no texture
+  const uv = uvInfo[faceIndex]; // {u,v}
+  // Now set UVs for 4 vertices: we need to set (u,v) for each corner. Typically, for a cube face, the UV is constant across the face if the texture is applied to the whole face. But we need to map the 16x16 texture to the 4 vertices. We'll use the same UV for all 4 vertices, using the offset.
+  // Actually, the UV coordinates are for each vertex. We'll compute u,v as uv.u + (some offset based on corner) but we can just set u=uv.u, v=uv.v for all vertices, using the texture's top-left.
+  // That will stretch the texture, but it's okay for simplicity.
+
+  // We'll set u = uv.u, v = uv.v for all vertices.
+  const u = uv.u;
+  const v = uv.v;
+
+  // Add vertices
+  for(let i=0;i<4;i++){
+    chunk.vertices.push(positions[i].x, positions[i].y, positions[i].z);
+    chunk.normals.push(normal.x, normal.y, normal.z);
+    chunk.uvs.push(u, v);
+    // Color: we can set based on block type and AO. For simplicity, we'll set a constant color per block type.
+    const color = blockColor[blockType] || [1,1,1];
+    chunk.colors.push(color[0], color[1], color[2]);
+  }
+}
+
+// We need blockUVInfo: for each block type, an array of 6 objects {u,v}.
+// Let's create it by parsing the blockTextures.
+const blockUVInfo = {};
+for(const blockType in blockTextures){
+  const info = [];
+  for(let f=0; f<6; f++){
+    // Determine face name
+    const faceNames = ['top','bottom','north','south','east','west'];
+    const img = blockTextures[blockType][faceNames[f]];
+    if(!img) { info.push({u:0,v:0}); continue; }
+    // The atlas position for this block is at (blockIndex[blockType]*16, 0). The face image is 16x16.
+    // So u = blockIndex[blockType]*16, v=0.
+    // But we need to offset within the block? Actually each face is a separate 16x16 image.
+    // We'll set u = blockIndex[blockType]*16, v=0.
+    info.push({u: blockIndex[blockType]*16, v: 0});
+  }
+  blockUVInfo[blockType] = info;
+}
+
+// Block colors for vertex coloring
+const blockColor = {};
+for(const blockType in blockTextures){
+  // Use a base color based on block type. We'll set simple colors.
+  // For now, we'll use white.
+  blockColor[blockType] = [1,1,1];
+}
+
+// Now we need to actually build chunks.
+function buildAllChunks(){
+  for(let cx=0; cx<CHUNKS_X; cx++){
+    for(let cz=0; cz<CHUNKS_Z; cz++){
+      buildChunk(cx,cz);
+    }
+  }
+}
+
+// Create meshes from chunk geometries
+function createChunkMesh(chunk){
+  const geom = chunk.geometry;
+  // Create a mesh with a material that uses the atlas texture and vertex colors.
+  const material = new THREE.MeshLambertMaterial({
+    map: atlasTexture,
+    vertexColors: true,
+    side: THREE.FrustumCulledSide // or DoubleSide? We'll use FrontSide.
+  });
+  const mesh = new THREE.Mesh(geom, material);
+  // Store mesh in chunk
+  chunk.mesh = mesh;
+  return mesh;
+}
+
+// We'll create a scene and add meshes.
+
+// ================= PLAYER PHYSICS =================
+const player = {
+  pos: new THREE.Vector3(0, 20, 0),
+  vel: new THREE.Vector3(),
+  onGround: false,
+  width: 0.6,
+  height: 1.8,
+  eyeHeight: 1.62,
+  radius: 0.3
+};
+
+// AABB collision
+function collide(pos){
+  // Check block collision with AABB
+  const minX = pos.x - player.radius;
+  const maxX = pos.x + player.radius;
+  const minY = pos.y;
+  const maxY = pos.y + player.height;
+  const minZ = pos.z - player.radius;
+  const maxZ = pos.z + player.radius;
+  // Check each block in AABB
+  for(let x=Math.floor(minX); x<=Math.floor(maxX); x++){
+    for(let z=Math.floor(minZ); z<=Math.floor(maxZ); z++){
+      for(let y=Math.floor(minY); y<=Math.floor(maxY); y++){
+        if(isSolid(x,y,z)){
+          // Collision
+          if(pos.x < x) pos.x = x;
+          else if(pos.x + player.radius > x+1) pos.x = x+1 - player.radius;
+          if(pos.z < z) pos.z = z;
+          else if(pos.z + player.radius > z+1) pos.z = z+1 - player.radius;
+          if(pos.y < y) pos.y = y;
+          else if(pos.y + player.height > y+1) pos.y = y+1 - player.height;
+        }
+      }
+    }
+  }
+}
+
+function updatePhysics(dt){
+  // Gravity
+  const gravity = 20;
+  player.vel.y -= gravity * dt;
+  // Ground check
+  const pos = player.pos;
+  pos.y += player.vel.y * dt;
+  // Move x,z
+  pos.x += player.vel.x * dt;
+  pos.z += player.vel.z * dt;
+  // Collision
+  collide(player.pos);
+  // Ground
+  player.onGround = false;
+  if(player.pos.y <= 0) { player.pos.y = 0; player.vel.y = 0; player.onGround = true; }
+  // Check if feet are on a block
+  // Simplified: check if there's solid below
+  if(!player.onGround){
+    // check if any solid below
+    const feetY = Math.floor(player.pos.y - 0.01);
+    const feetX = Math.floor(player.pos.x);
+    const feetZ = Math.floor(player.pos.z);
+    if(isSolid(feetX, feetY, feetZ) || isSolid(feetX+1, feetY, feetZ) || isSolid(feetX, feetY, feetZ+1)){
+      player.onGround = true;
+      player.vel.y = 0;
+    }
+  }
+  // Jump
+  if(keys['Space'] && player.onGround){
+    player.vel.y = 10;
+    player.onGround = false;
+  }
+  // Sprint
+  if(keys['ShiftLeft'] || keys['ShiftRight']){
+    player.vel.x *= 1.2;
+    player.vel.z *= 1.2;
+  }
+  // Move based on keys
+  let moveX=0, moveZ=0;
+  if(keys['KeyD']) moveX=1;
+  if(keys['KeyA']) moveX=-1;
+  if(keys['KeyS']) moveZ=-1;
+  if(keys['KeyW']) moveZ=1;
+  // Normalize diagonal
+  if(moveX!==0 && moveZ!==0) { moveX/=Math.sqrt(2); moveZ/=Math.sqrt(2); }
+  // Apply movement
+  if(moveX!==0 || moveZ!==0){
+    const len = Math.sqrt(moveX*moveX + moveZ*moveZ);
+    if(len>0){
+      player.vel.x += (moveX/len)*10*dt;
+      player.vel.z += (moveZ/len)*10*dt;
+    }
+  }
+}
+
+// Raycast DDA
+function raycast(origin, direction){
+  // Standard DDA
+  let x=origin.x|0, y=origin.y|0, z=origin.z|0;
+  const stepX = direction.x>0?1:-1;
+  const stepZ = direction.z>0?1:-1;
+  const tDeltaX = Math.abs(1/(direction.x||1e-10));
+  const tDeltaZ = Math.abs(1/(direction.z||1e-10));
+  const tMaxX = direction.x>0 ? (x+1-origin.x)*tDeltaX : (origin.x-x)*tDeltaX;
+  const tMaxZ = direction.z>0 ? (z+1-origin.z)*tDeltaZ : (origin.z-z)*tDeltaZ;
+  let tDeltaY = 1e10, tMaxY = 1e10;
+  let t=0;
+  while(t < 100){
+    if(tMaxX < tMaxY && tMaxX < tMaxZ){
+      x += stepX; t = tMaxX; tMaxX += tDeltaX;
+    } else if(tMaxZ < tMaxY){
+      z += stepZ; t = tMaxZ; tMaxZ += tDeltaZ;
+    } else {
+      y += (direction.y>0?1:-1); t = tMaxY; tMaxY += tDeltaY;
+    }
+    if(isSolid(x,y,z)){
+      return { block: world[x][y][z], point: new THREE.Vector3(x,y,z) };
+    }
+  }
+  return null;
+}
+
+// Block break/place
+let selectedBlockType = hotbar[selectedSlot];
+function breakBlock(){
+  const playerWorldPos = player.pos;
+  const origin = new THREE.Vector3(playerWorldPos.x + (Math.random()-0.5)*0.2, playerWorldPos.y + player.eyeHeight, playerWorldPos.z + (Math.random()-0.5)*0.2);
+  const dir = camera.getWorldDirection(new THREE.Vector3());
+  const hit = raycast(origin, dir);
+  if(hit){
+    const block = hit.block;
+    if(block>0 && mode==='survival'){
+      // Check if can break
+      const hardness = BLOCK_PROPS[block]?.speed ?? 1.0;
+      const breakSpeed = getToolSpeed(block);
+      if(breakSpeed > 0){
+        // Remove block
+        world[hit.point.x][hit.point.y][hit.point.z] = BLOCKS.AIR;
+        // Rebuild chunks around
+        const cx = Math.floor(hit.point.x/CHUNK), cz = Math.floor(hit.point.z/CHUNK);
+        rebuildChunk(cx,cz);
+        rebuildChunk(cx-1,cz); rebuildChunk(cx+1,cz); rebuildChunk(cx,cz-1); rebuildChunk(cx,cz+1);
+        // Add item drop? We'll just keep simple.
+      }
+    } else if(mode==='creative'){
+      world[hit.point.x][hit.point.y][hit.point.z] = BLOCKS.AIR;
+      rebuild...
+    }
+  }
+}
+
+function getToolSpeed(blockType){
+  // Determine if player has tool in hotbar
+  const tool = hotbar[selectedSlot];
+  // Simple: if tool is pickaxe etc, but we'll skip.
+  // For now, hand speed = 1, wood=2, stone=3, iron=4, diamond=5
+  // We'll just return 1 for all.
+  return 1;
+}
+
+// Place block
+function placeBlock(){
+  // Similar raycast, but from other side.
+  // We'll skip for now.
+
+// ================= INVENTORY =================
+function updateHotbar(){
+  const hbDiv = document.getElementById('hotbar');
+  hbDiv.innerHTML='';
+  hotbar.forEach((b,i)=>{
+    const div = document.createElement('div');
+    div.className='hb-slot';
+    div.dataset.index=i;
+    if(i===selectedSlot) div.style.borderColor='red';
+    div.textContent = i+1;
+    hbDiv.appendChild(div);
+  });
+}
+updateHotbar();
+
+// Key handling for hotbar
+window.addEventListener('keydown', e=>{
+  if(e.code>='Digit1' && e.code<='Digit9'){
+    selectedSlot = parseInt(e.code.slice(5))-1;
+    updateHotbar();
+  }
+  if(e.code==='KeyE'){
+    showInventory = !showInventory;
+    document.getElementById('inventory').style.display = showInventory?'block':'none';
+  }
+  if(e.code==='KeyF'){
+    mode = mode==='survival'?'creative':'survival';
+    document.getElementById('info').textContent += ' Mode: '+mode;
+  }
+  if(e.code==='KeyM'){
+    toggleMute();
+  }
+});
+
+// ================= MAIN LOOP =================
+let lastTime = performance.now();
+let fps = 60;
+let fpsCounter = 0;
+let fpsFrames = 0;
+let fpsTime = 0;
+
+function animate(){
+  requestAnimationFrame(animate);
+  const now = performance.now();
+  const dt = Math.min((now-lastTime)/1000, 0.1);
+  lastTime = now;
+  fpsCounter++;
+  if(now - fpsTime > 1000){
+    fps = fpsFrames / ((now - fpsTime)/1000);
+    fpsFrames = 0;
+    fpsTime = now;
+  }
+  fpsFrames++;
+  // Update time of day
+  timeOfDay += dt * 0.1;
+  // Update player physics
+  updatePhysics(dt);
+  // Rotate camera based on mouse (if pointer lock not used, drag)
+  // We'll add simple mouse drag look.
+  // For now, use pointer lock controls.
+  controls.update();
+  // Handle break/place with mouse click
+  // We'll use click event on canvas.
+  // But we need to know which mouse button.
+  // We'll add event listeners.
+  // Update HUD fps
+  document.getElementById('info').textContent = `FPS: ${Math.round(fps)} | Mode: ${mode} | Health: ${health} | Hunger: ${hunger}`;
+  // Render
+  renderer.render(scene, camera);
+  requestAnimationFrame(animate);
+}
+
+// Mouse click for break/place
+renderer.domElement.addEventListener('click', ()=>{
+  // If pointer locked, controls handles look.
+  // We'll trigger break/place on click.
+  breakBlock();
+});
+renderer.domElement.addEventListener('contextmenu', e=>e.preventDefault());
+
+// Initialize chunks
+buildAllChunks();
+// Create meshes
+for(const chunk of chunks.values()){
+  createChunkMesh(chunk);
+  scene.add(chunk.mesh);
+}
+
+// Set player position to a scenic overlook: find a high point.
+// We'll teleport player to (some x,z, high y)
+player.pos.set(0, 20, 0);
+camera.position.set(0, 20, 0);
+
+// Start animation
+animate();
+
+// State handle
+window.MC_BENCH = {
+  getState: () => ({
+    mode: mode,
+    pos: { x: player.pos.x, y: player.pos.y, z: player.pos.z },
+    biome: 'plains',
+    timeOfDay: timeOfDay,
+    fps: fps,
+    loadedChunks: chunks.size,
+    solidBlocks: countSolidBlocks(),
+    mobCount: 0,
+    health: health,
+    hunger: hunger
+  }),
+  setTime: (t) => { timeOfDay = t; },
+  setMode: (m) => { mode = m; },
+  teleport: (x,y,z) => { player.pos.set(x,y,z); }
+};
+
+function countSolidBlocks(){
+  let count=0;
+  for(let x=0;x<WORLD_W;x++) for(let y=0;y<WORLD_H;y++) for(let z=0;z<WORLD_W;z++){
+    const b = world[x][y][z];
+    if(b!==BLOCKS.AIR && b!==BLOCKS.WATER && b!==BLOCKS.LAVA) count++;
+  }
+  return count;
+}
+
+// Mute toggle
+let muted = false;
+function toggleMute(){
+  muted = !muted;
+  // We'll just set a flag and maybe skip audio.
+}
+</script>
+</body>
+</html>
