@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Transport Hub Benchmark</title>
+  <style>
+    body { margin: 0; overflow: hidden; }
+    canvas { display: block; }
+    #ui { position: absolute; top: 10px; left: 10px; background: rgba(0, 0; 0.7); padding: 10px; color: white; font-family: Arial, sans-serif; }
+    #ui button { margin: 5px; padding: 5px 10px; background: #333; color: white; border: none; cursor: pointer; }
+    #ui button:hover { background: #555; }
+    #ui input[type="range"] { width: 100px; }
+  </style>
+  <script type="importmap">
+    {"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+  </script>
+</head>
+<body>
+  <div id="ui">
+    <button onclick="setView('overview')">OVERVIEW</button>
+    <button onclick="setView('cruisePort')">CRUISE PORT</button>
+    <button onclick="setView('containerTerminal')">CONTAINER TERMINAL</button>
+    <button onclick="setView('stationHall')">STATION HALL</button>
+    <button onclick="setView('upperPlatforms')">UPPER PLATFORMS</button>
+    <button onclick="setView('lowerPlatforms')">LOWER PLATFORMS</button>
+    <button onclick="setView('metro')">METRO</button>
+    <button onclick="setView('airport')">AIRPORT</button>
+    <button onclick="setView('runway')">RUNWAY</button>
+    <button onclick="setView('city')">CITY</button>
+    <button onclick="setView('tram')">TRAM</button>
+    <button onclick="toggleUI()">HIDE UI</button>
+    <button onclick="toggleSound()">MUTE</button>
+    <input type="range" id="volume" min="0" max="1" step="0.1" value="0.5" oninput="setVolume(this.value)">
+    <input type="range" id="timeOfDay" min="0" max="1" step="0.01" value="0.5" oninput="setTimeOfDay(this.value)">
+    <button onclick="toggleClock()">PAUSE</button>
+    <button onclick="setClockSpeed(1)">1×</button>
+    <button onclick="setClockSpeed(4)">4×</button>
+    <button onclick="setClockSpeed(16)">16×</button>
+    <button onclick="nextShip()">NEXT SHIP</button>
+    <div id="departures"></div>
+  </div>
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+    import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+    import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+    import { Sky } from 'three/addons/objects/Sky.js';
+    import { Water } from 'three/addons/objects/Water.js';
+    import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+    let camera, scene, renderer, controls, clock, composer, uiVisible = true, soundEnabled = false, volume = 0.5;
+    let simulationClock = 0, clockSpeed = 1, timeOfDay = 0.5, walking = false;
+    let HUB_STATS = { buildings: 0, cruiseShips: 0, containerShips: 0, aircraft: 0, trains: 0, metros: 0, trams: 0, buses: 0, cars: 0, people: 0, drawCalls: 0, triangles: 0 };
+
+    init();
+    animate();
+
+    function init() {
+      renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      document.body.appendChild(renderer.domElement);
+
+      scene = new THREE.Scene();
+      camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 10000);
+      camera.position.set(1000, 500, 1000);
+
+      const ambientLight = new THREE.AmbientLight(0x404040);
+      scene.add(ambientLight);
+
+      const directionalLight = new THREE.DirectionalLight(0xffffff, 0.5);
+      directionalLight.position.set(1, 1, 1).normalize();
+      scene.add(directionalLight);
+
+      const sky = new Sky();
+      sky.scale.setScalar(450000);
+      scene.add(sky);
+
+      const sun = new THREE.Vector3();
+      const effectController = {
+        turbidity: 10,
+        rayleigh: 2,
+        mieCoefficient: 0.005,
+        mieDirectionalG: 0.8,
+        elevation: 2,
+        azimuth: 180,
+        exposure: renderer.toneMappingExposure
+      };
+
+      function guiChanged() {
+        const uniforms = sky.material.uniforms;
+        uniforms['turbidity'].value = effectController.turbidity;
+        uniforms['rayleigh'].value = effectController.rayleigh;
+        uniforms['mieCoefficient'].value = effectController.mieCoefficient;
+        uniforms['mieDirectionalG'].value = effectController.mieDirectionalG;
+
+        const phi = THREE.MathUtils.degToRad(90 - effectController.elevation);
+        const theta = THREE.MathUtils.degToRad(effectController.azimuth);
+
+        sun.setFromSphericalCoords(1, phi, theta);
+
+        uniforms['sunPosition'].value.copy(sun);
+
+        renderer.toneMappingExposure = effectController.exposure;
+        renderer.render(scene, camera);
+      }
+
+      guiChanged();
+
+      const waterGeometry = new THREE.PlaneGeometry(10000, 10000);
+      const water = new Water(
+        waterGeometry,
+        {
+          textureWidth: 512,
+          textureHeight: 512,
+          waterNormals: new THREE.TextureLoader().load('https://unpkg.com/three@0.160.0/examples/textures/waternormals.jpg', function (texture) {
+            texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+          }),
+          sunDirection: new THREE.Vector3(),
+          sunColor: 0xffffff,
+          waterColor: 0x001e0f,
+          distortionScale: 3.7,
+          fog: scene.fog !== undefined
+        }
+      );
+
+      water.rotation.x = -Math.PI / 2;
+      scene.add(water);
+
+      controls = new OrbitControls(camera, renderer.domElement);
+      controls.target.set(0, 0, 0);
+      controls.update();
+
+      const pointerControls = new PointerLockControls(camera, renderer.domElement);
+
+      window.addEventListener('resize', onWindowResize);
+      document.addEventListener('keydown', onKeyDown);
+      document.addEventListener('mousedown', () => {
+        if (!soundEnabled) {
+          soundEnabled = true;
+          setVolume(volume);
+        }
+      });
+
+      // Generate city, port, airport, station, etc.
+      generateCity();
+      generatePort();
+      generateAirport();
+      generateStation();
+      generateTram();
+
+      // Post-processing
+      composer = new EffectComposer(renderer);
+      const renderPass = new THREE.RenderPass(scene, camera);
+      composer.addPass(renderPass);
+      const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.5, 0.4, 0.85);
+      composer.addPass(bloomPass);
+
+      clock = new THREE.Clock();
+    }
+
+    function generateCity() {
+      // Procedural city generation
+      // ...
+    }
+
+    function generatePort() {
+      // Procedural port generation
+      // ...
+    }
+
+    function generateAirport() {
+      // Procedural airport generation
+      // ...
+    }
+
+    function generateStation() {
+      // Procedural station generation
+      // ...
+    }
+
+    function generateTram() {
+      // Procedural tram generation
+      // ...
+    }
+
+    function onWindowResize() {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      composer.setSize(window.innerWidth, window.innerHeight);
+    }
+
+    function onKeyDown(event) {
+      if (walking) {
+        switch (event.code) {
+          case 'KeyW':
+          case 'ArrowUp':
+            // Move forward
+            break;
+          case 'KeyA':
+          case 'ArrowLeft':
+            // Move left
+            break;
+          case 'KeyS':
+          case 'ArrowDown':
+            // Move backward
+            break;
+          case 'KeyD':
+          case 'ArrowRight':
+            // Move right
+            break;
+          case 'ShiftLeft':
+            // Run
+            break;
+          case 'Space':
+            // Jump
+            break;
+          case 'KeyQ':
+            // Move down
+            break;
+          case 'KeyE':
+            // Move up
+            break;
+        }
+      }
+    }
+
+    function setView(view) {
+      // Set camera position based on view
+      // ...
+    }
+
+    function toggleUI() {
+      uiVisible = !uiVisible;
+      document.getElementById('ui').style.display = uiVisible ? 'block' : 'none';
+    }
+
+    function toggleSound() {
+      soundEnabled = !soundEnabled;
+      setVolume(soundEnabled ? volume : 0);
+    }
+
+    function setVolume(value) {
+      volume = parseFloat(value);
+      // Update Web Audio volume
+      // ...
+    }
+
+    function setTimeOfDay(value) {
+      timeOfDay = parseFloat(value);
+      // Update lighting and sky
+      // ...
+    }
+
+    function toggleClock() {
+      clockSpeed = clockSpeed === 0 ? 1 : 0;
+    }
+
+    function setClockSpeed(speed) {
+      clockSpeed = speed;
+    }
+
+    function nextShip() {
+      // Skip to next ship departure
+      // ...
+    }
+
+    function animate() {
+      requestAnimationFrame(animate);
+      const delta = clock.getDelta();
+      simulationClock += delta * clockSpeed;
+
+      // Update traffic, animations, etc.
+      // ...
+
+      controls.update();
+      composer.render();
+
+      // Update UI
+      document.getElementById('departures').innerText = getDepartures();
+    }
+
+    function getDepartures() {
+      // Generate departure list
+      // ...
+      return '';
+    }
+
+    window.HUB_STATS = HUB_STATS;
+  </script>
+</body>
+</html>
