@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Space Battle</title>
+<style>
+  body { margin:0; overflow:hidden; background:black; }
+  canvas { display:block; width:100%; height:100%; }
+  .controls {
+    position:absolute; bottom:20px; left:20px; color:#fff; background:rgba(0,0,0,0.5);
+    padding:10px; border-radius:5px; opacity:0; transition:opacity 0.3s;
+    z-index:10;
+  }
+  .controls button { margin:5px; }
+  #overlay {
+    position:absolute; top:50%; left:50%; transform:translate(-50%,-50%);
+    color:#fff; text-align:center; background:rgba(0,0,0,0.8);
+    padding:20px; border-radius:10px; display:none; z-index:20;
+  }
+</style>
+</head>
+<body>
+<div class="controls">
+  <button id="playPause">Pause</button>
+  <button id="restart">Restart</button>
+  <input type="range" id="timeline" min="0" max="36" step="0.1" value="0">
+</div>
+<div id="overlay">
+  <div style="font-size:3em; margin-bottom:20px;">THE END</div>
+  <button id="replayBtn" style="padding:10px 20px; font-size:1em;">REPLAY</button>
+</div>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
+// ---------- Global Variables ----------
+const duration = 36; // seconds
+let startTime = 0;
+let elapsed = 0;
+let running = true;
+let paused = false;
+let seekTarget = null;
+let currentTime = 0;
+
+// UI elements
+const controlsDiv = document.querySelector('.controls');
+const playPauseBtn = document.getElementById('playPause');
+const restartBtn = document.getElementById('restart');
+const timeline = document.getElementById('timeline');
+const overlay = document.getElementById('overlay');
+const replayBtn = document.getElementById('replayBtn');
+
+// Hide controls initially
+controlsDiv.style.opacity = 0;
+let hideTimeout;
+document.addEventListener('mousemove', () => {
+  controlsDiv.style.opacity = 1;
+  clearTimeout(hideTimeout);
+  hideTimeout = setTimeout(() => {
+    controlsDiv.style.opacity = 0;
+  }, 3000);
+});
+playPauseBtn.addEventListener('click', () => {
+  if (running) pauseFilm(); else playFilm();
+});
+restartBtn.addEventListener('click', () => {
+  seek(0);
+  playFilm();
+});
+timeline.addEventListener('input', (e) => {
+  const val = parseFloat(e.target.value);
+  seek(val);
+});
+
+// ---------- Three.js Setup ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+const width = window.innerWidth;
+const height = width / 2.39;
+renderer.setSize(width, height);
+renderer.setPixelRatio(window.devicePixelRatio);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+scene.fog = new THREE.FogExp2(0x333333, 0.001);
+
+const camera = new THREE.PerspectiveCamera(35, width / height, 0.1, 10000);
+camera.position.set(0, 0, 3000);
+camera.lookAt(0, 0, 0);
+
+// Lights
+const starLight = new THREE.DirectionalLight(0xffffff, 2);
+starLight.position.set(2000, 2000, 2000);
+scene.add(starLight);
+
+const planetLight = new THREE.DirectionalLight(0xffffff, 0.5);
+planetLight.position.set(2000, 0, 0);
+scene.add(planetLight);
+
+const star = new THREE.PointLight(0xffffff, 5, 0, 1);
+star.position.set(2000, 0, 0);
+scene.add(star);
+
+const ambient = new THREE.AmbientLight(0x404040, 0.2);
+scene.add(ambient);
+
+// ---------- Planet ----------
+const planetGeo = new THREE.SphereGeometry(2000, 64, 64);
+const planetMat = new THREE.MeshStandardMaterial({ color: 0x222244 });
+const planet = new THREE.Mesh(planeGeo, planetMat);
+planet.position.set(-2000, 0, 0);
+scene.add(planet);
+
+// ---------- Mega Ship 1 (Left) ----------
+const leftShip = new THREE.Group();
+const hullSizeL = new THREE.Vector3(3000, 800, 2000);
+const hullGeoL = new THREE.BoxGeometry(hullSizeL.x, hullSizeL.y, hullSizeL.z);
+const hullMatL = new THREE.MeshStandardMaterial({ color: 0x222222 });
+const hullL = new THREE.Mesh(hullGeoL, hullMatL);
+hullL.position.set(0, 0, 0);
+leftShip.add(hullL);
+
+// Panel lines
+function addPanelLines(group, color) {
+  const lineGeo = new THREE.BoxGeometry(0.1, 0.1, 0.1);
+  const lineMat = new THREE.MeshStandardMaterial({ color });
+  const front = new THREE.Mesh(lineGeo, lineMat);
+  front.position.set(0, hullSizeL.y/2, -hullSizeL.z/2);
+  front.scale.set(hullSizeL.x, 0.1, 1);
+  group.add(front);
+  const back = new THREE.Mesh(lineGeo, lineMat);
+  back.position.set(0, hullSizeL.y/2, hullSizeL.z/2);
+  back.scale.set(hullSizeL.x, 0.1, 1);
+  group.add(back);
+  const top = new THREE.Mesh(lineGeo, lineMat);
+  top.position.set(-hullSizeL.x/2, hullSizeL.y/2, 0);
+  top.scale.set(1, 0.1, hullSizeL.z);
+  group.add(top);
+  const bottom = new THREE.Mesh(lineGeo, lineMat);
+  bottom.position.set(-hullSizeL.x/2, -hullSizeL.y/2, 0);
+  bottom.scale.set(1, 0.1, hullSizeL.z);
+  group.add(bottom);
+}
+addPanelLines(leftShip, 0xaaaaaa);
+
+// Windows
+function addWindows(group, count) {
+  const winMat = new THREE.MeshStandardMaterial({ color: 0xffff00, emissive: 0xffff00, emissiveIntensity: 1 });
+  for (let i = 0; i < count; i++) {
+    const sphereGeo = new THREE.SphereGeometry(10, 8, 8);
+    const sphere = new THREE.Mesh(sphereGeo, winMat);
+    const angle = Math.random() * Math.PI * 2;
+    const radius = Math.random() * hullSizeL.x/2;
+    const x = Math.cos(angle) * radius - hullSizeL.x/2 + Math.random()*hullSizeL.x;
+    const y = (Math.random()*hullSizeL.y) - hullSizeL.y/2;
+    const z = Math.random() * hullSizeL.z - hullSizeL.z/2;
+    sphere.position.set(x, y, z);
+    group.add(sphere);
+  }
+}
+addWindows(leftShip, 200);
+
+// Engine block
+const engineGeoL = new THREE.CylinderGeometry(500, 500, 800, 16);
+const engineMatL = new THREE.MeshStandardMaterial({ color: 0x444444 });
+const engineL = new THREE.Mesh(engineGeoL, engineMatL);
+engineL.position.set(0, 0, -hullSizeL.z/2 - 800);
+engineL.rotation.x = Math.PI/2;
+leftShip.add(engineL);
+
+// Position left ship
+leftShip.position.set(0, 0, -1500);
+scene.add(leftShip);
+
+// ---------- Mega Ship 2 (Right) ----------
+const rightShip = new THREE.Group();
+const hullSizeR = new THREE.Vector3(3000, 800, 2000);
+const hullGeoR = new THREE.BoxGeometry(hullSizeR.x, hullSizeR.y, hullSizeR.z);
+const hullMatR = new THREE.MeshStandardMaterial({ color: 0x444444 });
+const hullR = new THREE.Mesh(hullGeoR, hullMatR);
+hullR.position.set(0, 0, 0);
+rightShip.add(hullR);
+
+// Panel lines (diagonal)
+function addPanelLinesR(group, color) {
+  const lineGeo = new THREE.BoxGeometry(0.1, 0.1, 0.1);
+  const lineMat = new THREE.MeshStandardMaterial({ color });
+  const diag1 = new THREE.Mesh(lineGeo, lineMat);
+  diag1.position.set(-hullSizeR.x/2, hullSizeR.y/2, -hullSizeR.z/2);
+  diag1.scale.set(hullSizeR.x, 0.1, 1);
+  group.add(diag1);
+  const diag2 = new THREE.Mesh(lineGeo, lineMat);
+  diag2.position.set(hullSizeR.x/2, hullSizeR.y/2, hullSizeR.z/2);
+  diag2.scale.set(hullSizeR.x, 0.1, 1);
+  group.add(diag2);
+}
+addPanelLinesR(rightShip, 0xcccccc);
+
+// Engine block (front)
+const engineGeoR = new THREE.CylinderGeometry(500, 500, 800, 16);
+const engineMatR = new THREE.MeshStandardMaterial({ color: 0x444444 });
+const engineR = new THREE.Mesh(engineGeoR, engineMatR);
+engineR.position.set(0, 0, hullSizeR.z/2 + 800);
+engineR.rotation.x = Math.PI/2;
+rightShip.add(engineR);
+
+// Windows (blue)
+function addWindowsR(group, count) {
+  const winMat = new THREE.MeshStandardMaterial({ color: 0x00aaff, emissive: 0x00aaff, emissiveIntensity: 1 });
+  for (let i = 0; i < count; i++) {
+    const sphereGeo = new THREE.SphereGeometry(8, 8, 8);
+    const sphere = new THREE.Mesh(sphereGeo, winMat);
+    const angle = Math.random() * Math.PI * 2;
+    const radius = Math.random() * hullSizeR.x/2;
+    const x = Math.cos(angle) * radius - hullSizeR.x/2 + Math.random()*hullSizeR.x;
+    const y = (Math.random()*hullSizeR.y) - hullSizeR.y/2;
+    const z = Math.random() * hullSizeR.z - hullSizeR.z/2;
+    sphere.position.set(x, y, z);
+    group.add(sphere);
+  }
+}
+addWindowsR(rightShip, 200);
+
+rightShip.position.set(0, 0, 1500);
+scene.add(rightShip);
+
+// ---------- Small Ships (Instanced) ----------
+function createFighter() {
+  const bodyGeo = new THREE.BoxGeometry(100, 20, 30);
+  const bodyMat = new THREE.MeshStandardMaterial({ color: 0x555555 });
+  const body = new THREE.Mesh(bodyGeo, bodyMat);
+  const wingGeo = new THREE.ConeGeometry(30, 80, 4);
+  const wingMat = new THREE.MeshStandardMaterial({ color: 0x555555 });
+  const wingL = new THREE.Mesh(wingGeo, wingMat);
+  wingL.rotation.z = Math.PI/2;
+  wingL.position.set(-50, 0, 0);
+  const wingR = new THREE.Mesh(wingGeo, wingMat);
+  wingR.rotation.z = -Math.PI/2;
+  wingR.position.set(50, 0, 0);
+  const group = new THREE.Group();
+  group.add(body, wingL, wingR);
+  return group;
+}
+const fighterGeo = createFighter();
+const fighterMat = new THREE.MeshStandardMaterial({ color: 0x555555 });
+
+function createBomber() {
+  const bodyGeo = new THREE.BoxGeometry(120, 30, 40);
+  const bodyMat = new THREE.MeshStandardMaterial({ color: 0x777777 });
+  const body = new THREE.Mesh(bodyGeo, bodyMat);
+  const wingGeo = new THREE.CylinderGeometry(20, 20, 100, 8);
+  const wingMat = new THREE.MeshStandardMaterial({ color: 0x777777 });
+  const wingL = new THREE.Mesh(wingGeo, wingMat);
+  wingL.rotation.z = Math.PI/2;
+  wingL.position.set(-60, 0, 0);
+  const wingR = new THREE.Mesh(wingGeo, wingMat);
+  wingR.rotation.z = -Math.PI/2;
+  wingR.position.set(60, 0, 0);
+  const group = new THREE.Group();
+  group.add(body, wingL, wingR);
+  return group;
+}
+const bomberGeo = createBomber();
+const bomberMat = new THREE.MeshStandardMaterial({ color: 0x777777 });
+
+function createFrigate() {
+  const hullGeo = new THREE.BoxGeometry(150, 40, 150);
+  const hullMat = new THREE.MeshStandardMaterial({ color: 0x999999 });
+  const hull = new THREE.Mesh(hullGeo, hullMat);
+  const turretGeo = new THREE.CylinderGeometry(15, 15, 30, 8);
+  const turretMat = new THREE.MeshStandardMaterial({ color: 0x333333 });
+  const turretL = new THREE.Mesh(turretGeo, turretMat);
+  turretL.position.set(-75, 0, 0);
+  turretL.rotation.x = Math.PI/2;
+  const turretR = new THREE.Mesh(turretGeo, turretMat);
+  turretR.position.set(75, 0, 0);
+  turretR.rotation.x = Math.PI/2;
+  const group = new THREE.Group();
+  group.add(hull, turretL, turretR);
+  return group;
+}
+const frigateGeo = createFrigate();
+const frigateMat = new THREE.MeshStandardMaterial({ color: 0x999999 });
+
+const smallShipsGroup = new THREE.Group();
+scene.add(smallShipsGroup);
+
+function addInstancedShips(count, geometry, material) {
+  const instMesh = new THREE.InstancedMesh(geometry, material, count);
+  const positions = new Float32Array(count * 3);
+  const scales = new Float32Array(count * 3);
+  const rotations = new Float32Array(count * 3);
+  let idx = 0;
+  for (let i = 0; i < count; i++) {
+    const radius = Math.random() * 5000;
+    const theta = Math.random() * Math.PI * 2;
+    const phi = Math.acos(Math.random() * 2 - 1);
+    const x = radius * Math.sin(phi) * Math.cos(theta);
+    const y = radius * Math.cos(phi);
+    const z = radius * Math.sin(phi) * Math.sin(theta);
+    positions[idx++] = x; positions[idx++] = y; positions[idx++] = z;
+    const s = 0.5 + Math.random() * 0.5;
+    scales[idx++] = s; scales[idx++] = s; scales[idx++] = s;
+    const rx = Math.random() * Math.PI;
+    const ry = Math.random() * Math.PI;
+    const rz = Math.random() * Math.PI;
+    rotations[idx++] = rx; rotations[idx++] = ry; rotations[idx++] = rz;
+  }
+  instMesh.setAttribute('position', new THREE.InstancedBufferAttribute(positions, 3));
+  instMesh.setAttribute('scale', new THREE.InstancedBufferAttribute(scales, 3));
+  instMesh.setAttribute('rotation', new THREE.InstancedBufferAttribute(rotations, 3));
+  smallShipsGroup.add(instMesh);
+  return instMesh;
+}
+
+// 100 fighters
+addInstancedShips(100, fighterGeo, fighterMat);
+// 100 bombers
+addInstancedShips(100, bomberGeo, bomberMat);
+// 100 frigates
+addInstancedShips(100, frigateGeo, frigateMat);
+
+// ---------- Animation Functions ----------
+let breakSphere = null;
+let breakAnim = false;
+
+function updateCameraForShot(shot, t) {
+  const cam = shot.camera(t);
+  camera.position.copy(cam.position);
+  camera.lookAt(cam.target);
+}
+
+function updateSmallShips(t) {
+  // Simple drift for all instanced ships
+  const time = t * 0.5; // speed factor
+  smallShipsGroup.children.forEach(inst => {
+    const posAttr = inst.geometry.attributes.position;
+    const rotAttr = inst.geometry.attributes.rotation;
+    for (let i = 0; i < posAttr.count; i++) {
+      const x = posAttr.getX(i);
+      const y = posAttr.getY(i);
+      const z = posAttr.getZ(i);
+      // orbit around origin
+      const angle = time + i * 0.1;
+      const dist = Math.sqrt(x*x + z*z);
+      const newX = Math.cos(angle) * dist;
+      const newZ = Math.sin(angle) * dist;
+      posAttr.setXYZ(i, newX, y, newZ);
+      // rotate
+      const rX = rotAttr.getX(i);
+      const rY = rotAttr.getY(i);
+      const rZ = rotAttr.getZ(i);
+      rotAttr.setXYZ(i, rX, rY + 0.01, rZ + 0.01);
+    }
+  });
+}
+
+function startDestruction() {
+  const sphereGeo = new THREE.SphereGeometry(50, 16, 16);
+  const sphereMat = new THREE.MeshStandardMaterial({ color: 0xff4444 });
+  breakSphere = new THREE.Mesh(sphereGeo, sphereMat);
+  breakSphere.position.copy(leftShip.position);
+  scene.add(breakSphere);
+  breakAnim = true;
+}
+
+function updateDestruction(t) {
+  if (breakAnim) {
+    const elapsed = t - 24; // seconds since start of destruction
+    const progress = Math.min(elapsed / 6, 1);
+    const startZ = leftShip.position.z;
+    const startY = leftShip.position.y;
+    const targetZ = -2500;
+    const targetY = -800;
+    const newZ = startZ + (targetZ - startZ) * progress;
+    const newY = startY + (targetY - startY) * progress;
+    breakSphere.position.set(0, newY, newZ);
+    breakSphere.rotation.y += 0.5 * Math.PI * progress;
+    breakSphere.material.opacity = 1 - progress;
+    breakSphere.material.transparent = true;
+    if (progress >= 1) {
+      scene.remove(breakSphere);
+      breakAnim = false;
+    }
+  }
+}
+
+// ---------- Shot Definitions ----------
+const shots = [
+  { start: 0, end: 4, name: "Establishing wide", camera: (t) => ({ position: new THREE.Vector3(0, 0, 3000), target: new THREE.Vector3(0, 0, 0) }) },
+  { start: 4, end: 7, name: "Hull close-up", camera: (t) => ({ position: new THREE.Vector3(-1500, 0, 0), target: new THREE.Vector3(-1500, 0, 0) }) },
+  { start: 7, end: 10, name: "Fighter formation", camera: (t) => ({ position: new THREE.Vector3(-1500, 0, 500), target: new THREE.Vector3(-1500, 0, 0) }) },
+  { start: 10, end: 16, name: "Tracking between ships", camera: (t) => {
+      const progress = (t - this.start) / (this.end - this.start);
+      const startPos = new THREE.Vector3(-1500, 0, 0);
+      const endPos = new THREE.Vector3(1500, 0, 0);
+      const pos = startPos.clone().lerp(endPos, progress);
+      return { position: pos, target: new THREE.Vector3(0, 0, 0) };
+    }
+  },
+  { start: 16, end: 20, name: "Bombers launch", camera: (t) => ({ position: new THREE.Vector3(1500, 0, 0), target: new THREE.Vector3(1500, 0, -500) }) },
+  { start: 20, end: 24, name: "Dogfight", camera: (t) => ({ position: new THREE.Vector3(-1500, 0, 500), target: new THREE.Vector3(-1500, 0, 0) }) },
+  { start: 24, end: 30, name: "Mega ship destruction", camera: (t) => ({ position: new THREE.Vector3(-1500, 0, 0), target: new THREE.Vector3(-1500, 0, 0) }) },
+  { start: 30, end: 36, name: "Resolution", camera: (t) => ({ position: new THREE.Vector3(0, 0, 2000), target: new THREE.Vector3(0, 0, 0) }) }
+];
+
+function getCurrentShot(t) {
+  for (let i = 0; i < shots.length; i++) {
+    const s = shots[i];
+    if (t >= s.start && t < s.end) return s;
+  }
+  return null;
+}
+
+// ---------- Main Animation Loop ----------
+let currentTime = 0;
+function animate() {
+  const now = performance.now() / 1000;
+  let t = now - startTime;
+  if (seekTarget !== null) t = seekTarget;
+  if (t > duration) t = duration;
+  currentTime = t;
+
+  const shot = getCurrentShot(t);
+  if (shot) updateCameraForShot(shot, t);
+
+  // Destruction animation
+  if (t >= 24 && t < 30) updateDestruction(t);
+
+  // Update small ships
+  updateSmallShips(t);
+
+  renderer.render(scene, camera);
+
+  if (running && !paused) {
+    requestAnimationFrame(animate);
+  }
+}
+
+// ---------- Controls ----------
+function playFilm() {
+  running = true;
+  paused = false;
+  requestAnimationFrame(animate);
+}
+function pauseFilm() {
+  running = false;
+  paused = true;
+}
+function seek(seconds) {
+  seekTarget = seconds;
+  timeline.value = seconds;
+}
+
+// ---------- Overlay ----------
+const overlay = document.getElementById('overlay');
+const replayBtn = document.getElementById('replayBtn');
+replayBtn.addEventListener('click', () => {
+  seek(0);
+  playFilm();
+  overlay.style.display = 'none';
+});
+
+if (duration <= 0) {
+  // Ensure film starts
+  playFilm();
+}
+
+// ---------- Expose FILM ----------
+Object.defineProperty(window, 'FILM', {
+  value: {
+    duration: duration,
+    get time() {
+      return currentTime;
+    },
+    play: playFilm,
+    pause: pauseFilm,
+    seek: seek,
+    shots: shots
+  },
+  configurable: true
+});
+
+// Start the film automatically
+playFilm();
+</script>
+</body>
+</html>

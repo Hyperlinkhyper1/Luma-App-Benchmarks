@@ -1,0 +1,492 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Space Battle</title>
+<style>
+html,body{margin:0;padding:0;overflow:hidden;background:#000;}
+#frame{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:min(100vw,100vh*2.39);height:min(100vw/2.39,100vh);aspect-ratio:2.39/1;background:#000;display:flex;align-items:center;justify-content:center;}
+#canvas{width:100%;height:100%;display:block;}
+#ui{position:fixed;top:10px;right:10px;z-index:10;display:none;gap:8px;align-items:center;background:rgba(0,0,0,0.6);padding:8px;border-radius:8px;color:#fff;font-family:sans-serif;}
+body.uiVisible #ui{display:flex;}
+#ui button,#ui span{background:#222;color:#fff;border:none;padding:4px 8px;border-radius:4px;cursor:pointer;}
+#ui input[type=range]{width:200px;}
+#titleCard{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);display:none;background:rgba(0,0,0,0.8);color:#fff;padding:40px;border:2px solid #0ff;z-index:20;border-radius:12px;text-align:center;pointer-events:none;}
+#titleCard h1{font-size:48px;margin:0;}
+#titleCard button{pointer-events:auto;margin-top:20px;padding:10px 20px;font-size:18px;background:#0ff;color:#000;border:none;border-radius:6px;cursor:pointer;}
+</style>
+</head>
+<body>
+<div id="frame"><canvas id="canvas"></canvas></div>
+<div id="ui">
+  <button id="playPause">Pause</button>
+  <input type="range" id="scrub" min="0" max="42" step="0.01">
+  <button id="restart">Restart</button>
+  <span id="time">0 / 42</span>
+</div>
+<div id="titleCard">
+  <h1>STELLAR COLLISION</h1>
+  <button id="replayBtn">REPLAY</button>
+</div>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}</script>
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- CONFIG ----------
+const DURATION = 42;
+const SHOTS = [
+  {name:"Expanse", start:0, end:4},
+  {name:"Swarm", start:4, end:9},
+  {name:"Close Pass", start:9, end:14},
+  {name:"The Breaking", start:14, end:20},
+  {name:"Debris", start:20, end:26},
+  {name:"Descent", start:26, end:32},
+  {name:"Aftermath", start:32, end:38},
+  {name:"Title", start:38, end:42}
+];
+
+// ---------- STATE ----------
+const state = { time:0, playing:true, playStart:performance.now(), playOffset:0, paused:false };
+function getTime() {
+  if (state.playing) {
+    let now = performance.now();
+    return state.playOffset + (now - state.playStart) / 1000;
+  }
+  return state.time;
+}
+function seekT(t) {
+  state.time = t;
+  if (state.playing) {
+    state.playOffset = t;
+    state.playStart = performance.now();
+  } else {
+    state.playing = false;
+  }
+}
+function clamp(t,a,b){return Math.max(a,Math.min(b,t));}
+function getShot(t) {
+  for (let i=0;i<SHOTS.length;i++) {
+    if (t >= SHOTS[i].start && t <= SHOTS[i].end) return SHOTS[i];
+  }
+  return SHOTS[SHOTS.length-1];
+}
+function smoothstep(x){return x*x*(3-2*x);}
+
+// ---------- FRAME ----------
+const frame = document.getElementById('frame');
+const canvas = document.getElementById('canvas');
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
+renderer.setSize(frame.clientWidth, frame.clientHeight);
+canvas.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+const camera = new THREE.PerspectiveCamera(50, frame.clientWidth/frame.clientHeight, 0.1, 100000);
+camera.position.set(20000, 10000, 20000);
+camera.lookAt(new THREE.Vector3(0,0,0));
+
+// ---------- HELPERS ----------
+function makeGlowTexture(size=64) {
+  const c=document.createElement('canvas'); c.width=size; c.height=size;
+  const ctx=c.getContext('2d');
+  const g=ctx.createRadialGradient(size/2,size/2,0,size/2,size/2,size/2);
+  g.addColorStop(0,'rgba(255,255,255,1)');
+  g.addColorStop(0.5,'rgba(255,255,255,0.6)');
+  g.addColorStop(1,'rgba(255,255,255,0)');
+  ctx.fillStyle=g; ctx.fillRect(0,0,size,size);
+  return new THREE.CanvasTexture(c);
+}
+const glowTex = makeGlowTexture();
+function addSprite(parent, pos, scale, color, opacity=0.8) {
+  const mat = new THREE.SpriteMaterial({map:glowTex, color, transparent:true, opacity, depthWrite:false, blending:THREE.AdditiveBlending});
+  const sp = new THREE.Sprite(mat);
+  sp.position.copy(pos);
+  sp.scale.set(scale, scale, 1);
+  parent.add(sp);
+  return sp;
+}
+function addBox(parent, size, loc, mat) {
+  const geo=new THREE.BoxGeometry(...size);
+  const mesh=new THREE.Mesh(geo, mat);
+  mesh.position.set(...loc);
+  parent.add(mesh);
+  return mesh;
+}
+function addCylinder(parent, radius, length, loc, mat, rotation) {
+  const geo=new THREE.CylinderGeometry(radius, radius, length);
+  const mesh=new THREE.Mesh(geo, mat);
+  mesh.position.set(...loc);
+  if (rotation) mesh.rotation.set(...rotation);
+  parent.add(mesh);
+  return mesh;
+}
+
+// ---------- MATERIALS ----------
+const matHeliosHull = new THREE.MeshStandardMaterial({color:0x7a2f2f, roughness:0.5, metalness:0.6});
+const matHeliosSuper = new THREE.MeshStandardMaterial({color:0x4a1f1f, roughness:0.7, metalness:0.2});
+const matKestrelHull = new THREE.MeshStandardMaterial({color:0x2a4a7a, roughness:0.5, metalness:0.6});
+const matKestrelSuper = new THREE.MeshStandardMaterial({color:0x1a2a4a, roughness:0.7, metalness:0.2});
+const matDark = new THREE.MeshStandardMaterial({color:0x111111, roughness:0.9, metalness:0});
+const matWindow = new THREE.MeshBasicMaterial({color:0x88ccff});
+const matEngine = new THREE.MeshBasicMaterial({color:0x00ff88});
+const matAccent = new THREE.MeshBasicMaterial({color:0xffaa00});
+const matRed = new THREE.MeshBasicMaterial({color:0xff2222});
+const matBlue = new THREE.MeshBasicMaterial({color:0x2222ff});
+
+// ---------- PLANET ----------
+function createPlanet() {
+  const geo = new THREE.SphereGeometry(5000, 64, 64);
+  const mat = new THREE.MeshStandardMaterial({color:0x332211, roughness:1, metalness:0.1});
+  const planet = new THREE.Mesh(geo, mat);
+  scene.add(planet);
+  // texture
+  const canvas=document.createElement('canvas'); canvas.width=512; canvas.height=256;
+  const ctx=canvas.getContext('2d');
+  ctx.fillStyle='#1a0f0a'; ctx.fillRect(0,0,512,256);
+  for (let i=0;i<30;i++) {
+    ctx.fillStyle=`rgba(${Math.random()*255},${Math.random()*80},${Math.random()*40},0.5)`;
+    ctx.beginPath();
+    ctx.arc(Math.random()*512, Math.random()*256, Math.random()*100+20, 0, Math.PI*2);
+    ctx.fill();
+  }
+  const grad=ctx.createLinearGradient(0,0,512,0);
+  grad.addColorStop(0,'rgba(0,0,0,0)');
+  grad.addColorStop(0.5,'rgba(0,0,0,0.9)');
+  grad.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.fillStyle=grad; ctx.fillRect(0,0,512,256);
+  const tex=new THREE.CanvasTexture(canvas);
+  planet.material.map = tex;
+  // atmosphere
+  const atmGeo = new THREE.SphereGeometry(5200, 64, 64);
+  const atmMat = new THREE.MeshBasicMaterial({color:0x4488ff, transparent:true, opacity:0.15, side:THREE.DoubleSide});
+  const atm = new THREE.Mesh(atmGeo, atmMat);
+  scene.add(atm);
+  // terminator light
+  const dirLight = new THREE.DirectionalLight(0xffffff, 1.5);
+  dirLight.position.set(15000, 0, 0);
+  scene.add(dirLight);
+  scene.add(new THREE.AmbientLight(0x404060, 0.5));
+  return planet;
+}
+createPlanet();
+
+// ---------- STAR FIELD ----------
+function createStars() {
+  const count=2000;
+  const geo=new THREE.BufferGeometry();
+  const pos=new Float32Array(count*3);
+  for (let i=0;i<count;i++) {
+    pos[i*3]=Math.random()*100000-50000;
+    pos[i*3+1]=Math.random()*50000-25000;
+    pos[i*3+2]=Math.random()*50000-25000;
+  }
+  geo.setAttribute('position', new THREE.BufferAttribute(pos,3));
+  const mat=new THREE.PointsMaterial({color:0xffffff, size:1.5, transparent:true, opacity:0.8, sizeAttenuation:false});
+  const stars=new THREE.Points(geo, mat);
+  scene.add(stars);
+}
+createStars();
+
+// ---------- MEGA SHIPS ----------
+function buildMegaShip(name, faction) {
+  const group=new THREE.Group();
+  const hullMat = faction==='Helios'?matHeliosHull:matKestrelHull;
+  const superMat = faction==='Helios'?matHeliosSuper:matKestrelSuper;
+  const L=4000, W=1200, H=1200;
+  // hull sections
+  const sections=6;
+  for (let i=0;i<sections;i++) {
+    const len=L/sections;
+    const x=(i-(sections-1)/2)*len;
+    const hull=new THREE.Mesh(new THREE.BoxGeometry(len, H, W), hullMat);
+    hull.position.x=x;
+    hull.position.y=0;
+    hull.position.z=0;
+    hull.castShadow=true;
+    group.add(hull);
+  }
+  // superstructure
+  for (let i=0;i<5;i++) {
+    const x=(i-2)*1000;
+    const sup=new THREE.Mesh(new THREE.BoxGeometry(300, 300, 300), superMat);
+    sup.position.set(x, H/2+150, 0);
+    group.add(sup);
+  }
+  // hangars
+  const h1=new THREE.Mesh(new THREE.BoxGeometry(800, 400, 800), matDark);
+  h1.position.set(-L/2-100, 0, 0);
+  group.add(h1);
+  // radiators
+  for (let i=0;i<4;i++) {
+    const rad=new THREE.Mesh(new THREE.BoxGeometry(100, 200, 200), matDark);
+    rad.position.set((i-1.5)*1000, H/2+100, W/2+50);
+    group.add(rad);
+  }
+  // docking arms
+  for (let i=0;i<2;i++) {
+    const arm=new THREE.Mesh(new THREE.CylinderGeometry(50,50,500), matDark);
+    arm.position.set(-L/2-250, 0, 0);
+    arm.rotation.z=Math.PI/2;
+    group.add(arm);
+  }
+  // turrets
+  const turrets=[];
+  for (let i=0;i<6;i++) {
+    const turret=new THREE.Group();
+    turret.position.set((i-2.5)*800, H/2+100, 0);
+    const barrel=new THREE.Mesh(new THREE.CylinderGeometry(20,20,150), matDark);
+    barrel.position.set(0,0,100);
+    turret.add(barrel);
+    group.add(turret);
+    turrets.push(turret);
+  }
+  // engine blocks
+  for (let i=0;i<2;i++) {
+    const eng=new THREE.Mesh(new THREE.BoxGeometry(300, 300, 300), matEngine);
+    eng.position.set(L/2-100, 0, 0);
+    group.add(eng);
+  }
+  // windows: instanced
+  const winCount=1500;
+  const winGeo=new THREE.BoxGeometry(4, 8, 1);
+  const winInst=new THREE.InstancedMesh(winGeo, matWindow, winCount);
+  const dummy=new THREE.Object3D();
+  for (let i=0;i<winCount;i++) {
+    // place on sides
+    const x=(Math.random()-0.5)*L;
+    const z=(Math.random()>0.5? W/2 : -W/2) + (Math.random()-0.5)*50;
+    const y=(Math.random()-0.5)*H*0.8;
+    dummy.position.set(x,y,z);
+    dummy.rotation.set(Math.random(), Math.random(), Math.random());
+    dummy.scale.set(1,1,1);
+    winInst.setMatrixAt(i, dummy.matrix);
+  }
+  winInst.instanceMatrix.needsUpdate=true;
+  group.add(winInst);
+  // greebles
+  const grayCount=800;
+  const grayGeo=new THREE.BoxGeometry(2,2,2);
+  const grayInst=new THREE.InstancedMesh(grayGeo, matDark, grayCount);
+  for (let i=0;i<grayCount;i++) {
+    const x=(Math.random()-0.5)*L;
+    const y=(Math.random()-0.5)*H;
+    const z=(Math.random()-0.5)*W;
+    dummy.position.set(x,y,z);
+    dummy.rotation.set(Math.random(), Math.random(), Math.random());
+    grayInst.setMatrixAt(i, dummy.matrix);
+  }
+  grayInst.instanceMatrix.needsUpdate=true;
+  group.add(grayInst);
+  return {group, turrets};
+}
+
+const megaA = buildMegaShip("A", "Helios");
+const megaB = buildMegaShip("B", "Kestrel");
+megaA.group.position.set(-3000, 0, 0);
+megaB.group.position.set(3000, 0, 0);
+scene.add(megaA.group, megaB.group);
+
+// ---------- SMALL SHIPS ----------
+function makeSmallShip(type, faction) {
+  const group=new THREE.Group();
+  const hullMat = type==='fighter' ? (faction==='Helios'?matHeliosHull:matKestrelHull) : (faction==='Helios'?matHeliosSuper:matKestrelSuper);
+  // body
+  if (type==='fighter') {
+    const body=new THREE.Mesh(new THREE.BoxGeometry(100, 60, 300), hullMat);
+    group.add(body);
+    // wings
+    const wingGeo=new THREE.BoxGeometry(200, 20, 100);
+    const wing1=new THREE.Mesh(wingGeo, hullMat); wing1.position.set(0,0,-150); group.add(wing1);
+    const wing2=new THREE.Mesh(wingGeo, hullMat); wing2.position.set(0,0,150); group.add(wing2);
+    // engines
+    const eng1=new THREE.Mesh(new THREE.CylinderGeometry(10,10,50), matEngine); eng1.position.set(0,0,-200); group.add(eng1);
+    const eng2=new THREE.Mesh(new THREE.CylinderGeometry(10,10,50), matEngine); eng2.position.set(0,0,200); group.add(eng2);
+  } else if (type==='bomber') {
+    const body=new THREE.Mesh(new THREE.BoxGeometry(150, 80, 400), hullMat);
+    group.add(body);
+    const wingGeo=new THREE.BoxGeometry(300, 30, 150);
+    const wing1=new THREE.Mesh(wingGeo, hullMat); wing1.position.set(0,0,-250); group.add(wing1);
+    const wing2=new THREE.Mesh(wingGeo, hullMat); wing2.position.set(0,0,250); group.add(wing2);
+    // bomb bay
+    const bay=new THREE.Mesh(new THREE.BoxGeometry(100, 100, 50), matDark); bay.position.set(0,0,220); group.add(bay);
+  } else { // frigate
+    const body=new THREE.Mesh(new THREE.BoxGeometry(200, 120, 500), hullMat);
+    group.add(body);
+    // side pods
+    for (let i=0;i<2;i++) {
+      const pod=new THREE.Mesh(new THREE.BoxGeometry(80, 80, 100), hullMat); pod.position.set((i-0.5)*250, 0, 0); group.add(pod);
+    }
+  }
+  // turrets
+  for (let i=0;i<2;i++) {
+    const t=new THREE.Mesh(new THREE.CylinderGeometry(8,8,40), matDark);
+    t.position.set((i-0.5)*100, 60, 150);
+    group.add(t);
+  }
+  return group;
+}
+
+const smallShips = [];
+const NUM_SMALL = 320;
+for (let i=0;i<NUM_SMALL;i++) {
+  const type = i%3===0 ? 'fighter' : (i%3===1 ? 'bomber' : 'frigate');
+  const faction = i%2===0 ? 'Helios' : 'Kestrel';
+  const ship = makeSmallShip(type, faction);
+  ship.position.set((Math.random()-0.5)*100, (Math.random()-0.5)*20, (Math.random()-0.5)*100);
+  scene.add(ship);
+  smallShips.push({group:ship, type, faction, index:i});
+}
+
+// ---------- UPDATE ----------
+function updateScene(t) {
+  // mega ships move slightly, turrets track
+  const tme = t;
+  megaA.group.position.set(Math.sin(tme*0.1)*500, 0, 0);
+  megaB.group.position.set(-Math.sin(tme*0.1)*500, 0, 0);
+  // turrets point at opposite mega
+  for (let i=0;i<megaA.turrets.length;i++) {
+    const target = megaB.group.position.clone().add(new THREE.Vector3(0,0,0));
+    megaA.turrets[i].lookAt(target);
+  }
+  for (let i=0;i<megaB.turrets.length;i++) {
+    const target = megaA.group.position.clone();
+    megaB.turrets[i].lookAt(target);
+  }
+  // small ships behavior
+  for (let i=0;i<smallShips.length;i++) {
+    const s = smallShips[i];
+    // formation or attack
+    if (s.index % 5 === 0) {
+      // attack opposite mega
+      const target = s.faction==='Helios' ? megaB.group.position : megaA.group.position;
+      const dir = target.clone().sub(s.group.position);
+      dir.y=0;
+      const dist = dir.length();
+      if (dist > 50) {
+        s.group.position.lerp(target.clone().add(dir.clone().multiplyScalar(200/dist)), 1 - Math.exp(-5*dtDummy));
+      }
+    } else {
+      // orbit
+      const angle = s.index * 0.1 + tme*0.3;
+      const radius = 1500 + Math.sin(tme*0.5 + s.index)*200;
+      s.group.position.set(Math.cos(angle)*radius, 0, Math.sin(angle)*radius*0.5);
+    }
+    s.group.rotation.y = tme*0.2 + s.index*0.01;
+  }
+  // engine flames
+  // simple: scale engine meshes? skip
+}
+
+// dummy dt for lerp
+const dtDummy = 0.016;
+
+// ---------- CAMERA ----------
+const shotCam = SHOTS.map(s => {
+  return {
+    start: {pos:new THREE.Vector3(20000,10000,20000), target:new THREE.Vector3(0,0,0), fov:50},
+    end: {pos:new THREE.Vector3(18000,9000,18000), target:new THREE.Vector3(0,0,0), fov:50}
+  };
+});
+// Custom for Close Pass
+shotCam[2].start = {pos:new THREE.Vector3(10000,2000,10000), target:new THREE.Vector3(0,0,0), fov:50};
+shotCam[2].end = {pos:new THREE.Vector3(3000,500,3000), target:new THREE.Vector3(2000,0,0), fov:35};
+shotCam[3].start = {pos:new THREE.Vector3(5000,1000,5000), target:new THREE.Vector3(0,0,0), fov:40};
+shotCam[3].end = {pos:new THREE.Vector3(5000,1000,5000), target:new THREE.Vector3(0,0,0), fov:40};
+
+function updateCamera(t) {
+  const shot = getShot(t);
+  const idx = SHOTS.indexOf(shot);
+  const p0 = shotCam[idx].start;
+  const p1 = shotCam[idx].end;
+  let progress = (t - shot.start) / (shot.end - shot.start);
+  progress = clamp(progress,0,1);
+  progress = smoothstep(progress);
+  const pos = new THREE.Vector3().lerpVectors(p0.pos, p1.pos, progress);
+  const target = new THREE.Vector3().lerpVectors(p0.target, p1.target, progress);
+  camera.position.copy(pos);
+  camera.lookAt(target);
+  camera.fov = p0.fov + (p1.fov-p0.fov)*progress;
+  camera.updateProjectionMatrix();
+}
+
+// ---------- RENDER LOOP ----------
+function animate() {
+  requestAnimationFrame(animate);
+  const t = clamp(getTime(), 0, DURATION);
+  // update
+  updateScene(t);
+  updateCamera(t);
+  // render
+  renderer.render(scene, camera);
+  // update FILM time
+  if (typeof FILM !== 'undefined') FILM.time = t;
+}
+requestAnimationFrame(animate);
+
+// ---------- CONTROLS / FILM ----------
+const ui = document.getElementById('ui');
+let uiVisible = false;
+document.addEventListener('pointermove', () => {
+  uiVisible = true;
+  ui.classList.add('uiVisible');
+});
+const playPauseBtn = document.getElementById('playPause');
+const restartBtn = document.getElementById('restart');
+const scrub = document.getElementById('scrub');
+const timeSpan = document.getElementById('time');
+const replayBtn = document.getElementById('replayBtn');
+function setUIButtons() {
+  playPauseBtn.textContent = state.playing ? 'Pause' : 'Play';
+  scrub.max = DURATION;
+  scrub.value = clamp(state.time,0,DURATION);
+  timeSpan.textContent = clamp(state.time,0,DURATION).toFixed(1) + ' / ' + DURATION;
+}
+playPauseBtn.addEventListener('click', () => {
+  if (state.playing) { state.playing = false; }
+  else { state.playing = true; state.playStart = performance.now(); state.playOffset = state.time; }
+  setUIButtons();
+});
+restartBtn.addEventListener('click', () => {
+  state.time = 0;
+  state.playOffset = 0;
+  state.playStart = performance.now();
+  state.playing = true;
+  setUIButtons();
+});
+scrub.addEventListener('input', () => {
+  const v = parseFloat(scrub.value);
+  seekT(v);
+  state.playing = false;
+  setUIButtons();
+});
+replayBtn.addEventListener('click', () => {
+  state.time = 0;
+  state.playOffset = 0;
+  state.playStart = performance.now();
+  state.playing = true;
+  setUIButtons();
+});
+setUIButtons();
+
+const FILM = {
+  duration: DURATION,
+  time: 0,
+  play: function() { state.playing = true; state.playOffset = state.time; state.playStart = performance.now(); },
+  pause: function() { state.playing = false; },
+  seek: function(t) { seekT(t); },
+  shots: SHOTS
+};
+// update FILM.time on each frame
+setInterval(() => { FILM.time = getTime(); }, 100);
+
+// Show title card at end
+setInterval(() => {
+  if (getTime() >= DURATION) {
+    document.getElementById('titleCard').style.display = 'block';
+  } else {
+    document.getElementById('titleCard').style.display = 'none';
+  }
+}, 100);
+</script>
+</body>
+</html>

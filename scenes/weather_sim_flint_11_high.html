@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Weather Simulation</title>
+<style>
+body { margin:0; overflow:hidden; font-family: Arial, sans-serif; background:#87CEEB; }
+#canvas-container { position: fixed; top:0; left:0; width:100%; height:100%; }
+canvas { display:block; }
+#ui { position: absolute; top: 10px; left: 10px; color: white; background: rgba(0,0,0,0.6); padding: 10px; border-radius: 5px; max-height: 90%; overflow-y: auto; z-index: 100; }
+#ui h3 { margin: 0 0 5px; }
+#ui button, #ui select { margin: 2px; padding: 5px 10px; cursor: pointer; }
+#info { position: absolute; bottom: 10px; left: 10px; color: white; background: rgba(0,0,0,0.6); padding: 5px; border-radius: 5px; font-size: 12px; }
+#radarOverlay { position: absolute; top:0; left:0; width:100%; height:100%; pointer-events:none; z-index: 10; }
+#timeline { margin-top: 5px; }
+#timeline div { margin: 2px; }
+</style>
+</head>
+<body>
+<div id="ui">
+<h3>Weather Simulation</h3>
+<div id="presets"></div>
+<div id="controls">
+<button id="pauseBtn">Pause</button>
+<button id="replayBtn">Replay</button>
+<button id="radarBtn">Radar</button>
+<button id="cameraBtn">Aerial</button>
+<select id="speedSelect"><option value="1">1x</option><option value="2">2x</option><option value="4">4x</option></select>
+<input type="range" id="timeSlider" min="0" max="24" step="0.1" value="12">
+<span>Time: <span id="timeDisplay">12:00</span></span>
+</div>
+<div id="timeline"></div>
+<div id="info"></div>
+</div>
+<div id="canvas-container">
+<canvas id="canvas"></canvas>
+</div>
+<div id="radarOverlay"></div>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
+// ===== Global Variables =====
+let scene, camera, renderer, canvas;
+let clock = new THREE.Clock();
+let time = 0; // in hours
+let speed = 1;
+let paused = false;
+let currentPreset = 'supercell';
+let tornadoMode = false;
+let radarMode = false;
+let aerialCamera = false;
+let raycaster = new THREE.Raycaster();
+let mouse = new THREE.Vector2();
+
+let state = {
+  temp: 25,
+  humidity: 60,
+  pressure: 1013,
+  windSpeed: 10,
+  windDir: 0,
+  cloudCover: 0.5,
+  precip: 0,
+  precipType: 'rain',
+  visibility: 10
+};
+
+// UI elements
+const ui = document.getElementById('ui');
+const infoDiv = document.getElementById('info');
+const timeDisplay = document.getElementById('timeDisplay');
+const timeSlider = document.getElementById('timeSlider');
+const speedSelect = document.getElementById('speedSelect');
+const pauseBtn = document.getElementById('pauseBtn');
+const replayBtn = document.getElementById('replayBtn');
+const radarBtn = document.getElementById('radarBtn');
+const cameraBtn = document.getElementById('cameraBtn');
+const presetsDiv = document.getElementById('presets');
+const timelineDiv = document.getElementById('timeline');
+
+// ===== Utility Functions =====
+function rand(min, max) { return Math.random() * (max - min) + min; }
+function clamp(v, min, max) { return Math.max(min, Math.min(max, v)); }
+function formatTime(t) {
+  const h = Math.floor(t) % 24;
+  const m = Math.floor((t % 1) * 60);
+  return `${h}:${String(m).padStart(2, '0')}`;
+}
+
+// ===== Scene Setup =====
+function init() {
+  canvas = document.getElementById('canvas');
+  renderer = new THREE.WebGLRenderer({ canvas: canvas, antialias: true });
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  scene = new THREE.Scene();
+  scene.fog = new THREE.Fog(0x87CEEB, 200, 500);
+
+  camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+  camera.position.set(0, 100, 200);
+
+  // Lighting
+  const ambientLight = new THREE.AmbientLight(0x404040, 0.6);
+  scene.add(ambientLight);
+  const sunLight = new THREE.DirectionalLight(0xffffff, 1);
+  sunLight.position.set(50, 100, 50);
+  sunLight.castShadow = true;
+  sunLight.shadow.mapSize.width = 2048;
+  sunLight.shadow.mapSize.height = 2048;
+  scene.add(sunLight);
+
+  // Ground
+  const groundGeo = new THREE.PlaneGeometry(500, 500);
+  const groundMat = new THREE.MeshStandardMaterial({ color: 0x228B22 });
+  const ground = new THREE.Mesh(groundGeo, groundMat);
+  ground.rotation.x = -Math.PI / 2;
+  ground.receiveShadow = true;
+  scene.add(ground);
+
+  // Add water plane if tropical
+  // Add trees, etc.
+
+  // Sky: simple background
+  scene.background = new THREE.Color(0x87CEEB);
+
+  // Resize handler
+  window.addEventListener('resize', () => {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  });
+
+  // Input handling for camera
+  canvas.addEventListener('mousedown', onMouseDown);
+  canvas.addEventListener('mousemove', onMouseMove);
+  canvas.addEventListener('mouseup', onMouseUp);
+  canvas.addEventListener('wheel', onWheel, { passive: false });
+  canvas.addEventListener('touchstart', onTouchStart, { passive: false });
+  canvas.addEventListener('touchmove', onTouchMove, { passive: false });
+
+  // UI events
+  pauseBtn.addEventListener('click', () => { paused = !paused; pauseBtn.textContent = paused ? 'Play' : 'Pause'; });
+  replayBtn.addEventListener('click', () => { resetScene(); initScene(); });
+  radarBtn.addEventListener('click', () => { radarMode = !radarMode; radarBtn.textContent = radarMode ? 'Radar: On' : 'Radar'; updateRadarOverlay(); });
+  cameraBtn.addEventListener('click', () => { aerialCamera = !aerialCamera; cameraBtn.textContent = aerialCamera ? 'Ground Cam' : 'Aerial Cam'; });
+  speedSelect.addEventListener('change', (e) => { speed = parseFloat(e.target.value); });
+  timeSlider.addEventListener('input', (e) => {
+    time = parseFloat(e.target.value);
+    timeDisplay.textContent = formatTime(time);
+  });
+
+  // Preset buttons
+  const presets = [
+    'Fair Weather', 'Cool/Damp', 'Convective', 'Tropical', 'Winter', 'Dry/Windy', 'Transitions', 'Supercell', 'Tornado'
+  ];
+  presets.forEach(p => {
+    const btn = document.createElement('button');
+    btn.textContent = p;
+    btn.addEventListener('click', () => selectPreset(p));
+    presetsDiv.appendChild(btn);
+  });
+
+  // Timeline for supercell
+  const phases = [
+    { time: 0, label: 'Building' },
+    { time: 5, label: 'Mature' },
+    { time: 10, label: 'Roping Out' },
+    { time: 15, label: 'Dissipation' }
+  ];
+  phases.forEach(p => {
+    const div = document.createElement('div');
+    div.textContent = `${p.label} @ ${p.time}h`;
+    timelineDiv.appendChild(div);
+  });
+
+  // Initial update loop
+  function animate() {
+    requestAnimationFrame(animate);
+    if (!paused) {
+      time += delta * speed;
+      timeSlider.value = time;
+      timeDisplay.textContent = formatTime(time);
+      updateScene(time);
+      updateRadarOverlay();
+    }
+    renderer.render(scene, camera);
+  }
+  let delta = clock.getDelta();
+  animate();
+
+  // Initial scene build
+  initScene();
+}
+
+// ===== Input Handlers =====
+let isDragging = false;
+let lastX = 0, lastY = 0;
+function onMouseDown(e) { isDragging = true; lastX = e.clientX; lastY = e.clientY; }
+function onMouseMove(e) {
+  if (isDragging) {
+    const dx = e.clientX - lastX;
+    const dy = e.clientY - lastY;
+    camera.position.x -= dx * 0.1;
+    camera.position.y -= dy * 0.1;
+    camera.lookAt(0, 0, 0);
+    lastX = e.clientX; lastY = e.clientY;
+  }
+}
+function onMouseUp() { isDragging = false; }
+function onWheel(e) {
+  e.preventDefault();
+  camera.position.z += e.deltaY * 0.1;
+  camera.lookAt(0, 0, 0);
+}
+function onTouchStart(e) { isDragging = true; lastX = e.touches[0].clientX; lastY = e.touches[0].clientY; }
+function onTouchMove(e) {
+  if (isDragging) {
+    const dx = e.touches[0].clientX - lastX;
+    const dy = e.touches[0].clientY - lastY;
+    camera.position.x -= dx * 0.1;
+    camera.position.y -= dy * 0.1;
+    camera.lookAt(0, 0, 0);
+    lastX = e.touches[0].clientX; lastY = e.touches[0].clientY;
+  }
+}
+
+// ===== Scene Initialization and Update =====
+let clouds = [];
+let precipPoints = null;
+let tornadoObj = null;
+let lightning = null;
+
+function initScene() {
+  // Clear scene
+  scene.clear();
+  clouds = [];
+  if (precipPoints) precipPoints.geometry.dispose();
+  if (tornadoObj) tornadoObj.geometry.dispose();
+
+  // Recreate ground
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(500, 500), new THREE.MeshStandardMaterial({ color: 0x228B22 }));
+  ground.rotation.x = -Math.PI/2;
+  ground.receiveShadow = true;
+  scene.add(ground);
+
+  // Apply current preset
+  applyPreset(currentPreset);
+
+  // Build precipitation if needed
+  buildPrecipitation();
+
+  // Build tornado if tornado mode
+  if (tornadoMode) buildTornado();
+
+  // Build lightning
+  buildLightning();
+}
+
+function applyPreset(preset) {
+  // Set state based on preset
+  switch(preset) {
+    case 'Fair Weather':
+      state.temp = 20; state.humidity = 50; state.windSpeed = 5; state.cloudCover = 0.2;
+      // clear clouds
+      break;
+    case 'Cool/Damp':
+      state.temp = 10; state.humidity = 90; state.windSpeed = 15; state.cloudCover = 0.8;
+      break;
+    case 'Convective':
+      state.temp = 28; state.humidity = 70; state.windSpeed = 20; state.cloudCover = 0.9;
+      break;
+    case 'Tropical':
+      state.temp = 26; state.humidity = 80; state.windSpeed = 30; state.cloudCover = 0.7;
+      // add water
+      break;
+    case 'Winter':
+      state.temp = 0; state.humidity = 90; state.windSpeed = 10; state.cloudCover = 0.6; state.precipType = 'snow';
+      break;
+    case 'Dry/Windy':
+      state.temp = 35; state.humidity = 20; state.windSpeed = 40; state.cloudCover = 0.1;
+      break;
+    case 'Transitions':
+      // passing front
+      break;
+    case 'Supercell':
+      state.temp = 25; state.humidity = 60; state.windSpeed = 15; state.cloudCover = 0.8;
+      break;
+    case 'Tornado':
+      state.temp = 24; state.humidity = 65; state.windSpeed = 12; state.cloudCover = 0.7;
+      tornadoMode = true;
+      break;
+  }
+  updateInfo();
+}
+
+function buildClouds() {
+  // Create clouds based on state.cloudCover
+  const cloudCount = Math.floor(state.cloudCover * 5);
+  for (let i=0; i<cloudCount; i++) {
+    const cloud = createCloud();
+    cloud.position.x = rand(-100, 100);
+    cloud.position.y = rand(50, 150);
+    cloud.position.z = rand(-100, 100);
+    scene.add(cloud);
+    clouds.push(cloud);
+  }
+}
+
+function createCloud() {
+  const group = new THREE.Group();
+  const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, transparent: true, opacity: 0.8 });
+  for (let i=0; i<4; i++) {
+    const sphere = new THREE.Mesh(new THREE.SphereGeometry(rand(20,40), 8, 8), mat);
+    sphere.position.x = rand(-30,30);
+    sphere.position.y = rand(-10,10);
+    sphere.position.z = rand(-10,10);
+    sphere.scale.setScalar(rand(0.5,1.5));
+    sphere.castShadow = true;
+    group.add(sphere);
+  }
+  return group;
+}
+
+function buildPrecipitation() {
+  // Create points for rain, snow, hail
+  if (precipPoints) return;
+  const count = 500;
+  const positions = new Float32Array(count * 3);
+  for (let i=0; i<count*3; i++) positions[i] = rand(-100,100);
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  const material = new THREE.PointsMaterial({ color: state.precipType === 'snow' ? 0xffffff : 0x0000ff, size: 1, transparent: true, opacity: 0.8 });
+  precipPoints = new THREE.Points(geometry, material);
+  scene.add(precipPoints);
+}
+
+function updatePrecipitation(dt) {
+  if (precipPoints) {
+    const positions = precipPoints.geometry.getAttribute('position');
+    for (let i=0; i<positions.count; i++) {
+      positions.setZ(i, positions.getZ(i) - dt * 10);
+      // wrap
+      if (positions.getZ(i) < -100) positions.setZ(i, rand(-100,100));
+    }
+  }
+}
+
+function buildTornado() {
+  // Create a tornado cone
+  const tornadoGeo = new THREE.ConeGeometry(20, 100, 4);
+  const tornadoMat = new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.6 });
+  tornadoObj = new THREE.Mesh(tornadoGeo, tornadoMat);
+  tornadoObj.position.set(0, 50, 0);
+  tornadoObj.rotation.x = Math.PI/2;
+  scene.add(tornadoObj);
+  // Animate rotation
+}
+
+function updateTornado(dt) {
+  if (tornadoObj) {
+    tornadoObj.rotation.z += dt * 2;
+  }
+}
+
+function buildLightning() {
+  // Create a point light that flashes
+  const light = new THREE.PointLight(0xffffff, 0, 100);
+  scene.add(light);
+  lightning = light;
+  setInterval(() => {
+    if (Math.random() < 0.01) {
+      light.intensity = rand(50, 100);
+      setTimeout(() => light.intensity = 0, 100);
+    }
+  }, 2000);
+}
+
+// ===== Weather Update =====
+function updateScene(t) {
+  // Update sun position based on time
+  const hour = t % 24;
+  sunLight.position.set(Math.cos(hour*Math.PI/12)*50, 50, Math.sin(hour*Math.PI/12)*50);
+  scene.background = new THREE.Color(`hsl(${12 + hour*5}, 70%, ${50 + Math.sin(hour*Math.PI/12)*10}%)`);
+
+  // Update clouds (move with wind)
+  clouds.forEach((c, i) => {
+    c.position.x += state.windSpeed * 0.1 * dtGlobal;
+    c.position.z += state.windSpeed * 0.05 * dtGlobal;
+  });
+
+  // Update precipitation
+  if (precipPoints) updatePrecipitation(dtGlobal);
+
+  // Update tornado
+  if (tornadoMode) updateTornado(dtGlobal);
+
+  // Update info
+  updateInfo();
+}
+
+let dtGlobal = 0.016;
+function setDT(dt) { dtGlobal = dt; }
+
+// ===== Info Display =====
+function updateInfo() {
+  infoDiv.innerHTML = `Temp: ${state.temp}°C<br>
+Wind: ${state.windSpeed} m/s<br>
+Pressure: ${state.pressure} hPa<br>
+Visibility: ${state.visibility} km<br>
+Precip: ${state.precip}%`;
+}
+
+// ===== Radar Overlay =====
+function updateRadarOverlay() {
+  const canvas = document.getElementById('radarOverlay');
+  if (!canvas) return;
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0,0,canvas.width, canvas.height);
+  if (radarMode) {
+    // Draw radial velocity
+    // For simplicity, draw circles and arrows based on state.windDir
+    const cx = canvas.width/2, cy = canvas.height/2;
+    ctx.strokeStyle = 'rgba(255,255,255,0.5)';
+    ctx.lineWidth = 1;
+    for (let i=0; i<12; i++) {
+      const angle = (i/12)*Math.PI*2;
+      const r = Math.min(cx,cy);
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(cx + Math.cos(angle)*r, cy + Math.sin(angle)*r);
+      ctx.stroke();
+    }
+    // Draw wind vector
+    ctx.fillStyle = 'red';
+    ctx.beginPath();
+    ctx.arc(cx, cy, 20, 0, Math.PI*2);
+    ctx.fill();
+    ctx.fillStyle = 'white';
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(cx + Math.cos(state.windDir)*30, cy + Math.sin(state.windDir)*30);
+    ctx.stroke();
+  }
+}
+
+// ===== Preset Selection =====
+function selectPreset(p) {
+  currentPreset = p;
+  if (presetDiv) {
+    const btns = presetDiv.querySelectorAll('button');
+    btns.forEach(b => b.style.opacity = b.textContent === p ? '1' : '0.7');
+  }
+  // Reload scene
+  initScene();
+  // Set tornado mode if p === 'Tornado'
+  if (p === 'Tornado') {
+    tornadoMode = true;
+    // rebuild tornado
+  }
+}
+
+// Call init
+init();
+</script>
+</body>
+</html>
