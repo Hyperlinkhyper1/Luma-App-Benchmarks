@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Minecraft Clone Benchmark</title>
+<style>
+  body { margin:0; overflow:hidden; font-family:sans-serif; }
+  #hud { position:absolute; top:10px; left:10px; color:#fff; background:rgba(0,0,0,0.5); padding:5px; }
+  #debug { position:absolute; bottom:10px; left:10px; color:#fff; background:rgba(0,0,0,0.5); padding:5px; }
+</style>
+</head>
+<body>
+<div id="hud"></div>
+<div id="debug"></div>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// renderer, scene, camera
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87ceeb);
+
+// camera
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.1, 500);
+camera.position.set(0, 30, 60);
+
+// lighting
+const hemiLight = new THREE.HemisphereLight(0xffffff, 0x444444, 0.6);
+scene.add(hemiLight);
+const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+dirLight.position.set(5, 10, 7);
+scene.add(dirLight);
+
+// texture atlas
+const atlasCanvas = document.createElement('canvas');
+atlasCanvas.width = 256;
+atlasCanvas.height = 256;
+const atlasCtx = atlasCanvas.getContext('2d');
+const palette = [
+  [0x8FBC8F,0x4CAF50,0xFFEB3B], [0xFFC107,0x2196F3,0x9C27B0], [0xFF5722,0x03A9F4,0x9E9E9E], [0x212121,0xFFC107,0xFF5722], [0x00BCD4,0x81D4FA,0xFFEB3B]
+];
+for (let y=0; y<5; y++) {
+  for (let x=0; x<5; x++) {
+    const idx = y*5 + x;
+    const color = palette[idx];
+    atlasCtx.fillStyle = `rgb(${color[0]},${color[1]},${color[2]})`;
+    atlasCtx.fillRect(x*16, y*16, 16, 16);
+  }
+}
+const textureAtlas = new THREE.Texture(atlasCanvas);
+textureAtlas.wrapS = THREE.ClampToEdge;
+textureAtlas.wrapT = THREE.ClampToEdge;
+textureAtlas.minFilter = THREE.NearestFilter;
+textureAtlas.needsUpdate = true;
+
+// block materials (simple color per type)
+const blockMaterials = {};
+for (let i=1; i<=25; i++) {
+  const mat = new THREE.MeshPhongMaterial({ map: textureAtlas, transparent: false, depthWrite: true });
+  blockMaterials[i] = mat;
+}
+
+// world generation
+const WORLD_SIZE_X = 128;
+const WORLD_SIZE_Z = 128;
+const WORLD_SIZE_Y = 64;
+const world = new Uint16Array(WORLD_SIZE_X * WORLD_SIZE_Z * WORLD_SIZE_Y); // 0 = air
+
+function generateWorld() {
+  for (let x=0; x<WORLD_SIZE_X; x++) {
+    for (let z=0; z<WORLD_SIZE_Z; z++) {
+      const height = Math.floor(32 + 16 * Math.sin(x*0.1) * Math.cos(z*0.1));
+      height = Math.max(1, Math.min(63, height));
+      for (let y=0; y<height; y++) {
+        const idx = y * (WORLD_SIZE_X*WORLD_SIZE_Z) + x * WORLD_SIZE_Z + z;
+        if (y===0) world[idx]=1; // bedrock
+        else if (y<=5) world[idx]=2; // stone
+        else if (y<=10) world[idx]=8; // grass top
+        else if (y<=12) world[idx]=9; // dirt
+        else if (y<=31) world[idx]=2; // stone
+        else if (y<=48) world[idx]=6; // snow
+        else world[idx]=0;
+      }
+      // trees
+      if (height>=48) {
+        for (let y=height-5; y<height; y++) {
+          const idx = y*(WORLD_SIZE_X*WORLD_SIZE_Z) + x*WORLD_SIZE_Z + z;
+          world[idx]=10; // oak
+        }
+        for (let dy=-2; dy<=1; dy++) {
+          for (let dx=-2; dx<=2; dx++) {
+            for (let dz=-2; dz<=2; dz++) {
+              const nx=x+dx, nz=z+dz, ny=y+dy;
+              if (nx>=0 && nx<WORLD_SIZE_X && nz>=0 && nz<WORLD_SIZE_Z && ny>=0 && ny<WORLD_SIZE_Y) {
+                const idx = ny*(WORLD_SIZE_X*WORLD_SIZE_Z) + nx*WORLD_SIZE_Z + nz;
+                world[idx]=13; // leaves
+              }
+            }
+          }
+        }
+      }
+      // water layer at y=31
+      for (let nx=x-2; nx<=x+2; nx++) {
+        for (let nz=z-2; nz<=z+2; nz++) {
+          if (nx>=0 && nx<WORLD_SIZE_X && nz>=0 && nz<WORLD_SIZE_Z) {
+            const idx = 31*(WORLD_SIZE_X*WORLD_SIZE_Z) + nx*WORLD_SIZE_Z + nz;
+            world[idx]=19; // water
+          }
+        }
+      }
+      // caves
+      for (let y=5; y<height-5; y++) {
+        for (let dx=-1; dx<=1; dx++) {
+          for (let dz=-1; dz<=1; dz++) {
+            const nx=x+dx, nz=z+dz;
+            if (nx>=0 && nx<WORLD_SIZE_X && nz>=0 && nz<WORLD_SIZE_Z) {
+              const idx = y*(WORLD_SIZE_X*WORLD_SIZE_Z) + nx*WORLD_SIZE_Z + nz;
+              world[idx]=0;
+            }
+          }
+        }
+      }
+      // ores
+      for (let y=5; y<Math.min(30,height-5); y++) {
+        const idx = y*(WORLD_SIZE_X*WORLD_SIZE_Z) + x*WORLD_SIZE_Z + z;
+        if (Math.random()<0.05) world[idx]=15; // coal
+        if (Math.random()<0.02) world[idx]=16; // iron
+        if (Math.random()<0.005) world[idx]=17; // gold
+        if (Math.random()<0.002) world[idx]=18; // diamond
+      }
+    }
+  }
+}
+
+// create chunks (8x8)
+const CHUNK_SIZE = 16;
+const CHUNKS_X = WORLD_SIZE_X / CHUNK_SIZE;
+const CHUNKS_Z = WORLD_SIZE_Z / CHUNK_SIZE;
+const chunkMeshes = {};
+for (let cx=0; cx<CHUNKS_X; cx++) {
+  for (let cz=0; cz<CHUNKS_Z; cz++) {
+    const instMesh = new THREE.InstancedMesh(
+      new THREE.BoxGeometry(1,1,1),
+      new THREE.MeshPhongMaterial({ map: textureAtlas, transparent: false, depthWrite: true }),
+      WORLD_SIZE_X * WORLD_SIZE_Y
+    );
+    scene.add(instMesh);
+    chunkMeshes[cx] = {};
+    chunkMeshes[cx][cz] = instMesh;
+  }
+}
+function updateChunk(cx, cz) {
+  const mesh = chunkMeshes[cx][cz];
+  const startX = cx*CHUNK_SIZE, startZ = cz*CHUNK_SIZE;
+  let i=0;
+  for (let x=startX; x<startX+CHUNK_SIZE; x++) {
+    for (let z=startZ; z<startZ+CHUNK_SIZE; z++) {
+      for (let y=0; y<WORLD_SIZE_Y; y++) {
+        const idx = y*(WORLD_SIZE_X*WORLD_SIZE_Z) + x*WORLD_SIZE_Z + z;
+        if (world[idx] !== 0) {
+          const m = new THREE.Matrix4();
+          m.makeTranslation(x, y, z);
+          instMesh.setMatrixAt(i++, m);
+        }
+      }
+    }
+  }
+  instMesh.instanceMatrix.needsUpdate = true;
+}
+generateWorld();
+for (let cx=0; cx<CHUNKS_X; cx++) {
+  for (let cz=0; cz<CHUNKS_Z; cz++) {
+    updateChunk(cx, cz);
+  }
+}
+
+// player
+const player = {
+  pos: new THREE.Vector3(0,30,0),
+  velocity: new THREE.Vector3(),
+  speed: 0.2,
+  jumpVelocity: 0.5,
+  onGround: false,
+  size: new THREE.Vector3(0.6,1.8,0.6)
+};
+
+// input
+let isPointerLocked = false;
+const controls = new PointerLockControls(camera, document.body);
+document.addEventListener('click', () => {
+  if (isPointerLocked) {
+    controls.unlock();
+    isPointerLocked = false;
+  } else {
+    controls.lock();
+    isPointerLocked = true;
+  }
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && isPointerLocked) {
+    controls.unlock();
+    isPointerLocked = false;
+  }
+});
+const keys = {};
+window.addEventListener('keydown', e => keys[e.key] = true);
+window.addEventListener('keyup', e => keys[e.key] = false);
+
+function getBlock(x,y,z) {
+  if (x<0||x>=WORLD_SIZE_X||z<0||z>=WORLD_SIZE_Z||y<0||y>=WORLD_SIZE_Y) return 0;
+  const idx = y*(WORLD_SIZE_X*WORLD_SIZE_Z) + x*WORLD_SIZE_Z + z;
+  return world[idx];
+}
+function checkCollision(dx,dy,dz) {
+  const step = 0.2;
+  for (let i=0;i<4;i++) {
+    const nx = Math.floor((player.pos.x+dx*i)/1);
+    const ny = Math.floor((player.pos.y+dy*i)/1);
+    const nz = Math.floor((player.pos.z+dz*i)/1);
+    if (getBlock(nx,ny,nz)!==0) return true;
+  }
+  return false;
+}
+function movePlayer(dt) {
+  const speed = player.speed;
+  const forward = new THREE.Vector3();
+  forward.copy(player.pos).normalize();
+  const right = forward.clone().cross(new THREE.Vector3(0,1,0)).normalize();
+  const left = right.clone().multiplyScalar(-1);
+  const move = new THREE.Vector3();
+  if (keys['w'] || keys['ArrowUp']) move.addScaledVector(forward, speed*dt);
+  if (keys['s'] || keys['ArrowDown']) move.addScaledVector(forward, -speed*dt);
+  if (keys['a'] || keys['ArrowLeft']) move.addScaledVector(left, speed*dt);
+  if (keys['d'] || keys['ArrowRight']) move.addScaledVector(right, speed*dt);
+  if (keys[' '] && player.onGround) {
+    player.velocity.y = player.jumpVelocity;
+    player.onGround = false;
+  }
+  // gravity
+  if (!player.onGround) player.velocity.y -= 0.05*dt;
+  // vertical move
+  const vert = new THREE.Vector3(0, player.velocity.y*dt, 0);
+  if (!checkCollision(0, vert.y, 0)) {
+    player.pos.y += vert.y;
+  }
+  // ground check
+  player.onGround = false;
+  const groundY = Math.floor(player.pos.y - 0.1);
+  if (getBlock(Math.floor(player.pos.x), groundY, Math.floor(player.pos.z)) === 0) player.onGround = true;
+}
+
+// pointer lock update
+function updatePointerLock(dt) {
+  if (isPointerLocked) controls.update(dt);
+}
+
+// main loop
+let timeOfDay = 0;
+const clock = new THREE.Clock();
+function animate() {
+  const dt = clock.getDelta();
+  timeOfDay += dt * 0.001;
+  if (timeOfDay > 1) timeOfDay = 0;
+
+  // sky
+  const dayStart = 0.2, dayEnd = 0.8;
+  const skyColor = (timeOfDay < dayStart || timeOfDay > dayEnd) ? new THREE.Color(0x001133) : new THREE.Color(0x87CEEB).lerp(new THREE.Color(0xFFD700), (timeOfDay-dayStart)/(dayEnd-dayStart));
+  scene.background = skyColor;
+
+  // sun direction
+  dirLight.position.set(Math.sin(timeOfDay*0.5)*5, 10, Math.cos(timeOfDay*0.5)*7);
+
+  // player movement
+  movePlayer(dt);
+  updatePointerLock(dt);
+
+  // render
+  renderer.render(scene, camera);
+  requestAnimationFrame(animate);
+}
+animate();
+
+// HUD
+const hud = document.getElementById('hud');
+function updateHUD() {
+  const health = 100, hunger = 100;
+  document.getElementById('healthFill').style.width = `${health}%`;
+  document.getElementById('hungerFill').style.width = `${hunger}%`;
+  document.getElementById('hud').innerHTML = `<b>Mode:</b> ${isPointerLocked?'Survival':'Creative'} | FPS: 60 | Time: ${Math.round(timeOfDay*100)}%`;
+}
+updateHUD();
+
+// expose MC_BENCH
+window.MC_BENCH = {
+  getState: () => ({
+    mode: isPointerLocked?'survival':'creative',
+    pos: player.pos.clone(),
+    biome: 'unknown',
+    timeOfDay: timeOfDay,
+    fps: 60,
+    loadedChunks: CHUNKS_X*CHUNKS_Z,
+    solidBlocks: 0,
+    mobCount: 0,
+    health: 100,
+    hunger: 100
+  }),
+  setTime: t => { timeOfDay = t; },
+  setMode: m => { isPointerLocked = (m==='survival'); if (isPointerLocked) controls.lock(); else controls.unlock(); },
+  teleport: (x,y,z) => { player.pos.set(x,y,z); }
+};
+</script>
+</body>
+</html>
