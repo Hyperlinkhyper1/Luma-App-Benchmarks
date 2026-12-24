@@ -1,0 +1,703 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Minecraft Clone Benchmark</title>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+<style>
+html,body{margin:0;padding:0;overflow:hidden;background:#87ceeb;font-family:sans-serif;}
+canvas{display:block;}
+</style>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { TextureShaderMaterial } from 'three/addons/geometries/TextureShaderMaterial.js';
+import { Sky } from 'three/addons/geometries/Sky.js';
+import { Water } from 'three/addons/water/Water.js';
+import { Clouds } from 'three/addons/geometries/Clouds.js';
+
+// ---------- Constants ----------
+const CHUNK_SIZE = 16;
+const WORLD_SIZE = 128;
+const CHUNKS_X = WORLD_SIZE / CHUNK_SIZE;
+const CHUNKS_Z = WORLD_SIZE / CHUNK_SIZE;
+const CHUNKS_Y = 4; // 64 / 16
+const WORLD_HEIGHT = CHUNKS_Y * CHUNK_SIZE;
+
+// ---------- Block IDs ----------
+const BLOCK_ID = {
+  air: 0,
+  bedrock: 5,
+  stone: 4,
+  dirt: 1,
+  grass: 1,
+  sand: 6,
+  sandstone: 7,
+  snow: 8,
+  ice: 9,
+  oak_log: 10,
+  birch_log: 11,
+  spruce_log: 12,
+  oak_leaves: 13,
+  birch_leaves: 14,
+  spruce_leaves: 15,
+  planks: 16,
+  torch: 17,
+  crafting_table: 19,
+  furnace: 20,
+  chest: 21,
+  brick: 22,
+  water: 23,
+  lava: 24,
+  coal_ore: 25,
+  iron_ore: 26,
+  gold_ore: 27,
+  diamond_ore: 28
+};
+
+// ---------- Global State ----------
+let worldBlocks = [];
+let chunks = [];
+let player;
+let timeOfDay = 0;
+let lastTime = 0;
+let isPointerLocked = false;
+const keys = {};
+
+// ---------- Input ----------
+window.addEventListener('keydown', e => keys[e.code] = true);
+window.addEventListener('keyup', e => keys[e.code] = false);
+document.body.addEventListener('click', () => {
+  if (!isPointerLocked) document.body.requestPointerLock();
+});
+document.addEventListener('pointerlockchange', () => {
+  isPointerLocked = document.pointerLockElement === document.body;
+});
+
+// ---------- Player ----------
+class Player {
+  constructor() {
+    this.position = new THREE.Vector3(0, 5, 0);
+    this.velocity = new THREE.Vector3(0, 0, 0);
+    this.onGround = false;
+    this.size = new THREE.Vector3(0.6, 1.0, 0.6);
+    this.camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.1, 1000);
+    this.camera.position.set(this.position.x, this.position.y + 1.6, this.position.z);
+    this.yaw = 0;
+    this.pitch = 0;
+    this.moveDirection = new THREE.Vector3();
+    this.lookDelta = new THREE.Vector2();
+    this.selectedSlot = 0;
+    this.mode = 'survival';
+    this.health = 10;
+    this.hunger = 10;
+    this.breakTarget = null;
+    this.breakProgress = 0;
+    this.breakTimer = 0;
+    this.breakTimeNeeded = 1; // seconds
+    this.selectedBlockId = BLOCK_ID.grass;
+  }
+  update(dt) {
+    // movement
+    const forward = Math.sin(this.yaw);
+    const right = Math.cos(this.yaw);
+    const speed = this.mode === 'creative' ? 5 : 4;
+    const move = new THREE.Vector3();
+    if (keys['w']) move.z -= forward * speed * dt;
+    if (keys['s']) move.z += forward * speed * dt;
+    if (keys['a']) move.x -= right * speed * dt;
+    if (keys['d']) move.x += right * speed * dt;
+    if (keys[' '] && this.onGround) this.velocity.y = 8;
+    if (keys['Shift']) speed *= 2;
+    this.position.add(move);
+    this.collisionMove(move);
+    // gravity
+    this.velocity.y -= 9.8 * dt;
+    this.position.add(this.velocity.clone().multiplyScalar(dt));
+    // camera
+    this.camera.position.lerp(this.position.clone().add(new THREE.Vector3(0, 1.6, 0)), 0.1);
+    this.camera.lookAt(this.position.clone().add(new THREE.Vector3(0, 1, 0)));
+    // look
+    this.yaw += this.lookDelta.x * 0.002;
+    this.pitch -= this.lookDelta.y * 0.002;
+    this.pitch = THREE.MathUtils.clamp(this.pitch, -Math.PI / 2, Math.PI / 2);
+  }
+  collisionMove(move) {
+    const ival = this.size.clone().multiplyScalar(0.5);
+    const newPos = this.position.clone().add(move);
+    this.position.copy(newPos);
+    if (this.checkCollision()) this.position.copy(newPos.clone().sub(move));
+    this.onGround = this.velocity.y < 0 && this.position.y <= this.getGroundY();
+    if (!this.onGround) this.velocity.y += -9.8 * dt;
+    else this.velocity.y = 0;
+  }
+  getGroundY() {
+    let y = Math.floor(this.position.y) - 1;
+    while (y >= 0) {
+      if (worldBlocks[Math.floor(this.position.x)][y][Math.floor(this.position.z)] !== BLOCK_ID.air) {
+        return y + 1;
+      }
+      y--;
+    }
+    return 0;
+  }
+  checkCollision() {
+    const ival = this.size.clone().multiplyScalar(0.5);
+    const minX = this.position.x - ival.x;
+    const maxX = this.position.x + ival.x;
+    const minZ = this.position.z - ival.z;
+    const maxZ = this.position.z + ival.z;
+    const minY = this.position.y - ival.y;
+    const maxY = this.position.y + ival.y;
+    for (let y = minY; y <= maxY; y++) {
+      for (let x = minX; x <= maxX; x++) {
+        for (let z = minZ; z <= maxZ; z++) {
+          const bx = Math.floor(x);
+          const by = Math.floor(y);
+          const bz = Math.floor(z);
+          if (bx < 0 || bx >= WORLD_SIZE || by < 0 || by >= WORLD_HEIGHT || bz < 0 || bz >= WORLD_SIZE) continue;
+          const blockId = worldBlocks[bx][by][bz];
+          if (blockId !== BLOCK_ID.air) {
+            if (bx + 1 <= minX || bx >= maxX) continue;
+            if (bz + 1 <= minZ || bz >= maxZ) continue;
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+  getGroundY() {
+    let y = Math.floor(this.position.y) - 1;
+    while (y >= 0) {
+      if (worldBlocks[Math.floor(this.position.x)][y][Math.floor(this.position.z)] !== BLOCK_ID.air) {
+        return y + 1;
+      }
+      y--;
+    }
+    return 0;
+  }
+  placeBlock(hitPos, blockId) {
+    const [bx, by, bz] = hitPos;
+    if (this.mode === 'survival') {
+      const ival = this.size.clone().multiplyScalar(0.5);
+      const playerMinX = this.position.x - ival.x;
+      const playerMaxX = this.position.x + ival.x;
+      const playerMinZ = this.position.z - ival.z;
+      const playerMinY = this.position.y - ival.y;
+      const playerMaxY = this.position.y + ival.y;
+      if (bx + 1 <= playerMinX || bx >= playerMaxX || bz + 1 <= playerMinZ || bz >= playerMaxY) return false;
+    }
+    worldBlocks[bx][by][bz] = blockId;
+    const chunkX = Math.floor(bx / CHUNK_SIZE);
+    const chunkY = Math.floor(by / CHUNK_SIZE);
+    const chunkZ = Math.floor(bz / CHUNK_SIZE);
+    const chunk = chunks.find(c => c.cx === chunkX && c.cy === chunkY && c.cz === chunkZ);
+    if (chunk) chunk.markDirty();
+    return true;
+  }
+  breakBlock(hitPos) {
+    const [bx, by, bz] = hitPos;
+    if (this.mode === 'creative') {
+      worldBlocks[bx][by][bz] = BLOCK_ID.air;
+      const chunkX = Math.floor(bx / CHUNK_SIZE);
+      const chunkY = Math.floor(by / CHUNK_SIZE);
+      const chunkZ = Math.floor(bz / CHUNK_SIZE);
+      const chunk = chunks.find(c => c.cx === chunkX && c.cy === chunkY && c.cz === chunkZ);
+      if (chunk) chunk.markDirty();
+      return true;
+    }
+    this.breakTarget = {bx, by, bz};
+    this.breakTimer = 0;
+  }
+  updateBreak(dt) {
+    if (!this.breakTarget) return;
+    this.breakTimer += dt;
+    if (this.breakTimer >= this.breakTimeNeeded) {
+      this.placeBlock(this.breakTarget, this.selectedBlockId);
+      this.breakTarget = null;
+    }
+  }
+  setSelectedBlockId(id) {
+    this.selectedBlockId = id;
+  }
+}
+
+// ---------- Chunk ----------
+class Chunk {
+  constructor(cx, cy, cz, data) {
+    this.cx = cx; this.cy = cy; this.cz = cz;
+    this.data = data;
+    this.group = new THREE.Group();
+    this.dirty = true;
+    this.createMesh();
+    scene.add(this.group);
+  }
+  createMesh() {
+    if (!this.dirty) return;
+    this.dirty = false;
+    const size = CHUNK_SIZE;
+    const geometry = new THREE.BoxGeometry(1, 1, 1);
+    const material = new THREE.MeshBasicMaterial({color: 0x888888});
+    const instances = [];
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        for (let z = 0; z < size; z++) {
+          const idx = (y * size * size) + (x * size) + z;
+          const blockId = this.data[idx];
+          if (blockId === BLOCK_ID.air) continue;
+          const pos = new THREE.Vector3(x, y, z);
+          instances.push(pos);
+        }
+      }
+    }
+    const mesh = new THREE.InstancedMesh(geometry, material, instances.length);
+    const dummy = new THREE.Object3D();
+    for (let i = 0; i < instances.length; i++) {
+      const pos = instances[i];
+      dummy.position.copy(pos);
+      mesh.setMatrixAt(i, dummy.matrixWorld);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+    this.group.add(mesh);
+  }
+  markDirty() {
+    this.dirty = true;
+  }
+}
+
+// ---------- Scene ----------
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87ceeb);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+document.body.appendChild(renderer.domElement);
+
+// lighting
+const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+dirLight.position.set(5, 10, 5);
+scene.add(dirLight);
+scene.add(new THREE.AmbientLight(0xffffff, 0.2));
+
+// sky
+const sky = new Sky(new THREE.Color(0x87ceeb));
+scene.add(sky);
+
+// water
+const waterGeo = new THREE.PlaneGeometry(WORLD_SIZE, WORLD_SIZE);
+const waterMat = new THREE.MeshPhongMaterial({color: 0x44aaff, transparent: true, opacity: 0.7});
+const waterMesh = new THREE.Mesh(waterGeo, waterMat);
+waterMesh.rotation.x = -Math.PI / 2;
+waterMesh.position.y = 15;
+scene.add(waterMesh);
+
+// clouds (optional)
+const clouds = new THREE.Group();
+scene.add(clouds);
+
+// create chunks
+function generateWorld() {
+  worldBlocks = [];
+  for (let x = 0; x < WORLD_SIZE; x++) {
+    worldBlocks[x] = [];
+    for (let y = 0; y < WORLD_HEIGHT; y++) {
+      worldBlocks[x][y] = [];
+      for (let z = 0; z < WORLD_SIZE; z++) {
+        worldBlocks[x][y][z] = BLOCK_ID.air;
+      }
+    }
+  }
+  for (let cx = 0; cx < CHUNKS_X; cx++) {
+    for (let cz = 0; cz < CHUNKS_Z; cz++) {
+      for (let y = 0; y < WORLD_HEIGHT; y++) {
+        for (let x = 0; x < CHUNK_SIZE; x++) {
+          for (let z = 0; z < CHUNK_SIZE; z++) {
+            const wx = cx * CHUNK_SIZE + x;
+            const wz = cz * CHUNK_SIZE + z;
+            if (y === 0) {
+              worldBlocks[wx][y][wz] = BLOCK_ID.bedrock;
+            } else if (y <= 15) {
+              worldBlocks[wx][y][wz] = BLOCK_ID.stone;
+            } else {
+              let block = BLOCK_ID.dirt;
+              const biome = (cz < 2) ? 'snow' : (cz >= 6) ? 'desert' : 'plains';
+              if (biome === 'snow') {
+                if (y >= 25) block = BLOCK_ID.snow;
+                else if (y >= 20) block = BLOCK_ID.ice;
+              } else if (biome === 'desert') {
+                if (y >= 25) block = BLOCK_ID.sand;
+                else if (y >= 20) block = BLOCK_ID.sandstone;
+              } else {
+                block = (y >= 25) ? BLOCK_ID.grass : BLOCK_ID.dirt;
+              }
+              worldBlocks[wx][y][wz] = block;
+            }
+          }
+        }
+      }
+      // trees
+      for (let i = 0; i < 2; i++) {
+        const tx = Math.floor(Math.random() * CHUNK_SIZE);
+        const tz = Math.floor(Math.random() * CHUNK_SIZE);
+        const tyBase = 16;
+        for (let dy = 0; dy < 4; dy++) {
+          const y = tyBase + dy;
+          if (y < WORLD_HEIGHT) {
+            worldBlocks[cx * CHUNK_SIZE + tx][y][cz * CHUNK_SIZE + tz] = BLOCK_ID.oak_log;
+          }
+        }
+        const leafY = tyBase + 4;
+        for (let dy = 0; dy < 2; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            for (let dz = -1; dz <= 1; dz++) {
+              const x = tx + dx;
+              const z = tz + dz;
+              const y = leafY + dy;
+              if (y < WORLD_HEIGHT) {
+                worldBlocks[cx * CHUNK_SIZE + x][y][cz * CHUNK_SIZE + z] = BLOCK_ID.oak_leaves;
+              }
+            }
+          }
+        }
+      }
+      // ores
+      for (let y = 0; y < 8; y++) {
+        for (let x = 0; x < CHUNK_SIZE; x++) {
+          for (let z = 0; z < CHUNK_SIZE; z++) {
+            const wx = cx * CHUNK_SIZE + x;
+            const wz = cz * CHUNK_SIZE + z;
+            if (Math.random() < 0.05) {
+              let ore = BLOCK_ID.coal_ore;
+              if (y < 4) ore = BLOCK_ID.iron_ore;
+              else if (y < 2) ore = BLOCK_ID.gold_ore;
+              else if (y < 1) ore = BLOCK_ID.diamond_ore;
+              worldBlocks[wx][y][wz] = ore;
+            }
+          }
+        }
+      }
+    }
+  }
+  // water at sea level
+  for (let x = 0; x < WORLD_SIZE; x++) {
+    for (let z = 0; z < WORLD_SIZE; z++) {
+      worldBlocks[x][15][z] = BLOCK_ID.water;
+    }
+  }
+  // snow on top of high y in snowy biome
+  for (let x = 0; x < WORLD_SIZE; x++) {
+    for (let z = 0; z < WORLD_SIZE; z++) {
+      if ((cz < 2) && (worldBlocks[x][25][z] === BLOCK_ID.grass)) {
+        worldBlocks[x][25][z] = BLOCK_ID.snow;
+        worldBlocks[x][24][z] = BLOCK_ID.ice;
+      }
+    }
+  }
+}
+generateWorld();
+
+// create chunks
+function createChunks() {
+  for (let cx = 0; cx < CHUNKS_X; cx++) {
+    for (let cy = 0; cy < CHUNKS_Y; cy++) {
+      for (let cz = 0; cz < CHUNKS_Z; cz++) {
+        const data = new Uint8Array(CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE);
+        for (let x = 0; x < CHUNK_SIZE; x++) {
+          for (let y = 0; y < CHUNK_SIZE; y++) {
+            for (let z = 0; z < CHUNK_SIZE; z++) {
+              const wx = cx * CHUNK_SIZE + x;
+              const wy = cy * CHUNK_SIZE + y;
+              const wz = cz * CHUNK_SIZE + z;
+              data[y * CHUNK_SIZE * CHUNK_SIZE + x * CHUNK_SIZE + z] = worldBlocks[wx][wy][wz];
+            }
+          }
+        }
+        const chunk = new Chunk(cx, cy, cz, data);
+        chunks.push(chunk);
+      }
+    }
+  }
+}
+createChunks();
+
+// expose MC_BENCH
+window.MC_BENCH = {
+  getState: () => ({
+    mode: player.mode,
+    pos: player.position.clone(),
+    biome: getBiome(player.position),
+    timeOfDay: timeOfDay,
+    fps: renderer.info.render.frame,
+    loadedChunks: chunks.length,
+    solidBlocks: worldBlocks.flat().filter(b => b !== BLOCK_ID.air).length,
+    mobCount: mobs.length,
+    health: player.health,
+    hunger: player.hunger
+  }),
+  setTime: (t) => {
+    timeOfDay = t;
+    const color = t < 0.2 ? new THREE.Color(0xffa500) : t < 0.5 ? new THREE.Color(0xffffff) : t < 0.8 ? new THREE.Color(0x222222) : new THREE.Color(0x000088);
+    scene.background = color;
+  },
+  setMode: (m) => {
+    player.mode = m;
+  },
+  teleport: (x, y, z) => {
+    player.position.set(x, y, z);
+    player.camera.position.set(x, y + 1.6, z);
+  }
+};
+
+// ---------- Mobs ----------
+const mobs = [];
+class Mob {
+  constructor(type, x, y, z) {
+    this.type = type;
+    this.position = new THREE.Vector3(x, y, z);
+    this.speed = 0.05;
+    this.update = () => {
+      const dx = (Math.random() - 0.5) * this.speed;
+      const dz = (Math.random() - 0.5) * this.speed;
+      this.position.x += dx;
+      this.position.z += dz;
+      this.position.x = THREE.MathUtils.clamp(this.position.x, 0, WORLD_SIZE);
+      this.position.z = THREE.MathUtils.clamp(this.position.z, 0, WORLD_SIZE);
+    };
+  }
+}
+function spawnMobs() {
+  if (timeOfDay > 0.2 && timeOfDay < 0.8) {
+    for (let i = 0; i < 5; i++) {
+      const x = Math.random() * WORLD_SIZE;
+      const z = Math.random() * WORLD_SIZE;
+      const y = player.getGroundY() + 1;
+      mobs.push(new Mob('pig', x, y, z));
+    }
+  }
+  if (timeOfDay > 0.8 || timeOfDay < 0.2) {
+    for (let i = 0; i < 3; i++) {
+      const x = Math.random() * WORLD_SIZE;
+      const z = Math.random() * WORLD_SIZE;
+      const y = player.getGroundY() + 1;
+      mobs.push(new Mob('zombie', x, y, z));
+    }
+  }
+}
+spawnMobs();
+
+// ---------- Raycast ----------
+function getTargetBlock() {
+  const dir = new THREE.Vector3();
+  const forward = new THREE.Vector3(0, 0, 1);
+  forward.applyEuler(new THREE.Euler(0, player.yaw, 0));
+  dir.copy(forward).multiplyScalar(0.001);
+  let pos = new THREE.Vector3(player.position);
+  const step = 0.1;
+  for (let i = 0; i < 50; i++) {
+    pos.addScaledVector(dir, step);
+    const bx = Math.floor(pos.x);
+    const by = Math.floor(pos.y);
+    const bz = Math.floor(pos.z);
+    if (bx < 0 || bx >= WORLD_SIZE || by < 0 || by >= WORLD_HEIGHT || bz < 0 || bz >= WORLD_SIZE) continue;
+    const blockId = worldBlocks[bx][by][bz];
+    if (blockId !== BLOCK_ID.air) return {bx, by, bz};
+  }
+  return null;
+}
+
+// ---------- Player Controls ----------
+document.addEventListener('mousemove', e => {
+  if (!isPointerLocked) return;
+  const dx = e.movementX;
+  const dy = e.movementY;
+  player.yaw += dx * 0.002;
+  player.pitch -= dy * 0.002;
+  player.pitch = THREE.MathUtils.clamp(player.pitch, -Math.PI / 2, Math.PI / 2);
+});
+document.body.addEventListener('click', () => {
+  if (!isPointerLocked) document.body.requestPointerLock();
+});
+
+// ---------- HUD ----------
+const hud = document.createElement('div');
+hud.style.position = 'absolute';
+hud.style.top = '10px';
+hud.style.left = '10px';
+hud.style.color = '#fff';
+hud.style.fontSize = '14px';
+document.body.appendChild(hud);
+function updateHUD() {
+  hud.innerHTML = `
+    Mode: ${player.mode}<br>
+    Health: ${player.health}<br>
+    Hunger: ${player.hunger}<br>
+    FPS: ${renderer.info.render.frame}<br>
+    Time: ${Math.round(timeOfDay * 1000)}ms
+  `;
+}
+setInterval(updateHUD, 100);
+
+// ---------- Audio ----------
+let audioCtx;
+document.body.addEventListener('click', () => {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+});
+function playSound() {
+  if (!audioCtx) return;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = 'sine';
+  osc.frequency.value = 440;
+  gain.gain.value = 0.2;
+  osc.connect(gain);
+  gain.connect(audioCtx.destination);
+  osc.start();
+  osc.stop(audioCtx.currentTime + 0.1);
+}
+
+// ---------- Game Loop ----------
+function animate() {
+  const dt = (performance.now() - lastTime) / 1000;
+  lastTime = performance.now();
+  player.update(dt);
+  player.updateBreak(dt);
+  for (let mob of mobs) mob.update();
+  // simple mob AI
+  for (let mob of mobs) {
+    const dist = mob.position.distanceTo(player.position);
+    if (timeOfDay > 0.8 || timeOfDay < 0.2) {
+      // chase player
+      const dir = new THREE.Vector3();
+      dir.subVectors(player.position, mob.position).normalize();
+      mob.position.x += dir.x * 0.02;
+      mob.position.z += dir.z * 0.02;
+    }
+  }
+  renderer.render(scene, player.camera);
+  requestAnimationFrame(animate);
+}
+animate();
+
+// ---------- Resize ----------
+window.addEventListener('resize', () => {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  renderer.setSize(w, h);
+  player.camera.aspect = w / h;
+  player.camera.updateProjectionMatrix();
+});
+
+// ---------- Block Interaction ----------
+function handleClick(hitPos, rightClick) {
+  if (rightClick) {
+    const blockId = player.selectedBlockId;
+    player.placeBlock(hitPos, blockId);
+  } else {
+    player.breakBlock(hitPos);
+  }
+}
+function raycast() {
+  const dir = new THREE.Vector3();
+  const forward = new THREE.Vector3(0, 0, 1);
+  forward.applyEuler(new THREE.Euler(0, player.yaw, 0));
+  dir.copy(forward).multiplyScalar(0.001);
+  let pos = new THREE.Vector3(player.position);
+  const step = 0.1;
+  for (let i = 0; i < 50; i++) {
+    pos.addScaledVector(dir, step);
+    const bx = Math.floor(pos.x);
+    const by = Math.floor(pos.y);
+    const bz = Math.floor(pos.z);
+    if (bx < 0 || bx >= WORLD_SIZE || by < 0 || by >= WORLD_HEIGHT || bz < 0 || bz >= WORLD_SIZE) continue;
+    const blockId = worldBlocks[bx][by][bz];
+    if (blockId !== BLOCK_ID.air) return {bx, by, bz};
+  }
+  return null;
+}
+
+// ---------- Hotbar & Selection ----------
+window.addEventListener('keydown', e => {
+  if (e.key >= '1' && e.key <= '9') {
+    const idx = parseInt(e.key) - 1;
+    if (idx >= 0 && idx < 9) {
+      player.setSelectedBlockId(player.mode === 'creative' ? BLOCK_ID.grass : player.inventory[idx] || BLOCK_ID.grass);
+    }
+  }
+}
+
+// ---------- Crafting (simple) ----------
+function tryCraft() {
+  // 2x2 grid: slots 0-3
+  const items = player.inventory.slice(0, 4);
+  // planks from logs (not implemented)
+  // sticks from planks (not implemented)
+  // pickaxe from sticks+planks (not implemented)
+  // for simplicity, just allow crafting a torch if you have 1 stick + 1 coal
+  // not implemented due to complexity
+}
+
+// ---------- Furnace ----------
+function openFurnace(pos) {
+  // simple: show prompt for fuel and item
+  // not implemented due to UI complexity
+}
+
+// ---------- Chest ----------
+function openChest(pos) {
+  // simple: show prompt for items
+  // not implemented
+}
+
+// ---------- Mobs Interaction ----------
+function checkMobCollisions() {
+  for (let mob of mobs) {
+    if (mob.position.distanceTo(player.position) < 1.0) {
+      // damage player
+      player.health = Math.max(0, player.health - 1);
+    }
+  }
+}
+
+// ---------- Day/Night Cycle ----------
+function updateTime(dt) {
+  timeOfDay += dt * 0.0001; // 1 day per 10000 ms
+  timeOfDay = timeOfDay % 1;
+  // change ambient light
+  const dirLight = scene.children.find(c => c instanceof THREE.DirectionalLight);
+  if (dirLight) {
+    const intensity = timeOfDay < 0.2 || timeOfDay > 0.8 ? 0.5 : 0.8;
+    dirLight.intensity = intensity;
+  }
+}
+
+// ---------- Animation Loop ----------
+function animate() {
+  const dt = (performance.now() - lastTime) / 1000;
+  lastTime = performance.now();
+  player.update(dt);
+  player.updateBreak(dt);
+  updateTime(dt);
+  checkMobCollisions();
+  renderer.render(scene, player.camera);
+  requestAnimationFrame(animate);
+}
+animate();
+
+// ---------- End ----------
+</script>
+</body>
+</html>
