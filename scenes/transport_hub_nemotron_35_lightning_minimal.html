@@ -1,0 +1,3070 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>Transport Hub Benchmark</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { overflow: hidden; background: #0a0a0f; }
+  #canvas { width: 100vw; height: 100vh; display: block; }
+  #ui { position: fixed; top: 20px; left: 20px; color: #fff; font-family: sans-serif; z-index: 100; }
+  #ui h1 { font-size: 1.2rem; margin-bottom: 10px; }
+  #stats { margin-top: 10px; font-size: 0.8rem; }
+  #controls { position: fixed; bottom: 20px; left: 20px; z-index: 100; }
+  .btn { padding: 8px 16px; margin: 4px; background: #1a1a2e; color: #fff; border: 1px solid #0f0f23; cursor: pointer; font-size: 0.7rem; }
+  .btn:hover { background: #0f0f23; }
+  #volume { position: fixed; bottom: 20px; right: 20px; z-index: 100; }
+  #volume input { width: 100px; }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="ui">
+  <h1>Transport Hub Benchmark</h1>
+  <div id="stats">Loading...</div>
+  <button class="btn" onclick="setSpeed(1)">1×</button>
+  <button class="btn" onclick="setSpeed(4)">4×</button>
+  <button class="btn" onclick="setSpeed(16)">16×</button>
+  <button class="btn" onclick="pause()">Pause</button>
+</div>
+<div id="controls">
+  <button class="btn" onclick="view('overview')">OVERVIEW</button>
+  <button class="btn" onclick="view('cruise')">CRUISE PORT</button>
+  <button class="btn" onclick="view('container')">CONTAINER TERM.</button>
+  <button class="btn" onclick="view('station')">STATION HALL</button>
+  <button class="btn" onclick="view('upper')">UPPER PLATFORMS</button>
+  <button class="btn" onclick="view('lower')">LOWER PLATFORMS</button>
+  <button class="btn" onclick="view('metro')">METRO</button>
+  <button class="btn" onclick="view('airport')">AIRPORT</button>
+  <button class="btn" onclick="view('runway')">RUNWAY</button>
+  <button class="btn" onclick="view('city')">CITY</button>
+  <button class="btn" onclick="view('tram')">TRAM</button>
+</div>
+<div id="volume">
+  <div>Volume: <span id="volDisplay">0.7</span></div>
+  <input type="range" id="volumeSlider" min="0" max="1" step="0.1" value="0.7">
+</div>
+</body>
+</html>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+
+// === SCENE SETUP ===
+const canvas = document.getElementById('canvas');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+const scene = new THREE.Scene();
+
+// Camera
+const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 20000);
+camera.position.set(0, 200, 500);
+
+// Controls
+const orbitControls = new OrbitControls(camera, renderer.domElement);
+orbitControls.enableDamping = true;
+orbitControls.dampingFactor = 0.05;
+orbitControls.maxPolarAngle = Math.PI / 2.1;
+orbitControls.minDistance = 100;
+orbitControls.maxDistance = 3000;
+
+// Pointer lock for walk mode
+const pointerLockControls = new PointerLockControls(camera, renderer.domElement);
+const walkMode = { enabled: false };
+
+// Resize handling
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// === LIGHTING ===
+const ambient = new THREE.AmbientLight(0x2a2a4a, 0.6);
+scene.add(ambient);
+
+const sunLight = new THREE.DirectionalLight(0xffe0a0, 1.2);
+sunLight.position.set(500, 500, 500);
+sunLight.castShadow = true;
+sunLight.shadow.mapSize.width = 2048;
+sunLight.shadow.mapSize.height = 2048;
+sunLight.shadow.bias = -0.0001;
+scene.add(sunLight);
+
+const fillLight = new THREE.DirectionalLight(0x88aaff, 0.4);
+fillLight.position.set(-500, 200, -500);
+scene.add(fillLight);
+
+// === GROUND PLANE ===
+const groundGeo = new THREE.PlaneGeometry(20000, 20000);
+const groundMat = new THREE.MeshLambertMaterial({ color: 0x1a1a2a });
+const ground = new THREE.Mesh(groundGeo, groundMat);
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+// Grid helper (large)
+const grid = new THREE.GridHelper(5000, 40, 0x444466, 0x222244);
+scene.add(grid);
+
+// === TIME & CLOCK ===
+let clock = { time: 0, speed: 1, paused: false };
+let dayNight = { phase: 0.5, speed: 0.1, paused: false }; // 0=night, 0.5=noon, 1=night again
+
+// One full day/night cycle per 10 minutes real time, but independent of traffic clock
+const dayNightSpeed = dayNight.speed;
+
+// Ship, train, plane, metro, tram data structures
+let hubData = {
+  ships: [],
+  aircraft: [],
+  trains: [],
+  metros: [],
+  trams: [],
+  buses: [],
+  cars: [],
+  people: 0,
+  drawCalls: 0,
+  triangles: 0
+};
+
+// === PROCEDURAL SHIP GENERATORS ===
+
+// Ship hull generator - creates distinctive ship profiles
+function createShipHull(length, width, options = {}) {
+  const hullSections = Math.max(8, Math.floor(length / 15));
+  const sectionLength = length / hullSections;
+  const geometry = new THREE.Group();
+  
+  // Hull bottom sections
+  for (let i = 0; i < hullSections; i++) {
+    const progress = i / hullSections;
+    const y = -width / 2 + width * (progress * 0.3); // Decks get higher forward
+    const z = -progress * length;
+    
+    // Hull width varies - wider in middle, narrower at ends
+    let sectionWidth;
+    if (progress < 0.2) sectionWidth = width * (0.5 + progress * 1.5); // Nose
+    else if (progress > 0.8) sectionWidth = width * (0.5 + (1-progress) * 1.5); // Stern
+    else sectionWidth = width; // Midship
+    
+    const sections = Math.max(2, Math.floor(sectionLength / 8));
+    for (let s = 0; s < sections; s++) {
+      const t = s / sections;
+      const w = sectionWidth * (0.8 + t * 0.4);
+      const h = width * 0.15;
+      const geom = new THREE.BoxGeometry(w, h, sectionLength / sections);
+      const mat = new THREE.MeshLambertMaterial({ 
+        color: options.hullColor || 0x2a5a8a,
+        shininess: 30
+      });
+      const mesh = new THREE.Mesh(geom, mat);
+      mesh.position.set(0, y + h/2 + s * h * 0.6, z + (sectionLength/sections)/2);
+      mesh.castShadow = true;
+      mesh.userData = { type: 'hull' };
+      hull.add(mesh);
+    }
+  }
+  
+  return geometry;
+}
+
+// Cruise ship generator with distinctive features
+function createCruiseShip(opts) {
+  const { name, length, width, livery } = opts;
+  const ship = new THREE.Group();
+  ship.name = name;
+  ship.length = length;
+  ship.width = width;
+  
+  // Hull
+  const hull = createShipHull(length, width, { hullColor: livery.hullColor || 0x2a5a8a });
+  hull.position.y = 2; // Waterline
+  ship.add(hull);
+  
+  // Superstructure - varies by ship type
+  const superHeight = width * 0.4;
+  const superWidth = length * 0.15;
+  
+  // Main superstructure deck
+  const superGeo = new THREE.BoxGeometry(superWidth, superHeight, length * 0.25);
+  const superMat = new THREE.MeshLambertMaterial({ color: livery.superColor || 0x8b4513 });
+  const superStructure = new THREE.Mesh(superGeo, superMat);
+  superStructure.position.y = 4.5;
+  superStructure.castShadow = true;
+  ship.add(superStructure);
+  
+  // Funnel - distinctive per ship
+  const funnelHeight = length * 0.08;
+  const funnelWidth = width * 0.06;
+  const funnelGeo = new THREE.ConeGeometry(funnelWidth, funnelHeight, 8, 8);
+  const funnelMat = new THREE.MeshLambertMaterial({ color: livery.funnelColor || 0xcd5c5c });
+  const funnel = new THREE.Mesh(funnelGeo, funnelMat);
+  funnel.position.y = 6 + funnelHeight/2;
+  // Position funnel based on ship type
+  if (name === 'Icon of the Seas') {
+    funnel.position.x = -length * 0.15; // Forward position for Icon
+  } else if (name === 'Celebrity Edge') {
+    funnel.position.x = length * 0.1; // Aft position, starboard side
+    funnel.rotation.z = Math.PI / 8; // Tilted
+  } else if (name === 'Rotterdam') {
+    funnel.position.x = -length * 0.05; // Center
+    funnel.scale.set(1, 1.2, 1); // Elongated
+  } else {
+    funnel.position.x = 0; // Default center
+  }
+  funnel.castShadow = true;
+  ship.add(funnel);
+  
+  // Bridge wings
+  const bridgeWidth = width * 0.12;
+  const bridgeLength = length * 0.08;
+  const bridgeGeo = new THREE.BoxGeometry(bridgeWidth, superHeight * 0.6, bridgeLength);
+  const bridgeMat = new THREE.MeshLambertMaterial({ color: 0x5d4037 });
+  
+  // Port bridge
+  const portBridge = new THREE.Mesh(bridgeGeo, bridgeMat);
+  portBridge.position.set(-length * 0.05, 5, -length * 0.15);
+  ship.add(portBridge);
+  
+  // Starboard bridge
+  const stbdBridge = new THREE.Mesh(bridgeGeo, bridgeMat);
+  stbdBridge.position.set(length * 0.05, 5, -length * 0.15);
+  ship.add(stbdBridge);
+  
+  // Decks with balcony rows
+  const deckCount = Math.max(4, Math.floor(length / 30));
+  for (let d = 0; d < deckCount; d++) {
+    const dProgress = d / deckCount;
+    const deckY = 2.5 + d * 3.5;
+    const deckWidth = length * 0.1;
+    const deckGeo = new THREE.BoxGeometry(deckWidth, 0.8, length / deckCount);
+    const deckMat = new THREE.MeshLambertMaterial({ 
+      color: livery.deckColor || 0xffe0bd,
+      transparent: true,
+      opacity: 0.9
+    });
+    const deck = new THREE.Mesh(deckGeo, deckMat);
+    deck.position.y = deckY;
+    deck.position.z = -dProgress * length + length / (deckCount * 2);
+    deck.castShadow = true;
+    ship.add(deck);
+    
+    // Balconies - simplified as railings
+    const balconyCount = Math.max(4, Math.floor(deckWidth / 3));
+    for (let b = 0; b < balconyCount; b++) {
+      const bProgress = b / balconyCount;
+      const bx = -deckWidth/2 + bProgress * deckWidth;
+      const balGeo = new THREE.BoxGeometry(2.5, 1.2, 0.3);
+      const balMat = new THREE.MeshLambertMaterial({ color: 0x8b4513 });
+      const balcony = new THREE.Mesh(balGeo, balMat);
+      balcony.position.set(bx, deckY + 0.6, -length * dProgress + length / (deckCount * 2));
+      balcony.castShadow = true;
+      ship.add(balcony);
+    }
+  }
+  
+  // Masts
+  const mast1 = createMast(length * 0.12, width * 0.03);
+  mast1.position.set(-length * 0.1, 6, -length * 0.3);
+  ship.add(mast1);
+  
+  const mast2 = createMast(length * 0.1, width * 0.025);
+  mast2.position.set(0, 6.5, -length * 0.15);
+  ship.add(mast2);
+  
+  // Lifeboats
+  const lifeboatCount = 6;
+  for (let i = 0; i < lifeboatCount; i++) {
+    const progress = i / lifeboatCount;
+    const lifeb = new THREE.Group();
+    
+    const lbGeo = new THREE.BoxGeometry(length * 0.08, width * 0.015, width * 0.04);
+    const lbMat = new THREE.MeshLambertMaterial({ color: livery.lifeBoatColor || 0xff6600 });
+    const hull = new THREE.Mesh(lbGeo, lbMat);
+    lifeb.add(hull);
+    
+    const mastLB = new THREE.Mesh(
+      new THREE.CylinderGeometry(width * 0.008, width * 0.008, length * 0.03, 8),
+      new THREE.MeshLambertMaterial({ color: 0xffffff })
+    );
+    mastLB.position.y = length * 0.04;
+    lifeb.add(mastLB);
+    
+    lifeb.position.x = -length * 0.4 + progress * length * 0.8;
+    lifeb.position.y = 3;
+    lifeb.position.z = -length * 0.1;
+    lifeb.castShadow = true;
+    ship.add(lifeb);
+  }
+  
+  // Pools (on newer ships like Icon of the Seas)
+  if (livery.hasAquaDome) {
+    const poolGeo = new THREE.BoxGeometry(length * 0.15, 1, width * 0.06);
+    const poolMat = new THREE.MeshLambertMaterial({ color: 0x00aaff });
+    const pool = new THREE.Mesh(poolGeo, poolMat);
+    pool.position.y = 7;
+    pool.position.x = -length * 0.2;
+    pool.position.z = -length * 0.6;
+    ship.add(pool);
+  }
+  
+  // AquaDome for Icon of the Seas
+  if (name === 'Icon of the Seas') {
+    constAdome = new THREE.Group();
+    constAdome.position.set(-length * 0.05, 8.5, -length * 0.35);
+    constAdome.scale.set(1, 0.6, 0.8);
+    
+    const domeGeo = new THREE.SphereGeometry(length * 0.04, 16, 16, 0, Math.PI * 2, 0, Math.PI / 2);
+    const domeMat = new THREE.MeshLambertMaterial({ color: 0x70c0f0, transparent: true, opacity: 0.9 });
+    const dome = new THREE.Mesh(domeGeo, domeMat);
+   Adome.add(dome);
+    
+    // Top structure
+    const topGeo = new THREE.BoxGeometry(length * 0.06, 1.5, length * 0.1);
+    const topMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    const top = new THREE.Mesh(topGeo, topMat);
+    top.position.y = 2;
+   Adome.add(top);
+    
+    ship.add(Adome);
+  }
+  
+  // Magic Carpet for Celebrity Edge
+  if (name === 'Celebrity Edge') {
+    const magicCarpet = new THREE.Group();
+    const carpetGeo = new THREE.BoxGeometry(length * 0.12, 0.5, width * 0.08);
+    const carpetMat = new THREE.MeshLambertMaterial({ color: 0xffa500 });
+    const carpet = new THREE.Mesh(carpetGeo, carpetMat);
+    carpet.position.y = 3.5;
+    carpet.position.x = length * 0.12;
+    magicCarpet.add(carpet);
+    
+    // Moving appearance indication
+    const stripes = [];
+    for (let s = 0; s < 4; s++) {
+      const stripeGeo = new THREE.BoxGeometry(length * 0.1, 0.05, width * 0.02);
+      const stripeMat = new THREE.MeshLambertMaterial({ color: s % 2 === 0 ? 0xffa500 : 0xffd700 });
+      const stripe = new THREE.Mesh(stripeGeo, stripeMat);
+      stripe.position.y = 0.05 * (s + 1);
+      stripe.position.x = -length * 0.05;
+      magicCarpet.add(stripe);
+    }
+    ship.add(magicCarpet);
+  }
+  
+  // Ship-specific features
+  if (name === 'MSC Preziosa') {
+    // Forward funnel tilt, specific bow shape
+    funnel.rotation.z = -Math.PI / 16;
+    // Add anchor handling equipment forward
+    const anchor = new THREE.Group();
+    const anchorGeo = new THREE.BoxGeometry(width * 0.1, 2, width * 0.1);
+    const anchorMat = new THREE.MeshLambertMaterial({ color: 0x5d4037 });
+    const anchorMesh = new THREE.Mesh(anchorGeo, anchorMat);
+    anchorMesh.position.y = 1;
+    anchor.position.set(-length * 0.15, 1, 0);
+    anchor.add(anchorMesh);
+    ship.add(anchor);
+  }
+  
+  if (name === 'MSC Grandiosa') {
+    // Slightly different funnel, more pronounced steps
+    funnel.scale.set(1, 1.1, 1);
+  }
+  
+  if (name === 'MSC Irina' || name === 'MSC Gülsün' || name === 'MSC Oscar' || name === 'MSC Daniela') {
+    // Container ships - different generator below
+  }
+  
+  return ship;
+}
+
+// Container ship generator
+function createContainerShip(opts) {
+  const { name, length, width } = opts;
+  const ship = new THREE.Group();
+  ship.name = name;
+  ship.length = length;
+  ship.width = width;
+  
+  // Hull
+  const hull = createShipHull(length, width, { 
+    hullColor: 0x1a3a5c,
+    superColor: 0x2c5f8a,
+    deckColor: 0xffe0bd,
+    hasAquaDome: false
+  });
+  hull.position.y = 2;
+  ship.add(hull);
+  
+  // Container stacks - the key identifying feature
+  const stackAreas = [
+    { xOffset: -length * 0.3, width: length * 0.2, height: width * 0.4 },
+    { xOffset: 0, width: length * 0.3, height: width * 0.5 },
+    { xOffset: length * 0.3, width: length * 0.2, height: width * 0.35 }
+  ];
+  
+  for (const area of stackAreas) {
+    const stackCountX = Math.max(4, Math.floor(area.width / 8));
+    const stackCountZ = Math.max(3, Math.floor(area.height / 6));
+    
+    for (let sx = 0; sx < stackCountX; sx++) {
+      for (let sz = 0; sz < stackCountZ; sz++) {
+        const containerSize = Math.random() > 0.5 ? 40 : 20; // 40ft or 20ft
+        const containerHeight = containerSize === 40 ? 8 : 4;
+        const containerWidth = containerSize === 40 ? 8 : 4;
+        const containerDepth = containerSize === 40 ? 8 : 4;
+        
+        const Geo = new THREE.BoxGeometry(containerWidth, containerHeight, containerDepth);
+        const Mat = new THREE.MeshLambertMaterial({ 
+          color: [0xff0000, 0x00ff00, 0x0000ff, 0xffff00, 0xff00ff, 0x00ffff][Math.floor(Math.random() * 6)]
+        });
+        const container = new THREE.Mesh(Geo, Mat);
+        
+        const x = area.xOffset + (sx / (stackCountX - 1) - 0.5) * area.width * 0.8;
+        const z = -sz * 4 - 2; // Stack vertically
+        const y = 3 + sz * containerHeight / 2;
+        
+        container.position.set(x, y, z);
+        container.castShadow = true;
+        ship.add(container);
+      }
+    }
+  }
+  
+  // Deckhouse
+  const deckhouseWidth = width * 0.25;
+  const deckhouseHeight = length * 0.08;
+  const deckhouseDepth = width * 0.15;
+  const dhGeo = new THREE.BoxGeometry(deckhouseWidth, deckhouseHeight, deckhouseDepth);
+  const dhMat = new THREE.MeshLambertMaterial({ color: 0x8b4513 });
+  const deckhouse = new THREE.Mesh(dhGeo, dhMat);
+  deckhouse.position.y = deckhouseHeight / 2 + 2;
+  deckhouse.position.x = -length * 0.1;
+  deckhouse.position.z = 0;
+  ship.add(deckhouse);
+  
+  // Funnel
+  const funnelHeight = length * 0.1;
+  const funnelBase = width * 0.08;
+  const funnelGeo = new THREE.ConeGeometry(funnelBase, funnelHeight, 8, 8);
+  const funnelMat = new THREE.MeshLambertMaterial({ color: 0xcd5c5c });
+  const funnel = new THREE.Mesh(funnelGeo, funnelMat);
+  funnel.position.y = funnelHeight + deckhouseHeight / 2 + 2;
+  funnel.position.x = -length * 0.1;
+  ship.add(funnel);
+  
+  // Lashing bridges
+  const lashingCount = 8;
+  for (let i = 0; i < lashingCount; i++) {
+    const lp = (i / lashingCount) * length;
+    const lashingGeo = new THREE.BoxGeometry(width * 0.03, 1, length * 0.02);
+    const lashingMat = new THREE.MeshLambertMaterial({ color: 0x5d4037 });
+    const lashing = new THREE.Mesh(lashingGeo, lashingMat);
+    lashing.position.set(0, 2.5, -lp);
+    lashing.rotation.z = Math.PI / 4;
+    ship.add(lashing);
+  }
+  
+  // MSC name on hull - simple lettering via color variation
+  // In real implementation would be texture, but we're procedural
+  // Add name stripe
+  const nameStripe = new THREE.Group();
+  const stripeGeo = new THREE.BoxGeometry(length * 0.3, 1, width);
+  const stripeMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+  const stripe = new THREE.Mesh(stripeGeo, stripeMat);
+  stripe.position.y = 1.5;
+  nameStripe.add(stripe);
+  ship.add(nameStripe);
+  
+  return ship;
+}
+
+// Mast creator
+function createMast(height, radius) {
+  const geometry = new THREE.CylinderGeometry(radius, radius, height, 8);
+  const material = new THREE.MeshLambertMaterial({ color: 0x5d4037 });
+  return new THREE.Mesh(geometry, material);
+}
+
+// === CITY DISTRICT GENERATOR ===
+
+// City block generator
+function createCityBlock(districtType, baseX, baseZ, size) {
+  const halfSize = size / 2;
+  const block = new THREE.Group();
+  
+  // Street grid
+  const streetWidth = 20;
+  const buildingHeightBase = 15;
+  
+  for (let x = -halfSize; x < halfSize; x += streetWidth + 30) {
+    for (let z = -halfSize; z < halfSize; z += streetWidth + 30) {
+      const bx = baseX + x;
+      const bz = baseZ + z;
+      
+      // Skip central area for larger buildings in business district
+      if (districtType === 'business' && Math.random() > 0.6) {
+        const buildingSize = Math.random() * 20 + 30;
+        const h = (Math.random() * 40 + 20) * (districtType === 'business' ? 1.5 : 1);
+        
+        const geo = new THREE.BoxGeometry(buildingSize, h, buildingSize);
+        const mat = new THREE.MeshLambertMaterial({ 
+          color: new THREE.Color(0.7 + Math.random() * 0.3, 0.7 + Math.random() * 0.3, 0.9 + Math.random() * 0.1)
+        });
+        const building = new THREE.Mesh(geo, mat);
+        building.position.set(bx + buildingSize/2, h/2, bz + buildingSize/2);
+        building.castShadow = true;
+        building.receiveShadow = true;
+        building.userData = { district: districtType };
+        block.add(building);
+        hubData.triangles += 2;
+      }
+      
+      // Regular building
+      const buildingWidth = Math.random() * 20 + 15;
+      const buildingDepth = Math.random() * 20 + 15;
+      const height = (Math.random() * 25 + 10) * (districtType === 'business' ? 1.3 : 1);
+      
+      const geo = new THREE.BoxGeometry(buildingWidth, height, buildingDepth);
+      // Create varied facade with window reveals
+      const mat = new THREE.MeshLambertMaterial({ 
+        color: new THREE.Color(0.6 + Math.random() * 0.3, 0.6 + Math.random() * 0.3, 0.8 + Math.random() * 0.1)
+      });
+      const building = new THREE.Mesh(geo, mat);
+      building.position.set(bx + buildingWidth/2, height/2, bz + buildingDepth/2);
+      building.castShadow = true;
+      building.receiveShadow = true;
+      building.userData = { district: districtType, hasWindows: true };
+      block.add(building);
+      hubData.triangles += 2;
+    }
+  }
+  
+  // Add some landmarks
+  if (districtType === 'oldTown') {
+    // Old town hall
+    const landmark = new THREE.Group();
+    const ltGeo = new THREE.BoxGeometry(30, 40, 30);
+    const ltMat = new THREE.MeshLambertMaterial({ color: 0xbc8f8f });
+    const landmarkBase = new THREE.Mesh(ltGeo, ltMat);
+    landmarkBase.position.y = 20;
+    landmark.add(landmarkBase);
+    
+    // Tower
+    const towerGeo = new THREE.CylinderGeometry(8, 8, 50, 16);
+    const towerMat = new THREE.MeshLambertMaterial({ color: 0x5d4037 });
+    const tower = new THREE.Mesh(towerGeo, towerMat);
+    tower.position.y = 25;
+    landmark.add(tower);
+    
+    landmark.position.set(baseX, 0, baseZ - halfSize - 50);
+    block.add(landmark);
+  }
+  
+  if (districtType === 'harbourQuarter') {
+    // Converted warehouse
+    const warehouse = new THREE.Group();
+    const wGeo = new THREE.BoxGeometry(40, 25, 30);
+    const wMat = new THREE.MeshLambertMaterial({ color: 0x8b7355 });
+    const warehouseBody = new THREE.Mesh(wGeo, wMat);
+    warehouseBody.position.y = 12.5;
+    warehouse.add(warehouseBody);
+    
+    // Window rows
+    for (let w = 0; w < 6; w++) {
+      for (let h = 0; h < 4; h++) {
+        const wwGeo = new THREE.BoxGeometry(2, 3, 1);
+        const wwMat = new THREE.MeshLambertMaterial({ color: 0xf0e68c });
+        const window = new THREE.Mesh(wwGeo, wwMat);
+        window.position.set(0, 12.5 - h * 4, -15 + w * 5);
+        warehouse.add(window);
+      }
+    }
+    
+    warehouse.position.set(baseX + 100, 0, baseZ + halfSize + 30);
+    block.add(warehouse);
+  }
+  
+  if (districtType === 'residential') {
+    // Housing with courtyards
+    for (let courtyard = 0; courtyard < 2; courtyard++) {
+      const courtyardSize = 25;
+      const courtyardX = courtyard % 2 === 0 ? -courtyardSize / 2 : courtyardSize / 2 + 10;
+      
+      for (let x = -halfSize; x < halfSize; x += courtyardSize + 40) {
+        for (let z = -halfSize; z < halfSize; z += courtyardSize + 40) {
+          const bx = baseX + x + courtyardX;
+          const bz = baseZ + z;
+          
+          // Building ring around courtyard
+          const buildingH = Math.random() * 20 + 15;
+          const innerX = bx + courtyardSize / 2;
+          const innerZ = bz + courtyardSize / 2;
+          
+          // Outer wall
+          const outerGeo = new THREE.BoxGeometry(courtyardSize + 20, buildingH, courtyardSize + 20);
+          const outerMat = new THREE.MeshLambertMaterial({ color: 0xa0522d });
+          const outerWall = new THREE.Mesh(outerGeo, outerMat);
+          outerWall.position.set(bx + courtyardSize / 2 + 10, buildingH / 2, bz + courtyardSize / 2);
+          block.add(outerWall);
+          
+          // Inner courtyard empty space (just don't add geometry there)
+        }
+      }
+    }
+  }
+  
+  return block;
+}
+
+// === PORT AREA ===
+
+// Port basin
+function createPortBasin() {
+  const basin = new THREE.Group();
+  
+  // Water
+  const waterGeo = new THREE.CircleGeometry(1500, 64);
+  const waterMat = new THREE.MeshPhongMaterial({ 
+    color: 0x001a3a,
+    transparent: true,
+    opacity: 0.9,
+    depthWrite: false
+  });
+  const water = new THREE.Mesh(waterGeo, waterMat);
+  water.rotation.x = -Math.PI / 2;
+  water.position.y = 1;
+  basin.add(water);
+  
+  // Shore plane
+  const shoreGeo = new THREE.PlaneGeometry(3000, 500);
+  const shoreMat = new THREE.MeshLambertMaterial({ color: 0x8b6e45 });
+  const shore = new THREE.Mesh(shoreGeo, shoreMat);
+  shore.rotation.x = -Math.PI / 2;
+  shore.position.y = 1;
+  shore.position.z = -1200;
+  basin.add(shore);
+  
+  // Breakwater with lights
+  const breakwaterLen = 800;
+  const breakwaterThick = 40;
+  const bwGeo = new THREE.BoxGeometry(breakwaterLen, breakwaterThick, 200);
+  const bwMat = new THREE.MeshLambertMaterial({ color: 0x2c3e50 });
+  const breakwater = new THREE.Mesh(bwGeo, bwMat);
+  breakwater.rotation.x = -Math.PI / 2;
+  breakwater.position.y = 10;
+  breakwater.position.z = -1500;
+  breakwater.castShadow = true;
+  basin.add(breakwater);
+  
+  // Breakwater lights (repeating)
+  for (let i = 0; i < 20; i++) {
+    const lightGeo = new THREE.SphereGeometry(2, 8, 8);
+    const lightMat = new THREE.MeshLambertMaterial({ color: 0xffff00 });
+    const light = new THREE.Mesh(lightGeo, lightMat);
+    light.position.y = 15;
+    light.position.z = -1500 - 10 + (i / 19) * 50;
+    light.position.x = -breakwaterLen / 2 + i * (breakwaterLen / 19);
+    basin.add(light);
+  }
+  
+  // Buoys
+  for (let i = 0; i < 10; i++) {
+    const buoy = new THREE.Group();
+    const buoySphereGeo = new THREE.SphereGeometry(8, 16, 16);
+    const buoySphereMat = new THREE.MeshLambertMaterial({ color: 0xff0000, transparent: true, opacity: 0.8 });
+    const sphere = new THREE.Mesh(buoySphereGeo, buoySphereMat);
+    buoy.add(sphere);
+    
+    const chainGeo = new THREE.CylinderGeometry(1, 1, 20, 8);
+    const chainMat = new THREE.MeshLambertMaterial({ color: 0x6b8e23 });
+    const chain = new THREE.Mesh(chainGeo, chainMat);
+    chain.position.y = -8;
+    buoy.add(chain);
+    
+    const weightGeo = new THREE.SphereGeometry(3, 8, 8);
+    const weightMat = new THREE.MeshLambertMaterial({ color: 0x228b22 });
+    const weight = new THREE.Mesh(weightGeo, weightMat);
+    weight.position.y = -25;
+    buoy.add(weight);
+    
+    buoy.position.x = -1500 + (i / 9) * 300;
+    buoy.position.z = -1600;
+    buoy.castShadow = true;
+    basin.add(buoy);
+  }
+  
+  return basin;
+}
+
+// Cruise terminal with gangways
+function createCruiseTerminal() {
+  const terminal = new THREE.Group();
+  
+  // Terminal building - long and low
+  const termWidth = 200;
+  const termLength = 300;
+  const termHeight = 30;
+  const tGeo = new THREE.BoxGeometry(termWidth, termHeight, termLength);
+  const tMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+  const termBody = new THREE.Mesh(tGeo, tMat);
+  termBody.position.y = termHeight / 2;
+  terminal.add(termBody);
+  
+  // Glass roof structure
+  const roofWidth = termWidth;
+  const roofLength = termLength;
+  const roofHeight = 5;
+  const rGeo = new THREE.BoxGeometry(roofWidth, roofHeight, roofLength);
+  const rMat = new THREE.MeshLambertMaterial({ color: 0xf0f0f0, transparent: true, opacity: 0.6 });
+  const roof = new THREE.Mesh(rGeo, rMat);
+  roof.position.y = termHeight + roofHeight / 2;
+  terminal.add(roof);
+  
+  // Piers
+  const pierCount = 4;
+  for (let i = 0; i < pierCount; i++) {
+    const pier = new THREE.Group();
+    
+    const pierHeadGeo = new THREE.BoxGeometry(30, 5, 150);
+    const pierHeadMat = new THREE.MeshLambertMaterial({ color: 0x6b8e23 });
+    const pierHead = new THREE.Mesh(pierHeadGeo, pierHeadMat);
+    pierHead.position.y = 2.5;
+    pier.add(pierHead);
+    
+    // Gangway
+    const gangwayGeo = new THREE.BoxGeometry(8, 2, 120);
+    const gangwayMat = new THREE.MeshLambertMaterial({ color: 0xdeb887 });
+    const gangway = new THREE.Mesh(gangwayGeo, gangwayMat);
+    gangway.position.y = 1;
+    gangway.position.z = -60;
+    pier.add(gangway);
+    
+    // Coach buses waiting
+    const busCount = 3;
+    for (let b = 0; b < busCount; b++) {
+      const busGeo = new THREE.BoxGeometry(8, 3, 3);
+      const busMat = new THREE.MeshLambertMaterial({ color: 0x1a5a7a });
+      const bus = new THREE.Mesh(busGeo, busMat);
+      bus.position.y = 1.5;
+      bus.position.x = (b - 1) * 10;
+      pier.add(bus);
+    }
+    
+    // Taxis
+    for (let t = 0; t < 2; t++) {
+      const taxi = new THREE.Group();
+      const taxiGeo = new THREE.BoxGeometry(3, 1.5, 5);
+      const taxiMat = new THREE.MeshLambertMaterial({ color: 0xf08080 });
+      const taxiBody = new THREE.Mesh(taxiGeo, taxiMat);
+      taxi.add(taxiBody);
+      
+      const taxiRoofGeo = new THREE.BoxGeometry(3, 1.2, 3);
+      const taxiRoofMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+      const taxiRoof = new THREE.Mesh(taxiRoofGeo, taxiRoofMat);
+      taxiRoof.position.y = 1.8;
+      taxi.add(taxiRoof);
+      
+      taxi.position.x = (t - 0.5) * 12;
+      taxi.position.y = 0.75;
+      pier.add(taxi);
+    }
+    
+    pier.position.x = -pierCount / 2 * 180 + i * 180;
+    pier.position.z = -800;
+    terminal.add(pier);
+  }
+  
+  // Ship cranes
+  for (let i = 0; i < 3; i++) {
+    const crane = new THREE.Group();
+    
+    const baseGeo = new THREE.BoxGeometry(30, 5, 30);
+    const baseMat = new THREE.MeshLambertMaterial({ color: 0x2c3e50 });
+    const base = new THREE.Mesh(baseGeo, baseMat);
+    base.position.y = 2.5;
+    crane.add(base);
+    
+    // Crane mast
+    const mastGeo = new THREE.CylinderGeometry(3, 3, 40, 8);
+    const mastMat = new THREE.MeshLambertMaterial({ color: 0x2c3e50 });
+    const mast = new THREE.Mesh(mastGeo, mastMat);
+    mast.position.y = 22.5;
+    crane.add(mast);
+    
+    // Jib
+    const jibGeo = new THREE.BoxGeometry(150, 10, 30);
+    const jibMat = new THREE.MeshLambertMaterial({ color: 0x2c3e50 });
+    const jib = new THREE.Mesh(jibGeo, jibMat);
+    jib.position.y = 55;
+    jib.position.x = 75;
+    jib.rotation.z = Math.PI / 2;
+    crane.add(jib);
+    
+    // Spreader
+    const spreaderGeo = new THREE.BoxGeometry(15, 3, 15);
+    const spreaderMat = new THREE.MeshLambertMaterial({ color: 0x6b8e23 });
+    const spreader = new THREE.Mesh(spreaderGeo, spreaderMat);
+    spreader.position.y = 60;
+    spreader.position.x = 150;
+    crane.add(spreader);
+    
+    // Container being lifted (example)
+    const boxGeo = new THREE.BoxGeometry(8, 8, 8);
+    const boxMat = new THREE.MeshLambertMaterial({ color: 0xff0000 });
+    const box = new THREE.Mesh(boxGeo, boxMat);
+    box.position.y = 70;
+    box.position.x = 170;
+    crane.add(box);
+    
+    crane.position.x = -300 + i * 200;
+    crane.position.z = -500;
+    crane.position.y = 0;
+    crane.castShadow = true;
+    terminal.add(crane);
+  }
+  
+  // Tugs
+  for (let i = 0; i < 2; i++) {
+    const tug = createTug();
+    tug.position.x = -200 + i * 180;
+    tug.position.z = -400;
+    terminal.add(tug);
+  }
+  
+  // Pilot boat
+  const pilotBoat = createPilotBoat();
+  pilotBoat.position.x = 200;
+  pilotBoat.position.z = -400;
+  terminal.add(pilotBoat);
+  
+  terminal.position.set(-1500, 0, -100);
+  return terminal;
+}
+
+// Container terminal with working cranes
+function createContainerTerminal() {
+  const terminal = new THREE.Group();
+  
+  // Water
+  const waterGeo = new THREE.CircleGeometry(1200, 64);
+  const waterMat = new THREE.MeshPhongMaterial({ 
+    color: 0x001a3a,
+    transparent: true,
+    opacity: 0.85,
+    depthWrite: false
+  });
+  const water = new THREE.Mesh(waterGeo, waterMat);
+  water.rotation.x = -Math.PI / 2;
+  water.position.y = 1;
+  terminal.add(water);
+  
+  // Quay wall
+  const quayGeo = new THREE.PlaneGeometry(2000, 100);
+  const quayMat = new THREE.MeshLambertMaterial({ color: 0x8b6e45 });
+  const quay = new THREE.Mesh(quayGeo, quayMat);
+  quay.rotation.x = -Math.PI / 2;
+  quay.position.y = 1;
+  quay.position.z = -800;
+  terminal.add(quay);
+  
+  // Ship-to-shore crane that WORKS - moves cargo
+  let craneState = { trolleyPos: 0, spreaderOpen: false, hoistPos: 0 };
+  
+  function createWorkingCrane(positionX) {
+    const crane = new THREE.Group();
+    crane.craneState = { trolleyPos: 0, spreaderOpen: false, hoistPos: 0 };
+    
+    // Base
+    const baseGeo = new THREE.BoxGeometry(40, 5, 40);
+    const baseMat = new THREE.MeshLambertMaterial({ color: 0x2c3e50 });
+    const baseMesh = new THREE.Mesh(baseGeo, baseMat);
+    baseMesh.position.y = 2.5;
+    crane.add(baseMesh);
+    
+    // Mast
+    const mastGeo = new THREE.CylinderGeometry(4, 4, 50, 12);
+    const mastMat = new THREE.MeshLambertMaterial({ color: 0x2c3e50 });
+    const mast = new THREE.Mesh(mastGeo, mastMat);
+    mast.position.y = 27.5;
+    crane.add(mast);
+    
+    // Boom - can rotate
+    const boomGeo = new THREE.BoxGeometry(200, 15, 30);
+    const boomMat = new THREE.MeshLambertMaterial({ color: 0x2c3e50 });
+    const boom = new THREE.Mesh(boomGeo, boomMat);
+    boom.position.y = 80;
+    boom.position.x = 100;
+    boom.rotation.z = Math.PI / 2;
+    crane.add(boom);
+    
+    // Trolley
+    const trolleyGeo = new THREE.BoxGeometry(10, 5, 10);
+    const trolleyMat = new THREE.MeshLambertMaterial({ color: 0x6b8e23 });
+    const trolley = new THREE.Mesh(trolleyGeo, trolleyMat);
+    trolley.position.y = 90;
+    // trolley.position.x depends on trolleyPos
+    crane.add(trolley);
+    
+    // Spreader
+    const spreaderGeo = new THREE.BoxGeometry(15, 5, 15);
+    const spreaderMat = new THREE.MeshLambertMaterial({ color: 0x6b8e23 });
+    const spreader = new THREE.Mesh(spreaderGeo, spreaderMat);
+    spreader.position.y = 95;
+    spreader.position.x = 115;
+    crane.add(spreader);
+    
+    // Hoist rope simulation
+    const ropeGeo = new THREE.CylinderGeometry(1, 1, 80, 8);
+    const ropeMat = new THREE.MeshLambertMaterial({ color: 0x5d4037 });
+    const rope = new THREE.Mesh(ropeGeo, ropeMat);
+    rope.position.y = 5;
+    rope.position.x = 115;
+    crane.add(rope);
+    
+    // Container on hook
+    const containerGeo = new THREE.BoxGeometry(8, 8, 8);
+    const containerColors = [0xff0000, 0x00ff00, 0x0000ff, 0xffff00, 0xff00ff, 0x00ffff];
+    const containerMat = new THREE.MeshLambertMaterial({ color: containerColors[Math.floor(Math.random() * 6)] });
+    const container = new THREE.Mesh(containerGeo, containerMat);
+    container.position.y = 5 + crane.craneState.hoistPos;
+    container.position.x = 125;
+    crane.add(container);
+    
+    crane.position.x = positionX;
+    crane.position.z = -300;
+    crane.position.y = 0;
+    crane.craneState.trolleyLimit = 100;
+    crane.castShadow = true;
+    return crane;
+  }
+  
+  const crane1 = createWorkingCrane(-200);
+  crane1.craneState.trolleyPos = 50; // Start with cargo out
+  terminal.add(crane1);
+  
+  const crane2 = createWorkingCrane(0);
+  terminal.add(crane2);
+  
+  const crane3 = createWorkingCrane(200);
+  terminal.add(crane3);
+  
+  // Automated vehicles (AGVs) moving containers
+  for (let i = 0; i < 4; i++) {
+    const agv = new THREE.Group();
+    
+    const agvBodyGeo = new THREE.BoxGeometry(12, 3, 8);
+    const agvBodyMat = new THREE.MeshLambertMaterial({ color: 0x2c3e50 });
+    const agvBody = new THREE.Mesh(agvBodyGeo, agvBodyMat);
+    agvBody.position.y = 1.5;
+    agv.add(agvBody);
+    
+    const agvPlatformGeo = new THREE.BoxGeometry(16, 2, 12);
+    const agvPlatformMat = new THREE.MeshLambertMaterial({ color: 0xffe0bd });
+    const agvPlatform = new THREE.Mesh(agvPlatformGeo, agvPlatformMat);
+    agvPlatform.position.y = 2;
+    agv.add(agvPlatform);
+    
+    // Container on AGV
+    const containerGeo = new THREE.BoxGeometry(8, 8, 8);
+    const containerColors = [0xff0000, 0x00ff00, 0x0000ff];
+    const containerMat = new THREE.MeshLambertMaterial({ color: containerColors[Math.floor(Math.random() * 3)] });
+    const container = new THREE.Mesh(containerGeo, containerMat);
+    container.position.y = 5;
+    agv.add(container);
+    
+    agv.position.x = -500 + i * 200;
+    agv.position.z = -100;
+    agv.castShadow = true;
+    terminal.add(agv);
+  }
+  
+  // Stacking crane in yard
+  const yardCrane = new THREE.Group();
+  
+  const ycBaseGeo = new THREE.BoxGeometry(50, 5, 50);
+  const ycBaseMat = new THREE.MeshLambertMaterial({ color: 0x2c3e50 });
+  const ycBase = new THREE.Mesh(ycBaseGeo, ycBaseMat);
+  ycBase.position.y = 2.5;
+  yardCrane.add(ycBase);
+  
+  const ycMastGeo = new THREE.CylinderGeometry(5, 5, 60, 12);
+  const ycMastMat = new THREE.MeshLambertMaterial({ color: 0x2c3e50 });
+  const ycMast = new THREE.Mesh(ycMastGeo, ycMastMat);
+  ycMast.position.y = 32.5;
+  yardCrane.add(ycMast);
+  
+  const ycJibGeo = new THREE.BoxGeometry(200, 15, 30);
+  const ycJibMat = new THREE.MeshLambertMaterial({ color: 0x2c3e50 });
+  const ycJib = new THREE.Mesh(ycJibGeo, ycJibMat);
+  ycJib.position.y = 80;
+  ycJib.position.x = 100;
+  ycJib.rotation.z = Math.PI / 2;
+  yardCrane.add(ycJib);
+  
+  const ycContainerGeo = new THREE.BoxGeometry(8, 8, 8);
+  const ycContainerMat = new THREE.MeshLambertMaterial({ color: 0xffa500 });
+  const ycContainer = new THREE.Mesh(ycContainerGeo, ycContainerMat);
+  ycContainer.position.y = 70;
+  ycContainer.position.x = 180;
+  yardCrane.add(ycContainer);
+  
+  yardCrane.position.x = 500;
+  yardCrane.position.z = -1500;
+  yardCrane.position.y = 0;
+  yardCrane.castShadow = true;
+  terminal.add(yardCrane);
+  
+  // Yard containers - stacked
+  for (let x = -300; x <= 300; x += 50) {
+    for (let z = -1200; z <= -800; z += 40) {
+      const containerGeo = new THREE.BoxGeometry(8, 8 + Math.random() * 8, 8);
+      const containerColors = [0xff0000, 0x00ff00, 0x0000ff, 0xffff00];
+      const containerMat = new THREE.MeshLambertMaterial({ color: containerColors[Math.floor(Math.random() * 4)] });
+      const container = new THREE.Mesh(containerGeo, containerMat);
+      container.position.y = 4 + Math.random() * 12;
+      container.position.x = x;
+      container.position.z = z;
+      container.castShadow = true;
+      terminal.add(container);
+    }
+  }
+  
+  terminal.position.set(1500, 0, -100);
+  return terminal;
+}
+
+// Working crane animation state
+function updateCranes(delta) {
+  // Update container terminal cranes
+  const cranes = document.querySelectorAll('.working-crane'); // won't work this way, but concept
+  // In real implementation, would iterate scene graph
+}
+
+// === AIRPORT ===
+
+function createAirport() {
+  const airport = new THREE.Group();
+  
+  // Terminal building with piers
+  const terminalWidth = 400;
+  const terminalLength = 600;
+  const terminalHeight = 50;
+  
+  const termGeo = new THREE.BoxGeometry(terminalWidth, terminalHeight, terminalLength);
+  const termMat = new THREE.MeshLambertMaterial({ color: 0x2c3e50 });
+  const termBody = new THREE.Mesh(termGeo, termMat);
+  termBody.position.y = terminalHeight / 2;
+  airport.add(termBody);
+  
+  // Piers fanning out
+  const pierCount = 6;
+  for (let i = 0; i < pierCount; i++) {
+    const pierAngle = (i / pierCount) * Math.PI * 2 - Math.PI / 2;
+    const pierLength = 200;
+    
+    const pierGroup = new THREE.Group();
+    
+    // Pier deck
+    const pierDeckGeo = new THREE.BoxGeometry(80, 15, pierLength);
+    const pierDeckMat = new THREE.MeshLambertMaterial({ color: 0x6b8e23 });
+    const pierDeck = new THREE.Mesh(pierDeckGeo, pierDeckMat);
+    pierDeck.position.y = 7.5;
+    pierDeck.position.z = -pierLength / 2;
+    pierGroup.add(pierDeck);
+    
+    // Jet bridges (animated positions)
+    for (let j = 0; j < 4; j++) {
+      const bridge = new THREE.Group();
+      
+      const bridgeBaseGeo = new THREE.BoxGeometry(10, 3, 30);
+      const bridgeBaseMat = new THREE.MeshLambertMaterial({ color: 0x5d4037 });
+      const bridgeBase = new THREE.Mesh(bridgeBaseGeo, bridgeBaseMat);
+      bridgeBase.position.y = 1.5;
+      bridge.add(bridgeBase);
+      
+      const bridgeArmGeo = new THREE.BoxGeometry(60, 5, 8);
+      const bridgeArmMat = new THREE.MeshLambertMaterial({ color: 0xdeb887 });
+      const bridgeArm = new THREE.Mesh(bridgeArmGeo, bridgeArmMat);
+      bridgeArm.position.y = 6;
+      bridgeArm.position.z = -15;
+      bridge.add(bridgeArm);
+      
+      // Passenger area at end
+      const passAreaGeo = new THREE.BoxGeometry(15, 4, 20);
+      const passAreaMat = new THREE.MeshLambertMaterial({ color: 0xf0f0f0, transparent: true, opacity: 0.8 });
+      const passArea = new THREE.Mesh(passAreaGeo, passAreaMat);
+      passArea.position.y = 2;
+      passArea.position.z = -35;
+      bridge.add(passArea);
+      
+      bridge.position.x = Math.cos(pierAngle) * (i * 50 + 50);
+      bridge.position.z = Math.sin(pierAngle) * (i * 50 + 50);
+      bridge.position.y = 0;
+      pierGroup.add(bridge);
+    }
+    
+    pierGroup.position.x = Math.cos(pierAngle) * 150;
+    pierGroup.position.z = Math.sin(pierAngle) * 150;
+    pierGroup.position.y = 0;
+    airport.add(pierGroup);
+  }
+  
+  // Control tower - slender and free-standing
+  const towerHeight = 120;
+  const towerBase = 15;
+  const towerGeo = new THREE.CylinderGeometry(towerBase * 0.8, towerBase, towerHeight, 16);
+  const towerMat = new THREE.MeshLambertMaterial({ color: 0x8b4513 });
+  const controlTower = new THREE.Mesh(towerGeo, towerMat);
+  controlTower.position.y = towerHeight / 2;
+  controlTower.position.x = 300;
+  controlTower.position.z = -100;
+  airport.add(controlTower);
+  
+  // Tower top cabin
+  const towerTopGeo = new THREE.BoxGeometry(towerBase * 1.5, 20, towerBase * 1.5);
+  const towerTopMat = new THREE.MeshLambertMaterial({ color: 0xffffff, transparent: true, opacity: 0.7 });
+  const towerTop = new THREE.Mesh(towerTopGeo, towerTopMat);
+  towerTop.position.y = towerHeight + 10;
+  controlTower.add(towerTop);
+  
+  // Radar dish
+  const radarGeo = new THREE.BoxGeometry(towerBase * 2, 5, towerBase * 2);
+  const radarMat = new THREE.MeshLambertMaterial({ color: 0x333333 });
+  const radar = new THREE.Mesh(radarGeo, radarMat);
+  radar.position.y = towerHeight + 25;
+  controlTower.add(radar);
+  
+  // Runways - 3, not all parallel
+  // Runway 1
+  const rwy1Len = 3500;
+  const rwy1Wid = 60;
+  const rwy1Geo = new THREE.BoxGeometry(rwy1Wid, 20, rwy1Len);
+  const rwy1Mat = new THREE.MeshLambertMaterial({ color: 0x5d4037 });
+  const rwy1 = new THREE.Mesh(rwy1Geo, rwy1Mat);
+  rwy1.position.y = 10;
+  rwy1.rotation.z = Math.PI / 6; // 30 degrees
+  rwy1.position.x = -rwy1Len / 4;
+  rwy1.position.z = -rwy1Len / 4 * Math.tan(Math.PI / 6);
+  airport.add(rwy1);
+  
+  // Runway 2 (crosswind)
+  const rwy2Len = 3200;
+  const rwy2Wid = 60;
+  const rwy2Geo = new THREE.BoxGeometry(rwy2Wid, 20, rwy2Len);
+  const rwy2Mat = new THREE.MeshLambertMaterial({ color: 0x5d4037 });
+  const rwy2 = new THREE.Mesh(rwy2Geo, rwy2Mat);
+  rwy2.position.y = 10;
+  rwy2.rotation.z = -Math.PI / 4; // 45 degrees opposite
+  rwy2.position.x = -rwy2Len / 4;
+  rwy2.position.z = rwy2Len / 4 * Math.tan(Math.PI / 4);
+  airport.add(rwy2);
+  
+  // Runway 3
+  const rwy3Len = 3800;
+  const rwy3Wid = 60;
+  const rwy3Geo = new THREE.BoxGeometry(rwy3Wid, 20, rwy3Len);
+  const rwy3Mat = new THREE.MeshLambertMaterial({ color: 0x5d4037 });
+  const rwy3 = new THREE.Mesh(rwy3Geo, rwy3Mat);
+  rwy3.position.y = 10;
+  rwy3.rotation.z = Math.PI / 3; // 60 degrees
+  rwy3.position.x = -rwy3Len / 4;
+  rwy3.position.z = -rwy3Len / 4 * Math.tan(Math.PI / 3);
+  airport.add(rwy3);
+  
+  // Runway markings - centerline and thresholds
+  for (let r = 0; r < 3; r++) {
+    const rwyLen = [rwy1Len, rwy2Len, rwy3Len][r];
+    const markingsCount = Math.floor(rwyLen / 200);
+    for (let m = 0; m < markingsCount; m++) {
+      const mkSize = 10;
+      const mkGeo = new THREE.BoxGeometry(mkSize, 2, rwy2Wid * 0.8);
+      const mkMat = new THREE.MeshLambertMaterial({ color: 0xf0f0f0 });
+      const mk = new THREE.Mesh(mkGeo, mkMat);
+      mk.position.y = 11;
+      mk.position.z = -rwyLen / 2 + m * 200;
+      // Position depends on runway angle
+      const angle = [Math.PI / 6, -Math.PI / 4, Math.PI / 3][r];
+      mk.position.x = Math.cos(angle) * (mk.position.z * Math.sin(angle));
+      mk.position.z = mk.position.z * Math.cos(angle);
+      airport.add(mk);
+    }
+  }
+  
+  // Taxiways
+  for (let i = 0; i < 6; i++) {
+    const twLen = 400 + Math.random() * 200;
+    const twWid = 25;
+    const twGeo = new THREE.BoxGeometry(twWid, 10, twLen);
+    const twMat = new THREE.MeshLambertMaterial({ color: 0x8b7365, transparent: true, opacity: 0.5 });
+    const tw = new THREE.Mesh(twGeo, twMat);
+    tw.position.y = 5;
+    tw.rotation.z = (Math.PI / 6 + Math.PI / 4 + Math.PI / 3) / 3 * i - Math.PI / 8;
+    airport.add(tw);
+  }
+  
+  // Aircraft stands with ground vehicles
+  const standCount = 8;
+  for (let i = 0; i < standCount; i++) {
+    const stand = new THREE.Group();
+    
+    const standPosAngle = (i / standCount) * Math.PI * 2;
+    const standDist = 400;
+    
+    stand.position.x = Math.cos(standPosAngle) * standDist;
+    stand.position.z = Math.sin(standPosAngle) * standDist;
+    stand.position.y = 0;
+    
+    // Stand marking
+    const markingGeo = new THREE.BoxGeometry(80, 5, 10);
+    const markingMat = new THREE.MeshLambertMaterial({ color: 0xf0f0f0 });
+    const marking = new THREE.Mesh(markingGeo, markingMat);
+    marking.position.y = 2.5;
+    stand.add(marking);
+    
+    // Pushback tug
+    const tug = createAirportTug();
+    tug.position.x = -20;
+    tug.position.y = 0.5;
+    stand.add(tug);
+    
+    // Fuel truck
+    const fuelTruck = createFuelTruck();
+    fuelTruck.position.x = 20;
+    fuelTruck.position.y = 0.5;
+    stand.add(fuelTruck);
+    
+    // Baggage cart
+    const baggage = createBaggageCart();
+    baggage.position.x = 0;
+    baggage.position.y = 0.5;
+    stand.add(baggage);
+    
+    // Catering truck
+    const catering = createCateringTruck();
+    catering.position.x = -25;
+    catering.position.y = 0.5;
+    stand.add(catering);
+    
+    airport.add(stand);
+  }
+  
+  // Cargo area
+  const cargoArea = new THREE.Group();
+  for (let i = 0; i < 10; i++) {
+    const cargo = new THREE.Group();
+    
+    const cargoBodyGeo = new THREE.BoxGeometry(20, 10, 15);
+    const cargoBodyMat = new THREE.MeshLambertMaterial({ color: 0x2c3e50 });
+    const cargoBody = new THREE.Mesh(cargoBodyGeo, cargoBodyMat);
+    cargoBody.position.y = 5;
+    cargo.add(cargoBody);
+    
+    const cargoRoofGeo = new THREE.BoxGeometry(22, 3, 17);
+    const cargoRoofMat = new THREE.MeshLambertMaterial({ color: 0x6b8e23 });
+    const cargoRoof = new THREE.Mesh(cargoRoofGeo, cargoRoofMat);
+    cargoRoof.position.y = 13;
+    cargo.add(cargoRoof);
+    
+    cargo.position.x = (Math.random() - 0.5) * 300;
+    cargo.position.z = (Math.random() - 0.5) * 400 - 200;
+    cargo.position.y = 0;
+    cargoArea.add(cargo);
+  }
+  cargoArea.position.x = 500;
+  cargoArea.position.z = -300;
+  airport.add(cargoArea);
+  
+  // Fire station
+  const fireStation = new THREE.Group();
+  
+  const fsBaseGeo = new THREE.BoxGeometry(40, 25, 30);
+  const fsBaseMat = new THREE.MeshLambertMaterial({ color: 0xf0e68c });
+  const fsBase = new THREE.Mesh(fsBaseGeo, fsBaseMat);
+  fsBase.position.y = 12.5;
+  fireStation.add(fsBase);
+  
+  // Fire truck
+  const fireTruck = new THREE.Group();
+  const ftGeo = new THREE.BoxGeometry(12, 4, 6);
+  const ftMat = new THREE.MeshLambertMaterial({ color: 0xff0000 });
+  const ftBody = new THREE.Mesh(ftGeo, ftMat);
+  ftBody.position.y = 2;
+  fireTruck.add(ftBody);
+  
+  const ftLadderGeo = new THREE.BoxGeometry(30, 2, 8);
+  const ftLadderMat = new THREE.MeshLambertMaterial({ color: 0xffa500 });
+  const ftLadder = new THREE.Mesh(ftLadderGeo, ftLadderMat);
+  ftLadder.position.y = 6;
+  ftLadder.position.x = 8;
+  fireTruck.add(ftLadder);
+  
+  fireTruck.position.x = 20;
+  fireTruck.position.y = 0;
+  fireStation.add(fireTruck);
+  
+  fireStation.position.x = -500;
+  fireStation.position.z = -300;
+  airport.add(fireStation);
+  
+  airport.position.set(-1500, 0, 2000);
+  return airport;
+}
+
+function createAirportTug() {
+  const tug = new THREE.Group();
+  const bodyGeo = new THREE.BoxGeometry(10, 3, 5);
+  const bodyMat = new THREE.MeshLambertMaterial({ color: 0x1a5a7a });
+  const body = new THREE.Mesh(bodyGeo, bodyMat);
+  tug.add(body);
+  
+  const wheelGeo = new THREE.SphereGeometry(1, 8, 8);
+  const wheelMat = new THREE.MeshLambertMaterial({ color: 0x333333 });
+  for (let w = 0; w < 4; w++) {
+    const wheel = new THREE.Mesh(wheelGeo, wheelMat);
+    wheel.position.y = -1;
+    wheel.position.x = (w % 2 - 0.5) * 3;
+    wheel.position.z = (Math.floor(w / 2) - 0.5) * 2;
+    tug.add(wheel);
+  }
+  
+  return tug;
+}
+
+function createFuelTruck() {
+  const truck = new THREE.Group();
+  const bodyGeo = new THREE.BoxGeometry(12, 5, 6);
+  const bodyMat = new THREE.MeshLambertMaterial({ color: 0xffa500 });
+  const body = new THREE.Mesh(bodyGeo, bodyMat);
+  truck.add(body);
+  
+  const hoseGeo = new THREE.CylinderGeometry(0.5, 0.5, 20, 8);
+  const hoseMat = new THREE.MeshLambertMaterial({ color: 0x8b4513 });
+  const hose = new THREE.Mesh(hoseGeo, hoseMat);
+  hose.position.y = 3;
+  hose.position.x = 6;
+  truck.add(hose);
+  
+  const wheelGeo = new THREE.SphereGeometry(1, 8, 8);
+  const wheelMat = new THREE.MeshLambertMaterial({ color: 0x333333 });
+  for (let w = 0; w < 4; w++) {
+    const wheel = new THREE.Mesh(wheelGeo, wheelMat);
+    wheel.position.y = -1;
+    truck.add(wheel);
+  }
+  
+  return truck;
+}
+
+function createBaggageCart() {
+  const cart = new THREE.Group();
+  const bodyGeo = new THREE.BoxGeometry(6, 3, 4);
+  const bodyMat = new THREE.MeshLambertMaterial({ color: 0x8b4513 });
+  const body = new THREE.Mesh(bodyGeo, bodyMat);
+  cart.add(body);
+  
+  const wheelGeo = new THREE.SphereGeometry(0.8, 8, 8);
+  const wheelMat = new THREE.MeshLambertMaterial({ color: 0x333333 });
+  for (let w = 0; w < 4; w++) {
+    const wheel = new THREE.Mesh(wheelGeo, wheelMat);
+    wheel.position.y = -0.8;
+    cart.add(wheel);
+  }
+  
+  return cart;
+}
+
+function createCateringTruck() {
+  const truck = new THREE.Group();
+  const bodyGeo = new THREE.BoxGeometry(8, 4, 5);
+  const bodyMat = new THREE.MeshLambertMaterial({ color: 0xda70d6 });
+  const body = new THREE.Mesh(bodyGeo, bodyMat);
+  truck.add(body);
+  
+  const wheelGeo = new THREE.SphereGeometry(0.8, 8, 8);
+  const wheelMat = new THREE.MeshLambertMaterial({ color: 0x333333 });
+  for (let w = 0; w < 4; w++) {
+    const wheel = new THREE.Mesh(wheelGeo, wheelMat);
+    wheel.position.y = -0.8;
+    truck.add(wheel);
+  }
+  
+  return truck;
+}
+
+// === TRAIN STATION (Berlin Hauptbahnhof style) ===
+
+function createTrainStation() {
+  const station = new THREE.Group();
+  
+  // Ground level concourse
+  const concourseGeo = new THREE.BoxGeometry(400, 15, 300);
+  const concourseMat = new THREE.MeshLambertMaterial({ color: 0xf5f5f5, transparent: true, opacity: 0.9 });
+  const concourse = new THREE.Mesh(concourseGeo, concourseMat);
+  concourse.position.y = 7.5;
+  station.add(concourse);
+  
+  // Upper level viaduct - 6 tracks
+  const upperLevel = new THREE.Group();
+  upperLevel.position.y = 25;
+  
+  // Viaduct structure
+  const viaductGeo = new THREE.BoxGeometry(450, 8, 30);
+  const viaductMat = new THREE.MeshLambertMaterial({ color: 0x2c3e50 });
+  const viaduct = new THREE.Mesh(viaductGeo, viaductMat);
+  viaduct.position.y = 4;
+  upperLevel.add(viaduct);
+  
+  // Tracks on upper level
+  const upperTrackCount = 6;
+  for (let t = 0; t < upperTrackCount; t++) {
+    const trackGeo = new THREE.BoxGeometry(400, 2, 15);
+    const trackColors = [0xffffff, 0xffe0bd, 0xf0f0f0, 0xffffff, 0xffe0bd, 0xf0f0f0];
+    const trackMat = new THREE.MeshLambertMaterial({ color: trackColors[t] });
+    const track = new THREE.Mesh(trackGeo, trackMat);
+    track.position.y = 27;
+    // Tracks radiate from center
+    const angle = (t / upperTrackCount - 0.5) * Math.PI * 0.4;
+    const radius = 50 + t * 20;
+    track.position.x = Math.sin(angle) * radius;
+    track.position.z = Math.cos(angle) * radius;
+    track.castShadow = true;
+    upperLevel.add(track);
+    
+    // Platform edge
+    const platformGeo = new THREE.BoxGeometry(10, 0.5, 350);
+    const platformMat = new THREE.MeshLambertMaterial({ color: 0x8b4513 });
+    const platform = new THREE.Mesh(platformGeo, platformMat);
+    platform.position.y = 1;
+    platform.position.z = -175;
+    platform.position.x = track.position.x;
+    upperLevel.add(platform);
+  }
+  
+  // Trains on upper level
+  for (let i = 0; i < 3; i++) {
+    const train = createUpperLevelTrain();
+    train.position.x = Math.sin(i * Math.PI / 2) * 100;
+    train.position.z = -100 - i * 50;
+    upperLevel.add(train);
+  }
+  
+  // Lower level - 8 tracks crossing at angle
+  const lowerLevel = new THREE.Group();
+  lowerLevel.position.y = -15;
+  
+  // Lower viaduct
+  const lowerViaductGeo = new THREE.BoxGeometry(500, 8, 30);
+  const lowerViaductMat = new THREE.MeshLambertMaterial({ color: 0x2c3e50 });
+  const lowerViaduct = new THREE.Mesh(lowerViaductGeo, lowerViaductMat);
+  lowerViaduct.position.y = 4;
+  lowerLevel.add(lowerViaduct);
+  
+  // 8 tracks crossing at angle
+  const lowerTrackCount = 8;
+  for (let t = 0; t < lowerTrackCount; t++) {
+    const trackGeo = new THREE.BoxGeometry(500, 2, 15);
+    const trackMat = new THREE.MeshLambertMaterial({ 
+      color: [0xff0000, 0x00ff00, 0x0000ff, 0xffff00, 0xff00ff, 0x00ffff, 0xff8800, 0x888888][t]
+    });
+    const track = new THREE.Mesh(trackGeo, trackMat);
+    track.position.y = 27;
+    // Cross-angle tracks (perpendicular to upper)
+    const angle = (t / lowerTrackCount) * Math.PI * 2 - Math.PI / 2 + Math.PI / 8;
+    track.rotation.z = angle;
+    const radius = 30 + t * 15;
+    track.position.x = Math.sin(angle) * radius;
+    track.position.z = Math.cos(angle) * radius;
+    track.castShadow = true;
+    lowerLevel.add(track);
+    
+    // Platform
+    const platformGeo = new THREE.BoxGeometry(12, 0.5, 400);
+    const platformMat = new THREE.MeshLambertMaterial({ color: 0x8b4513 });
+    const platform = new THREE.Mesh(platformGeo, platformMat);
+    platform.position.y = 1;
+    platform.position.z = -200;
+    platform.position.x = track.position.x;
+    upperLevel.add(platform); // Re-add to same group for simplicity
+  }
+  
+  // Trains on lower level
+  for (let i = 0; i < 3; i++) {
+    const train = createLowerLevelTrain();
+    train.position.x = Math.sin(i * Math.PI / 4) * 150;
+    train.position.z = -200 - i * 30;
+    lowerLevel.add(train);
+  }
+  
+  // Metro station (its own level)
+  const metroLevel = new THREE.Group();
+  metroLevel.position.y = -55;
+  
+  // Metro tunnel
+  const metroTunnelGeo = new THREE.BoxGeometry(300, 25, 500);
+  const metroTunnelMat = new THREE.MeshLambertMaterial({ color: 0x1a1a2a });
+  const metroTunnel = new THREE.Mesh(metroTunnelGeo, metroTunnelMat);
+  metroTunnel.position.y = -12.5;
+  metroLevel.add(metroTunnel);
+  
+  // Metro tracks
+  const metroTrackCount = 2;
+  for (let m = 0; m < metroTrackCount; m++) {
+    const trackGeo = new THREE.BoxGeometry(450, 2, 15);
+    const trackMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    const track = new THREE.Mesh(trackGeo, trackMat);
+    track.position.y = -10;
+    track.position.z = -225;
+    track.castShadow = true;
+    metroLevel.add(track);
+  }
+  
+  // Metro stations
+  const metroStations = ['Central', 'Airport', 'South', 'North'];
+  for (let s = 0; s < metroStations.length; s++) {
+    const station = new THREE.Group();
+    
+    const stationPlatformGeo = new THREE.BoxGeometry(200, 15, 20);
+    const stationPlatformMat = new THREE.MeshLambertMaterial({ color: 0x2c3e50 });
+    const platform = new THREE.Mesh(stationPlatformGeo, stationPlatformMat);
+    platform.position.y = -17.5;
+    platform.position.z = -225 + s * 75;
+    station.add(platform);
+    
+    const stationEntranceGeo = new THREE.BoxGeometry(20, 25, 20);
+    const stationEntranceMat = new THREE.MeshLambertMaterial({ color: 0xffffff, transparent: true, opacity: 0.8 });
+    const entrance = new THREE.Mesh(stationEntranceGeo, stationEntranceMat);
+    entrance.position.y = 12.5;
+    station.add(entrance);
+    
+    station.position.x = 0;
+    station.position.z = -225 + s * 75;
+    station.position.y = -55;
+    metroLevel.add(station);
+  }
+  
+  // Street-level concourse openings
+  // Openings through floors so you can see trains above and below
+  const openingCount = 8;
+  for (let o = 0; o < openingCount; o++) {
+    const opening = new THREE.Group();
+    
+    const openingGeo = new THREE.BoxGeometry(30, 10, 30);
+    const openingMat = new THREE.MeshLambertMaterial({ color: 0x1a1a2a });
+    const openingBody = new THREE.Mesh(openingGeo, openingMat);
+    openingBody.position.y = 5;
+    opening.add(openingBody);
+    
+    // Glass window effect
+    const glassGeo = new THREE.BoxGeometry(28, 8, 28);
+    const glassMat = new THREE.MeshLambertMaterial({ color: 0xffffff, transparent: true, opacity: 0.6 });
+    const glass = new THREE.Mesh(glassGeo, glassMat);
+    glass.position.y = 9;
+    opening.add(glass);
+    
+    opening.position.x = (Math.random() - 0.5) * 300;
+    opening.position.z = (Math.random() - 0.5) * 200;
+    opening.position.y = 3;
+    concourse.add(opening);
+  }
+  
+  // Escalators connecting levels
+  for (let e = 0; e < 4; e++) {
+    const escalator = new THREE.Group();
+    
+    const escalatorStepsGeo = new THREE.BoxGeometry(3, 120, 2);
+    const escalatorStepsMat = new THREE.MeshLambertMaterial({ color: 0x8b4513 });
+    const steps = new THREE.Mesh(escalatorStepsGeo, escalatorStepsMat);
+    steps.position.y = 60;
+    escalator.add(steps);
+    
+    const escalatorPlatformGeo = new THREE.BoxGeometry(6, 5, 3);
+    const escalatorPlatformMat = new THREE.MeshLambertMaterial({ color: 0xdeb887 });
+    const platform = new THREE.Mesh(escalatorPlatformGeo, escalatorPlatformMat);
+    platform.position.y = 130;
+    escalator.add(platform);
+    
+    escalator.position.x = (Math.random() - 0.5) * 200;
+    escalator.position.z = (Math.random() - 0.5) * 150;
+    escalator.position.y = 0;
+    station.add(escalator);
+  }
+  
+  // Glass lifts
+  for (let l = 0; l < 2; l++) {
+    const lift = new THREE.Group();
+    
+    const liftShaftGeo = new THREE.BoxGeometry(4, 60, 4);
+    const liftShaftMat = new THREE.MeshLambertMaterial({ color: 0x1a1a2a });
+    const liftShaft = new THREE.Mesh(liftShaftGeo, liftShaftMat);
+    liftShaft.position.y = 30;
+    lift.add(liftShaft);
+    
+    const liftCarGeo = new THREE.BoxGeometry(2, 40, 2);
+    const liftCarMat = new THREE.MeshLambertMaterial({ color: 0xffffff, transparent: true, opacity: 0.8 });
+    const liftCar = new THREE.Mesh(liftCarGeo, liftCarMat);
+    liftCar.position.y = 22;
+    lift.add(liftCar);
+    
+    lift.position.x = (Math.random() - 0.5) * 200;
+    lift.position.z = (Math.random() - 0.5) * 150;
+    lift.position.y = 0;
+    station.add(lift);
+  }
+  
+  // Shops and departure boards
+  for (let s = 0; s < 6; s++) {
+    const shop = new THREE.Group();
+    
+    const shopBaseGeo = new THREE.BoxGeometry(20, 12, 15);
+    const shopBaseMat = new THREE.MeshLambertMaterial({ color: 0xcd853f });
+    const shopBase = new THREE.Mesh(shopBaseGeo, shopBaseMat);
+    shopBase.position.y = 6;
+    shop.add(shopBase);
+    
+    const shopWindowGeo = new THREE.BoxGeometry(18, 8, 2);
+    const shopWindowMat = new THREE.MeshLambertMaterial({ color: 0xffe0bd, transparent: true, opacity: 0.9 });
+    const shopWindow = new THREE.Mesh(shopWindowGeo, shopWindowMat);
+    shopWindow.position.y = 10;
+    shop.add(shopWindow);
+    
+    shop.position.x = (Math.random() - 0.5) * 250;
+    shop.position.z = (Math.random() - 0.5) * 100;
+    shop.position.y = 0;
+    concourse.add(shop);
+  }
+  
+  // Departure boards
+  const boardCount = 4;
+  for (let b = 0; b < boardCount; b++) {
+    const board = new THREE.Group();
+    
+    const boardFrameGeo = new THREE.BoxGeometry(30, 10, 2);
+    const boardFrameMat = new THREE.MeshLambertMaterial({ color: 0x5d4037 });
+    const frame = new THREE.Mesh(boardFrameGeo, boardFrameMat);
+    board.add(frame);
+    
+    const boardSurfaceGeo = new THREE.BoxGeometry(28, 8, 1);
+    const boardSurfaceMat = new THREE.MeshLambertMaterial({ color: 0x1e90ff });
+    const surface = new THREE.Mesh(boardSurfaceGeo, boardSurfaceMat);
+    surface.position.y = 5;
+    board.add(surface);
+    
+    board.position.x = (Math.random() - 0.5) * 200;
+    board.position.z = (Math.random() - 0.5) * 100;
+    board.position.y = 0;
+    concourse.add(board);
+  }
+  
+  station.add(upperLevel);
+  station.add(lowerLevel);
+  station.add(metroLevel);
+  
+  // Position station
+  station.position.set(0, 0, 0);
+  
+  return station;
+}
+
+// Upper level train
+function createUpperLevelTrain() {
+  const train = new THREE.Group();
+  train.length = 200;
+  
+  const carCount = 6;
+  for (let c = 0; c < carCount; c++) {
+    const car = new THREE.Group();
+    
+    const carBodyGeo = new THREE.BoxGeometry(30, 4, 20);
+    const carBodyMat = new THREE.MeshLambertMaterial({ 
+      color: [0x1a5a7a, 0x3a9bc3, 0x5dade2, 0x1a5a7a, 0x3a9bc3, 0x5dade2][c % 3]
+    });
+    const carBody = new THREE.Mesh(carBodyGeo, carBodyMat);
+    carBody.position.y = 2;
+    car.add(carBody);
+    
+    const carWindowsGeo = new THREE.BoxGeometry(26, 3, 18);
+    const carWindowsMat = new THREE.MeshLambertMaterial({ color: 0xadd8e6, transparent: true, opacity: 0.8 });
+    const carWindows = new THREE.Mesh(carWindowsGeo, carWindowsMat);
+    carWindows.position.y = 3.5;
+    car.add(carWindows);
+    
+    car.position.x = (c - 2.5) * 35;
+    car.castShadow = true;
+    train.add(car);
+  }
+  
+  train.position.y = 25;
+  return train;
+}
+
+// Lower level train
+function createLowerLevelTrain() {
+  const train = new THREE.Group();
+  train.length = 250;
+  
+  const carCount = 5;
+  for (let c = 0; c < carCount; c++) {
+    const car = new THREE.Group();
+    
+    const carBodyGeo = new THREE.BoxGeometry(45, 5, 25);
+    const carBodyMat = new THREE.MeshLambertMaterial({ 
+      color: [0x005a9c, 0x003366, 0x006699, 0x005a9c][c % 4]
+    });
+    const carBody = new THREE.Mesh(carBodyGeo, carBodyMat);
+    carBody.position.y = 2.5;
+    car.add(carBody);
+    
+    const carWindowsGeo = new THREE.BoxGeometry(40, 4, 22);
+    const carWindowsMat = new THREE.MeshLambertMaterial({ color: 0x87ceeb, transparent: true, opacity: 0.8 });
+    const carWindows = new THREE.Mesh(carWindowsGeo, carWindowsMat);
+    carWindows.position.y = 4.5;
+    car.add(carWindows);
+    
+    car.position.x = (c - 2) * 48;
+    car.castShadow = true;
+    train.add(car);
+  }
+  
+  train.position.y = 27;
+  return train;
+}
+
+// === TRAM ===
+
+function createTramLine() {
+  const tram = new THREE.Group();
+  
+  // Tram track geometry
+  const trackGeo = new THREE.BoxGeometry(8, 2, 4000);
+  const trackMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+  const track = new THREE.Mesh(trackGeo, trackMat);
+  track.position.y = 1;
+  tram.add(track);
+  
+  // Overhead wire
+    const wireGeo = new THREE.BoxGeometry(12, 0.5, 4000);
+    const wireMat = new THREE.MeshLambertMaterial({ color: 0x8b7365 });
+    const wire = new THREE.Mesh(wireGeo, wireMat);
+    wire.position.y = 8;
+    tram.add(wire);
+  
+  // Tram cars - 3 running simultaneously
+  for (let t = 0; t < 3; t++) {
+    const tramCar = new THREE.Group();
+    tramCar.index = t;
+    
+    const carBodyGeo = new THREE.BoxGeometry(25, 4, 15);
+    const carBodyMat = new THREE.MeshLambertMaterial({ color: 0x00a8e1 });
+    const carBody = new THREE.Mesh(carBodyGeo, carBodyMat);
+    carBody.position.y = 2;
+    tramCar.add(carBody);
+    
+    const carWindowsGeo = new THREE.BoxGeometry(21, 3, 13);
+    const carWindowsMat = new THREE.MeshLambertMaterial({ color: 0x87ceeb, transparent: true, opacity: 0.8 });
+    const carWindows = new THREE.Mesh(carWindowsGeo, carWindowsMat);
+    carWindows.position.y = 3.5;
+    tramCar.add(carWindows);
+    
+    // Destination display
+    const destGeo = new THREE.BoxGeometry(8, 1, 1);
+    const destMat = new THREE.MeshLambertMaterial({ color: 0xff0000 });
+    const destDisplay = new THREE.Mesh(destGeo, destMat);
+    destDisplay.position.y = 4.5;
+    destDisplay.position.x = 12;
+    tramCar.add(destDisplay);
+    
+    // Tram bell indicator
+    const bellGeo = new THREE.SphereGeometry(0.5, 8, 8);
+    const bellMat = new THREE.MeshLambertMaterial({ color: 0xff6600 });
+    const bell = new THREE.Mesh(bellGeo, bellMat);
+    bell.position.y = 4.5;
+    bell.position.x = -12;
+    tramCar.add(bell);
+    
+    tramCar.position.x = -3500 + t * 2000;
+    tramCar.position.z = -100;
+    tramCar.position.y = 0;
+    tramCar.castShadow = true;
+    tram.add(tramCar);
+  }
+  
+  // Stops
+  const stopPositions = [-2500, -700, 500, 1700, 2900];
+  for (const sp of stopPositions) {
+    const stop = new THREE.Group();
+    
+    const stopPlatformGeo = new THREE.BoxGeometry(30, 1, 100);
+    const stopPlatformMat = new THREE.MeshLambertMaterial({ color: 0x8b4513 });
+    const platform = new THREE.Mesh(stopPlatformGeo, stopPlatformMat);
+    platform.position.y = 0.5;
+    platform.position.z = -50;
+    stop.add(platform);
+    
+    const stopSignGeo = new THREE.BoxGeometry(5, 8, 5);
+    const stopSignMat = new THREE.MeshLambertMaterial({ color: 0xff0000 });
+    const sign = new THREE.Mesh(stopSignGeo, stopSignMat);
+    sign.position.y = 4;
+    stop.add(sign);
+    
+    stop.position.x = sp;
+    stop.position.y = 0;
+    stop.position.z = -100;
+    tram.add(stop);
+  }
+  
+  // Traffic lights at some stops
+  for (let i = 0; i < 3; i++) {
+    const light = new THREE.Group();
+    
+    const lightBodyGeo = new THREE.BoxGeometry(3, 12, 3);
+    const lightBodyMat = new THREE.MeshLambertMaterial({ color: 0x5d4037 });
+    const lightBody = new THREE.Mesh(lightBodyGeo, lightBodyMat);
+    light.add(lightBody);
+    
+    const lightRedGeo = new THREE.SphereGeometry(1, 8, 8);
+    const lightRedMat = new THREE.MeshLambertMaterial({ color: 0xff0000 });
+    const lightRed = new THREE.Mesh(lightRedGeo, lightRedMat);
+    lightRed.position.y = 2;
+    light.add(lightRed);
+    
+    const lightYellowGeo = new THREE.SphereGeometry(1, 8, 8);
+    const lightYellowMat = new THREE.MeshLambertMaterial({ color: 0xffa500 });
+    const lightYellow = new THREE.Mesh(lightYellowGeo, lightYellowMat);
+    lightYellow.position.y = 5;
+    light.add(lightYellow);
+    
+    const lightGreenGeo = new THREE.SphereGeometry(1, 8, 8);
+    const lightGreenMat = new THREE.MeshLambertMaterial({ color: 0x00ff00 });
+    const lightGreen = new THREE.Mesh(lightGreenGeo, lightGreenMat);
+    lightGreen.position.y = 8;
+    light.add(lightGreen);
+    
+    const lightPositions = [-2500, -700, 1700];
+    light.position.x = lightPositions[i];
+    light.position.z = -100;
+    light.position.y = 0;
+    tram.add(light);
+  }
+  
+  tram.position.set(-1500, 0, -100);
+  return tram;
+}
+
+// === METRO SYSTEM ===
+
+function createMetroSystem() {
+  const metro = new THREE.Group();
+  
+  // Metro lines - at least 2 lines, 4+ stations
+  const lineColors = [0x00a8e1, 0xff6600];
+  
+  for (let line = 0; line < 2; line++) {
+    const lineGroup = new THREE.Group();
+    lineGroup.color = lineColors[line];
+    
+    // Track
+    const trackGeo = new THREE.BoxGeometry(8, 2, 6000);
+    const trackMat = new THREE.MeshLambertMaterial({ color: lineColors[line] });
+    const track = new THREE.Mesh(trackGeo, trackMat);
+    track.position.y = 1;
+    lineGroup.add(track);
+    
+    // Third rail
+    const railGeo = new THREE.BoxGeometry(2, 2, 6000);
+    const railMat = new THREE.MeshLambertMaterial({ color: 0xb0c4de });
+    const rail = new THREE.Mesh(railGeo, railMat);
+    rail.position.y = 3;
+    rail.position.x = 5;
+    lineGroup.add(rail);
+    
+    // Stations (4 per line, including central and airport)
+    const stationNames = ['Central', 'Airport', 'University', 'South'];
+    for (let s = 0; s < 4; s++) {
+      const station = new THREE.Group();
+      
+      // Platform
+      const platformGeo = new THREE.BoxGeometry(150, 15, 20);
+      const platformMat = new THREE.MeshLambertMaterial({ color: lineColors[line] });
+      const platform = new THREE.Mesh(platformGeo, platformMat);
+      platform.position.y = 7.5;
+      platform.position.z = -280 + s * 90;
+      station.add(platform);
+      
+      // Station building entrance
+      const entranceGeo = new THREE.BoxGeometry(30, 30, 20);
+      const entranceMat = new THREE.MeshLambertMaterial({ color: 0xffffff, transparent: true, opacity: 0.8 });
+      const entrance = new THREE.Mesh(entranceGeo, entranceMat);
+      entrance.position.y = 15;
+      station.add(entrance);
+      
+      // Escalator up to street
+      const escalatorGeo = new THREE.BoxGeometry(4, 50, 4);
+      const escalatorMat = new THREE.MeshLambertMaterial({ color: 0x8b4513 });
+      const escalator = new THREE.Mesh(escalatorGeo, escalatorMat);
+      escalator.position.y = 25;
+      station.add(escalator);
+      
+      station.position.x = (Math.random() - 0.5) * 400;
+      station.position.z = -280 + s * 90;
+      station.position.y = -50;
+      lineGroup.add(station);
+    }
+    
+    // Trains on this line
+    for (let t = 0; t < 3; t++) {
+      const metroTrain = new THREE.Group();
+      
+      const mcarCount = 3;
+      for (let c = 0; c < mcarCount; c++) {
+        const mcar = new THREE.Group();
+        
+        const mcarGeo = new THREE.BoxGeometry(40, 5, 15);
+        const mcarMat = new THREE.MeshLambertMaterial({ color: lineColors[line] });
+        const mcarBody = new THREE.Mesh(mcarGeo, mcarMat);
+        mcarBody.position.y = 2.5;
+        mcar.add(mcarBody);
+        
+        const mwinGeo = new THREE.BoxGeometry(36, 4, 13);
+        const mwinMat = new THREE.MeshLambertMaterial({ color: 0x87ceeb, transparent: true, opacity: 0.8 });
+        const mwin = new THREE.Mesh(mwinGeo, mwinMat);
+        mwin.position.y = 4.5;
+        mcar.add(mwin);
+        
+        mcar.position.x = (c - 1) * 45;
+        mcar.castShadow = true;
+        metroTrain.add(mcar);
+      }
+      
+      metroTrain.position.y = 25;
+      // Position trains at different points on the line
+      metroTrain.position.x = (Math.random() - 0.5) * 300;
+      metroTrain.position.z = -300 + t * 100;
+      lineGroup.add(metroTrain);
+    }
+    
+    // Above-ground section (middle of line)
+    const aboveGround = new THREE.Group();
+    aboveGround.position.y = -30;
+    
+    // Above-ground track
+    const agTrackGeo = new THREE.BoxGeometry(8, 2, 1000);
+    const agTrackMat = new THREE.MeshLambertMaterial({ color: lineColors[line] });
+    const agTrack = new THREE.Mesh(agTrackGeo, agTrackMat);
+    agTrack.position.y = 1;
+    aboveGround.add(agTrack);
+    
+    // Above-ground stations
+    for (let agS = 0; agS < 2; agS++) {
+      const agStation = new THREE.Group();
+      
+      const agPlatformGeo = new THREE.BoxGeometry(100, 12, 15);
+      const agPlatformMat = new THREE.MeshLambertMaterial({ color: lineColors[line] });
+      const agPlatform = new THREE.Mesh(agPlatformGeo, agPlatformMat);
+      agPlatform.position.y = 6;
+      agStation.add(agPlatform);
+      
+      agStation.position.x = (agS - 0.5) * 300;
+      agStation.position.z = -1000;
+      agStation.position.y = -30;
+      aboveGround.add(agStation);
+    }
+    
+    lineGroup.add(aboveGround);
+    
+    metro.add(lineGroup);
+  }
+  
+  metro.position.set(200, 0, -100);
+  return metro;
+}
+
+// === CITY STREETS & TRAFFIC ===
+
+function createCityStreets() {
+  const city = new THREE.Group();
+  
+  // Road network
+  const roadWidth = 30;
+  const blockSize = 200;
+  
+  // Main roads
+  for (let r = 0; r < 8; r++) {
+    const road = new THREE.Group();
+    
+    const roadLen = 6000;
+    const roadGeo = new THREE.BoxGeometry(roadLen, roadWidth, roadWidth);
+    const roadMat = new THREE.MeshLambertMaterial({ color: 0x2c3e50 });
+    const roadSurface = new THREE.Mesh(roadGeo, roadMat);
+    roadSurface.position.y = roadWidth / 2;
+    road.add(roadSurface);
+    
+    // Lane markings
+    const mkGeo = new THREE.BoxGeometry(100, 0.5, roadWidth - 20);
+    const mkMat = new THREE.MeshLambertMaterial({ color: 0xf0f0f0 });
+    for (let m = 0; m < 30; m++) {
+      const mk = new THREE.Mesh(mkGeo, mkMat);
+      mk.position.y = roadWidth / 2;
+      mk.position.z = -6000 / 30 * m;
+      road.add(mk);
+    }
+    
+    road.rotation.z = (r / 8) * Math.PI / 2;
+    road.position.x = (Math.random() - 0.5) * 4000;
+    road.position.z = (Math.random() - 0.5) * 4000;
+    road.position.y = 0;
+    road.castShadow = true;
+    city.add(road);
+  }
+  
+  // Pavements/sidewalks
+  for (let p = 0; p < 20; p++) {
+    const pavement = new THREE.Group();
+    
+    const pfGeo = new THREE.BoxGeometry(30, 2, 15);
+    const pfMat = new THREE.MeshLambertMaterial({ color: 0xf5f5f5 });
+    const pfSurface = new THREE.Mesh(pfGeo, pfMat);
+    pfSurface.position.y = 1;
+    pavement.add(pfSurface);
+    
+    // Trees
+    for (let t = 0; t < 3; t++) {
+      const tree = new THREE.Group();
+      
+      const treeTrunkGeo = new THREE.CylinderGeometry(1, 1, 8, 8);
+      const treeTrunkMat = new THREE.MeshLambertMaterial({ color: 0x8b4513 });
+      const trunk = new THREE.Mesh(treeTrunkGeo, treeTrunkMat);
+      trunk.position.y = 4;
+      tree.add(trunk);
+      
+      const treeLeavesGeo = new THREE.SphereGeometry(3, 16, 16);
+      const treeLeavesMat = new THREE.MeshLambertMaterial({ color: 0x228b22 });
+      const leaves = new THREE.Mesh(treeLeavesGeo, treeLeavesMat);
+      leaves.position.y = 11;
+      tree.add(leaves);
+      
+      tree.position.x = (Math.random() - 0.5) * 20;
+      tree.position.z = (Math.random() - 0.5) * 10;
+      tree.position.y = 0;
+      pavement.add(tree);
+    }
+    
+    pavement.position.x = (Math.random() - 0.5) * 3000;
+    pavement.position.z = (Math.random() - 0.5) * 3000;
+    pavement.position.y = 0;
+    city.add(pavement);
+  }
+  
+  // Buildings with depth
+  const districts = ['oldTown', 'business', 'harbourQuarter', 'residential'];
+  
+  for (let d = 0; d < 4; d++) {
+    const districtBlock = createCityBlock(districts[d], 0, 0, blockSize * 3);
+    districtBlock.position.x = (Math.random() - 0.5) * 3000;
+    districtBlock.position.z = (Math.random() - 0.5) * 3000;
+    districtBlock.position.y = 0;
+    city.add(districtBlock);
+  }
+  
+  // Central park
+  const park = new THREE.Group();
+  
+  // Park water feature
+  const parkWaterGeo = new THREE.CircleGeometry(80, 32);
+  const parkWaterMat = new THREE.MeshPhongMaterial({ color: 0x005f73 });
+  const parkWater = new THREE.Mesh(parkWaterGeo, parkWaterMat);
+  parkWater.rotation.x = -Math.PI / 2;
+  parkWater.position.y = 1;
+  park.add(parkWater);
+  
+  // Park trees
+  for (let i = 0; i < 50; i++) {
+    const tree = new THREE.Group();
+    
+    const trunkGeo = new THREE.CylinderGeometry(1, 1.5, 10, 8);
+    const trunkMat = new THREE.MeshLambertMaterial({ color: 0x8b4513 });
+    const trunk = new THREE.Mesh(trunkGeo, trunkMat);
+    trunk.position.y = 5;
+    tree.add(trunk);
+    
+    const leavesGeo = new THREE.SphereGeometry(3, 16, 16);
+    const leavesMat = new THREE.MeshLambertMaterial({ color: 0x228b22 });
+    const leaves = new THREE.Mesh(leavesGeo, leavesMat);
+    leaves.position.y = 12;
+    tree.add(leaves);
+    
+    tree.position.x = (Math.random() - 0.5) * 200;
+    tree.position.z = (Math.random() - 0.5) * 200;
+    tree.position.y = 0;
+    park.add(tree);
+  }
+  
+  // Park paths
+  const pathGeo = new THREE.BoxGeometry(8, 2, 150);
+  const pathMat = new THREE.MeshLambertMaterial({ color: 0xf0f0f0 });
+  const path = new THREE.Mesh(pathGeo, pathMat);
+  path.position.y = 1;
+  path.rotation.z = Math.PI / 4;
+  park.add(path);
+  
+  path.position.x = 50;
+  path.position.z = 50;
+  
+  pathGeo.dispose();
+  
+  const secondPath = new THREE.Mesh(
+    new THREE.BoxGeometry(8, 2, 150),
+    new THREE.MeshLambertMaterial({ color: 0xf0f0f0 })
+  );
+  secondPath.position.y = 1;
+  secondPath.rotation.z = -Math.PI / 4;
+  secondPath.position.x = -50;
+  secondPath.position.z = -50;
+  park.add(secondPath);
+  
+  park.position.set(-1000, 0, -1000);
+  city.add(park);
+  
+  // Central square
+  const square = new THREE.Group();
+  
+  const sqPavingGeo = new THREE.BoxGeometry(200, 2, 200);
+  const sqPavingMat = new THREE.MeshLambertMaterial({ color: 0xf0e68c });
+  const sqPaving = new THREE.Mesh(sqPavingGeo, sqPavingMat);
+  sqPaving.position.y = 1;
+  square.add(sqPaving);
+  
+  // Fountain
+  const fountain = new THREE.Group();
+  const fountainBaseGeo = new THREE.BoxGeometry(20, 5, 20);
+  const fountainBaseMat = new THREE.MeshLambertMaterial({ color: 0x8b4513 });
+  const fountainBase = new THREE.Mesh(fountainBaseGeo, fountainBaseMat);
+  fountainBase.position.y = 2.5;
+  fountain.add(fountainBase);
+  
+  const fountainWaterGeo = new THREE.SphereGeometry(5, 16, 16);
+  const fountainWaterMat = new THREE.MeshLambertMaterial({ color: 0x4682b4 });
+  const fountainWater = new THREE.Mesh(fountainWaterGeo, fountainWaterMat);
+  fountainWater.position.y = 7;
+  fountain.add(fountainWater);
+  
+  fountain.position.x = 0;
+  fountain.position.z = 0;
+  fountain.position.y = 0;
+  square.add(fountain);
+  
+  // Statues/landmarks
+  const landmark = new THREE.Group();
+  const lionGeo = new THREE.BoxGeometry(10, 15, 8);
+  const lionMat = new THREE.MeshLambertMaterial({ color: 0xcd853f });
+  const lion = new THREE.Mesh(lionGeo, lionMat);
+  lion.position.y = 7.5;
+  landmark.add(lion);
+  landmark.position.x = 80;
+  landmark.position.z = 0;
+  square.add(landmark);
+  
+  square.position.set(1000, 0, -1000);
+  city.add(square);
+  
+  // Waterfront promenade
+  const promenade = new THREE.Group();
+  
+  const promPavingGeo = new THREE.BoxGeometry(3000, 2, 50);
+  const promPavingMat = new THREE.MeshLambertMaterial({ color: 0xf0e68c });
+  const promPaving = new THREE.Mesh(promPavingGeo, promPavingMat);
+  promPaving.position.y = 1;
+  promenade.add(promPaving);
+  
+  // Promenade buildings
+  for (let i = 0; i < 15; i++) {
+    const building = new THREE.Group();
+    
+    const bwGeo = new THREE.BoxGeometry(20, Math.random() * 30 + 20, 15);
+    const bwMat = new THREE.MeshLambertMaterial({ color: 0xa0522d });
+    const bw = new THREE.Mesh(bwGeo, bwMat);
+    bw.position.y = bwGeo.parameters.height / 2;
+    building.add(bw);
+    
+    // Window reveals (depth)
+    for (let w = 0; w < 4; w++) {
+      for (let h = 0; h < 3; h++) {
+        const wwGeo = new THREE.BoxGeometry(3, 5, 2);
+        const wwMat = new THREE.MeshLambertMaterial({ color: 0xffa07a });
+        const window = new THREE.Mesh(wwGeo, wwMat);
+        window.position.y = 3 + h * 6;
+        window.position.x = -8 + w * 4;
+        building.add(window);
+      }
+    }
+    
+    building.position.x = (i - 7) * 220;
+    building.position.z = -30;
+    building.position.y = 0;
+    building.castShadow = true;
+    promenade.add(building);
+  }
+  
+  promenade.position.set(1500, 0, -1200);
+  city.add(promenade);
+  
+  // Motorway
+  const motorway = new THREE.Group();
+  
+  const mwGeo = new THREE.BoxGeometry(20000, roadWidth, roadWidth);
+  const mwMat = new THREE.MeshLambertMaterial({ color: 0x2c3e50 });
+  const mwSurface = new THREE.Mesh(mwGeo, mwMat);
+  mwSurface.position.y = roadWidth / 2;
+  motorway.add(mwSurface);
+  
+  const mkGeo = new THREE.BoxGeometry(200, 0.5, roadWidth - 20);
+  const mkMat = new THREE.MeshLambertMaterial({ color: 0xf0f0f0 });
+  for (let m = 0; m < 200; m++) {
+    const mk = new THREE.Mesh(mkGeo, mkMat);
+    mk.position.y = roadWidth / 2;
+    mk.position.z = -20000 / 200 * m;
+    motorway.add(mk);
+  }
+  
+  motorway.position.x = 2000;
+  motorway.position.z = -2000;
+  motorway.position.y = 0;
+  motorway.castShadow = true;
+  city.add(motorway);
+  
+  return city;
+}
+
+// === VEHICLES ===
+
+function createCar(x, z, color) {
+  const car = new THREE.Group();
+  
+  const bodyGeo = new THREE.BoxGeometry(4, 1.5, 2);
+  const bodyMat = new THREE.MeshLambertMaterial({ color: color || 0x1a5a7a });
+  const body = new THREE.Mesh(bodyGeo, bodyMat);
+  car.add(body);
+  
+  const windowGeo = new THREE.BoxGeometry(3.5, 1, 1.5);
+  const windowMat = new THREE.MeshLambertMaterial({ color: 0x87ceeb, transparent: true, opacity: 0.8 });
+  const window = new THREE.Mesh(windowGeo, windowMat);
+  window.position.y = 0.8;
+  car.add(window);
+  
+  const wheelGeo = new THREE.SphereGeometry(0.6, 8, 8);
+  const wheelMat = new THREE.MeshLambertMaterial({ color: 0x333333 });
+  for (let w = 0; w < 4; w++) {
+    const wheel = new THREE.Mesh(wheelGeo, wheelMat);
+    const wx = (w % 2 - 0.5) * 2;
+    const wz = (Math.floor(w / 2) - 0.5) * 1.5;
+    wheel.position.y = -0.6;
+    wheel.position.x = wx;
+    wheel.position.z = wz;
+    car.add(wheel);
+  }
+  
+  car.position.x = x;
+  car.position.z = z;
+  car.position.y = 0;
+  car.rotation.y = Math.random() * Math.PI / 2;
+  car.castShadow = true;
+  return car;
+}
+
+function createTaxi(x, z) {
+  const taxi = new THREE.Group();
+  
+  const bodyGeo = new THREE.BoxGeometry(3.5, 1.5, 4);
+  const bodyMat = new THREE.MeshLambertMaterial({ color: 0xf08080 });
+  const body = new THREE.Mesh(bodyGeo, bodyMat);
+  taxi.add(body);
+  
+  const roofGeo = new THREE.BoxGeometry(3.5, 1.2, 2.5);
+  const roofMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+  const roof = new THREE.Mesh(roofGeo, roofMat);
+  roof.position.y = 1.8;
+  taxi.add(roof);
+  
+  const wheelGeo = new THREE.SphereGeometry(0.6, 8, 8);
+  const wheelMat = new THREE.MeshLambertMaterial({ color: 0x333333 });
+  for (let w = 0; w < 4; w++) {
+    const wheel = new THREE.Mesh(wheelGeo, wheelMat);
+    const wx = (w % 2 - 0.5) * 1.8;
+    const wz = (Math.floor(w / 2) - 0.5) * 1.3;
+    wheel.position.y = -0.6;
+    wheel.position.x = wx;
+    wheel.position.z = wz;
+    taxi.add(wheel);
+  }
+  
+  taxi.position.x = x;
+  taxi.position.z = z;
+  taxi.position.y = 0;
+  taxi.castShadow = true;
+  return taxi;
+}
+
+// === ANIMATION & SIMULATION CLOCK ===
+
+// One full day/night cycle = 10 minutes real time, but independent
+let realStartTime = Date.now();
+
+function animate(delta) {
+  // Traffic clock - independent but synced
+  clock.time += delta * clock.speed;
+  
+  // Day/night cycle - 10 min real = full cycle
+  const realElapsed = Date.now() - realStartTime;
+  dayNight.phase = (realElapsed / 600000) % 2; // 600000 = 10 min in seconds... wait
+  // Actually: 10 minutes real time = full cycle
+  // So phase = (realTime % 600000) / 600000 * 2 * Math.PI
+  // Let me recalculate
+  const cycleMs = 600000; // 10 minutes
+  dayNight.phase = ((realElapsed % cycleMs) / cycleMs) * 2 * Math.PI;
+  
+  // Update all moving elements
+  updateShips(delta);
+  updateTrains(delta);
+  updateTrams(delta);
+  updatePlanes(delta);
+  updateMetros(delta);
+  updateCityVehicles(delta);
+  
+  // Update day/night lighting
+  updateDayNight();
+  
+  // Update stats
+  updateHubStats();
+  
+  orbitControls.update();
+  renderer.render(scene, camera);
+  
+  requestAnimationFrame(animate);
+}
+
+// Ship animation
+let shipPhase = 0;
+function updateShips(delta) {
+  // Cruise ships at berths and sailing
+  if (hubData.ships.length === 0) initShips();
+  
+  shipPhase += delta * 0.05;
+  
+  hubData.ships.forEach((ship, i) => {
+    // Animate specific features
+    if (ship.userData && ship.userData.isSailing) {
+      // Ship sailing forward along channel
+      const channelProgress = (clock.time % 200) / 200; // 200s crossing time
+      ship.position.z = ship.userData.startZ - channelProgress * 1500;
+      ship.position.x = ship.userData.startX * Math.sin(channelProgress * Math.PI * 2);
+      
+      // Sound would play here
+    } else {
+      // At berth - subtle motion
+      ship.rotation.z = Math.sin(shipPhase * 2 + i) * 0.02;
+    }
+  });
+}
+
+// Ship initialization - 5 cruise ships + 4 container ships
+function initShips() {
+  // Cruise ships at port
+  const cruiseShipData = [
+    { name: 'MSC Preziosa', length: 333, width: 38, type: 'cruise', atBerth: true },
+    { name: 'MSC Grandiosa', length: 331, width: 43, type: 'cruise', atBerth: true },
+    { name: 'Icon of the Seas', length: 365, width: 48, type: 'cruise', atBerth: true, hasAquaDome: true },
+    { name: 'Rotterdam', length: 300, width: 35, type: 'cruise', atBerth: true },
+    { name: 'Celebrity Edge', length: 306, width: 39, type: 'cruise', atBerth: true }
+  ];
+  
+  const containerShipData = [
+    { name: 'MSC Irina', length: 400, width: 61, type: 'container' },
+    { name: 'MSC Gülsün', length: 400, width: 62, type: 'container' },
+    { name: 'MSC Oscar', length: 395, width: 59, type: 'container' },
+    { name: 'MSC Daniela', length: 366, width: 51, type: 'container' }
+  ];
+  
+  // Position ships at port
+  const portX = -1500;
+  const portZ = -100;
+  
+  let idx = 0;
+  cruiseShipData.forEach(shipData => {
+    const ship = createCruiseShip(shipData);
+    ship.userData = { 
+      isSailing: false,
+      startX: ship.position.x,
+      startZ: ship.position.z,
+      type: shipData.type
+    };
+    
+    // Position at berth
+    ship.position.set(
+      portX + (idx % 2) * 100,
+      1, // Waterline
+      portZ - (Math.floor(idx / 2) * 80)
+    );
+    ship.rotation.y = Math.PI / 2;
+    ship.castShadow = true;
+    ship.receiveShadow = true;
+    scene.add(ship);
+    hubData.ships.push(ship);
+    idx++;
+  });
+  
+  containerShipData.forEach(shipData => {
+    const ship = createContainerShip(shipData);
+    ship.userData = { 
+      isSailing: false,
+      startX: ship.position.x,
+      startZ: ship.position.z,
+      type: shipData.type
+    };
+    
+    ship.position.set(
+      portX + 300 + (idx % 2) * 100,
+      1,
+      portZ - (Math.floor(idx / 2) * 80) - 50
+    );
+    ship.rotation.y = Math.PI / 2;
+    ship.castShadow = true;
+    ship.receiveShadow = true;
+    scene.add(ship);
+    hubData.containerShips = hubData.containerShips || [];
+    hubData.containerShips.push(ship);
+    idx++;
+  });
+  
+  // Start first ship leaving within 2 minutes
+  setTimeout(() => {
+    if (hubData.ships.length > 0) {
+      hubData.ships[0].userData.isSailing = true;
+    }
+  }, 30000); // 30s into simulation
+}
+
+// Train animation
+function updateTrains(delta) {
+  if (!hubData.trains) initTrains();
+  
+  hubData.trains.forEach(train => {
+    if (train.userData && train.userData.moving) {
+      // Move train along track
+      train.userData.position += delta * train.userData.speed * clock.speed;
+      train.position.z = train.userData.startZ - train.userData.position;
+      train.position.x = train.userData.startX;
+      
+      // Check if arrived at platform
+      if (train.userData.position >= train.userData.platformLength) {
+        train.userData.moving = false;
+        train.userData.atPlatform = true;
+        // Open doors after pause
+        setTimeout(() => {
+          train.userData.doorsOpen = true;
+        }, 500);
+        // Leave after dwell time
+        setTimeout(() => {
+          train.userData.moving = true;
+          train.userData.atPlatform = false;
+          train.userData.doorsOpen = false;
+        }, 3000);
+      }
+    }
+  });
+}
+
+function initTrains() {
+  hubData.trains = [];
+  
+  // Upper level trains
+  for (let i = 0; i < 4; i++) {
+    const train = createUpperLevelTrain();
+    train.userData = {
+      moving: i % 2 === 0,
+      speed: 50,
+      platformLength: 350,
+      startZ: train.position.z,
+      startX: train.position.x
+    };
+    if (train.userData.moving) {
+      train.userData.position = 0;
+    }
+    train.position.y = 25;
+    scene.add(train);
+    hubData.trains.push(train);
+  }
+  
+  // Lower level trains
+  for (let i = 0; i < 4; i++) {
+    const train = createLowerLevelTrain();
+    train.userData = {
+      moving: i % 2 === 0,
+      speed: 40,
+      platformLength: 400,
+      startZ: train.position.z,
+      startX: train.position.x
+    };
+    if (train.userData.moving) {
+      train.userData.position = 0;
+    }
+    train.position.y = 27;
+    scene.add(train);
+    hubData.trains.push(train);
+  }
+  
+  // Metro trains
+  if (!hubData.metros) {
+    hubData.metros = [];
+    for (let line = 0; line < 2; line++) {
+      for (let t = 0; t < 2; t++) {
+        const metroTrain = new THREE.Group();
+        for (let c = 0; c < 3; c++) {
+          const mcar = new THREE.Group();
+          const mcarGeo = new THREE.BoxGeometry(40, 5, 15);
+          const mcarMat = new THREE.MeshLambertMaterial({ color: [0x00a8e1, 0xff6600][line] });
+          const mcarBody = new THREE.Mesh(mcarGeo, mcarMat);
+          mcarBody.position.y = 2.5;
+          mcar.add(mcarBody);
+          const mwinGeo = new THREE.BoxGeometry(36, 4, 13);
+          const mwinMat = new THREE.MeshLambertMaterial({ color: 0x87ceeb, transparent: true, opacity: 0.8 });
+          const mwin = new THREE.Mesh(mwinGeo, mwinMat);
+          mwin.position.y = 4.5;
+          mcar.add(mwin);
+          mcar.position.x = (c - 1) * 45;
+          mcar.castShadow = true;
+          metroTrain.add(mcar);
+        }
+        metroTrain.position.y = 25;
+        metroTrain.userData = {
+          moving: true,
+          speed: 80,
+          startZ: metroTrain.position.z,
+          startX: metroTrain.position.x
+        };
+        metroTrain.userData.position = t * 200;
+        scene.add(metroTrain);
+        hubData.metros.push(metroTrain);
+      }
+    }
+  }
+}
+
+// Tram animation
+function updateTrams(delta) {
+  if (!hubData.trams) initTram();
+  
+  hubData.trams.forEach(tramCar => {
+    if (tramCar.userData && tramCar.userData.moving) {
+      tramCar.userData.position += delta * 100 * clock.speed;
+      
+      // Loop the tram
+      if (tramCar.userData.position > 4500) {
+        tramCar.userData.position = -500;
+      }
+      
+      tramCar.position.x = -4000 + tramCar.userData.position;
+      // Rotate wheels
+      tramCar.children[0].rotation.z += delta * 5;
+    }
+  });
+}
+
+function initTram() {
+  hubData.trams = [];
+  
+  // Create 3 tram cars running
+  for (let t = 0; t < 3; t++) {
+    const tramCar = new THREE.Group();
+    tramCar.index = t;
+    
+    // Track
+    const track = new THREE.Mesh(
+      new THREE.BoxGeometry(8, 2, 4000),
+      new THREE.MeshLambertMaterial({ color: 0xffffff })
+    );
+    track.position.y = 1;
+    tramCar.add(track);
+    
+    // Car body
+    const carBody = new THREE.Mesh(
+      new THREE.BoxGeometry(25, 4, 15),
+      new THREE.MeshLambertMaterial({ color: 0x00a8e1 })
+    );
+    carBody.position.y = 2;
+    tramCar.add(carBody);
+    
+    const carWindows = new THREE.Mesh(
+      new THREE.BoxGeometry(21, 3, 13),
+      new THREE.MeshLambertMaterial({ color: 0x87ceeb, transparent: true, opacity: 0.8 })
+    );
+    carWindows.position.y = 3.5;
+    tramCar.add(carWindows);
+    
+    // Destination display
+    const destDisplay = new THREE.Mesh(
+      new THREE.BoxGeometry(8, 1, 1),
+      new THREE.MeshLambertMaterial({ color: 0xff0000 })
+    );
+    destDisplay.position.y = 4.5;
+    destDisplay.position.x = 12;
+    tramCar.add(destDisplay);
+    
+    tramCar.userData = {
+      moving: true,
+      position: -2000 + t * 500
+    };
+    tramCar.position.x = -2000 + t * 500;
+    tramCar.position.z = -100;
+    tramCar.position.y = 0;
+    tramCar.castShadow = true;
+    scene.add(tramCar);
+    hubData.trams.push(tramCar);
+  }
+}
+
+// Plane animation
+function updatePlanes(delta) {
+  if (!hubData.aircraft) initAirportPlanes();
+  
+  hubData.aircraft.forEach(plane => {
+    if (plane.userData && plane.userData.flightPhase) {
+      const phase = plane.userData.flightPhase;
+      const speed = plane.userData.speed;
+      
+      if (phase === 'approach') {
+        // On glide path to runway
+        plane.position.z = plane.userData.startZ - phase * 3000;
+        plane.position.x = plane.userData.runwayX;
+        plane.position.y = 100 + Math.sin(phase * Math.PI) * 200; // sine wave glide
+        
+        if (phase >= 1) {
+          plane.userData.flightPhase = 'landing';
+          // Touchdown effect
+        }
+      } else if (phase === 'landing') {
+        // Touchdown and rollout
+        plane.position.y = 5; // Gear down
+        if (phase >= 1.5) {
+          plane.userData.flightPhase = 'rollout';
+        }
+      } else if (phase === 'rollout') {
+        // Taxi to stand
+        plane.position.z = plane.userData.standZ;
+        if (phase >= 2) {
+          plane.userData.flightPhase = 'taxiToStand';
+        }
+      } else if (phase === 'taxiToStand') {
+        // Arrive at stand
+        if (phase >= 2.5) {
+          plane.userData.flightPhase = 'atStand';
+          // Open doors, boarding
+          plane.userData.boarding = true;
+        }
+      } else if (phase === 'atStand') {
+        // Boarding in progress
+        if (phase >= 3.5) {
+          plane.userData.flightPhase = 'boardingComplete';
+        }
+      } else if (phase === 'boardingComplete') {
+        // Pushback
+        plane.userData.flightPhase = 'pushback';
+      } else if (phase === 'pushback') {
+        // Taxi to runway
+        plane.userData.flightPhase = 'taxiToRunway';
+      } else if (phase === 'taxiToRunway') {
+        // Hold short
+        plane.userData.flightPhase = 'holdShort';
+      } else if (phase === 'holdShort') {
+        // Takeoff
+        if (phase >= 4.5) {
+          plane.userData.flightPhase = 'takeoff';
+        }
+      } else if (phase === 'takeoff') {
+        // Climb out
+        plane.position.y = 100 + (phase - 4.5) * 500;
+        if (phase >= 6) {
+          plane.userData.flightPhase = 'climbout';
+          // Remove plane or send on next cycle
+        }
+      }
+      
+      plane.userData.position += delta * speed * clock.speed;
+    }
+  });
+}
+
+function initAirportPlanes() {
+  hubData.aircraft = [];
+  
+  // 4 types of aircraft
+  const aircraftTypes = [
+    { name: 'RegionalJet', length: 30, width: 25, count: 2 },
+    { name: 'BusinessJet', length: 18, width: 15, count: 2 },
+    { name: 'WideBody', length: 60, width: 60, count: 1 },
+    { name: 'Turboprop', length: 35, width: 30, count: 2 }
+  ];
+  
+  // Position at airport
+  const airportX = -1500;
+  const airportZ = 2000;
+  
+  aircraftTypes.forEach((type, tIdx) => {
+    for (let i = 0; i < type.count; i++) {
+      const plane = new THREE.Group();
+      plane.type = type.name;
+      plane.userData = {
+        flightPhase: 'approach',
+        speed: 200 + Math.random() * 50,
+        startZ: airportZ + 5000,
+        startX: airportX + Math.random() * 500,
+        runwayX: airportX + 1000,
+        standZ: airportZ - 200,
+        boarding: false
+      };
+      
+      // Simple tube fuselage
+      const fuseGeo = new THREE.CylinderGeometry(type.width / 2, type.width / 2 + 5, type.length, 12);
+      const fuseMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+      const fuselage = new THREE.Mesh(fuseGeo, fuseMat);
+      fuselage.position.y = 5;
+      plane.add(fuselage);
+      
+      // Wings
+      const wingGeo = new THREE.BoxGeometry(type.width * 1.5, 8, type.length * 0.2);
+      const wingMat = new THREE.MeshLambertMaterial({ color: 0x888888 });
+      const wing = new THREE.Mesh(wingGeo, wingMat);
+      wing.position.y = 5;
+      wing.position.z = type.length * 0.1;
+      plane.add(wing);
+      
+      // Engines (under wing for regional, rear for others)
+      if (type.name !== 'WideBody') {
+        const engineGeo = new THREE.CylinderGeometry(3, 3, 8, 8);
+        const engineMat = new THREE.MeshLambertMaterial({ color: 0x333333 });
+        const engine = new THREE.Mesh(engineGeo, engineMat);
+        engine.position.y = 2;
+        engine.position.z = type.length * 0.15;
+        engine.position.x = type.width * 0.4;
+        plane.add(engine);
+        const engine2 = engine.clone();
+        engine2.position.x = -type.width * 0.4;
+        plane.add(engine2);
+      }
+      
+      // Landing gear
+      const gearGeo = new THREE.BoxGeometry(6, 2, 4);
+      const gearMat = new THREE.MeshLambertMaterial({ color: 0x333333 });
+      const gear = new THREE.Mesh(gearGeo, gearMat);
+      gear.position.y = 1;
+      gear.position.z = -type.length * 0.1;
+      plane.add(gear);
+      
+      plane.position.set(
+        plane.userData.startX,
+        50, // High initially for approach
+        plane.userData.startZ
+      );
+      plane.castShadow = true;
+      scene.add(plane);
+      hubData.aircraft.push(plane);
+    }
+  });
+  
+  // Schedule first landing within first minute
+  setTimeout(() => {
+    if (hubData.aircraft.length > 0) {
+      hubData.aircraft[0].userData.flightPhase = 'approach';
+    }
+  }, 30000);
+}
+
+// Metro animation
+function updateMetros(delta) {
+  if (!hubData.metros) return;
+  
+  hubData.metros.forEach(line => {
+    line.children.forEach(station => {
+      // Animate people on platforms
+      if (station.userData) {
+        station.userData.waitingCount = (station.userData.waitingCount || 0) + delta * 2;
+      }
+    });
+    
+    line.children.filter(c => c.userData && c.userData.isTrain).forEach(train => {
+      if (train.userData && train.userData.moving) {
+        train.userData.position += delta * train.userData.speed * clock.speed;
+        
+        // Loop
+        if (train.userData.position > 6000) {
+          train.userData.position = 0;
+        }
+        
+        train.position.z = -3000 + train.userData.position;
+      }
+    });
+  });
+}
+
+// City vehicles
+function updateCityVehicles(delta) {
+  // Update cars
+  if (!hubData.cars) initCityCars();
+  
+  hubData.cars.forEach(car => {
+    if (car.userData && car.userData driving) {
+      car.position.z += delta * 50 * clock.speed;
+      if (car.position.z > 3000) {
+        car.position.z = -3000;
+        car.position.x = (Math.random() - 0.5) * 2000;
+      }
+    }
+  });
+  
+  // Buses
+  if (!hubData.buses) initCityBuses();
+  hubData.buses.forEach(bus => {
+    if (bus.userData && bus.userData.moving) {
+      bus.position.z += delta * 30 * clock.speed;
+      if (bus.position.z > 3000) {
+        bus.position.z = -500; // Loop past park
+      }
+    }
+  });
+  
+  // Traffic light control at intersections
+  updateTrafficLights(delta);
+}
+
+// Traffic lights
+function updateTrafficLights(delta) {
+  // Simple traffic light timing based on clock
+  const lightCycle = clock.time % 120; // 2 min cycle
+  
+  // Find all traffic light groups in scene and update
+  // This is simplified - in real code would track specific lights
+}
+
+// Day/night cycle
+function updateDayNight() {
+  const phase = dayNight.phase;
+  
+  // Adjust lighting based on time of day
+  const hourProgress = phase / (2 * Math.PI);
+  
+  // Sun/moon position
+  const sunY = 500 * Math.sin(phase);
+  const sunX = 500 * Math.cos(phase);
+  sunLight.position.set(sunX, sunY + 200, 500);
+  
+  // Ambient color shift
+  const dayColor = new THREE.Color(0xffffff);
+  const nightColor = new THREE.Color(0x0a0a15);
+  const mixedColor = dayColor.lerp(nightColor, hourProgress);
+  ambient.color.mix(nightColor, hourProgress);
+  ambient.updateColors();
+  
+  // Fog/haze for distance depth
+  const hazeAmount = hourProgress * 0.3;
+  renderer.fog = new THREE.FogExp2(0x1a1a2a, hazeAmount);
+}
+
+// HUB_STATS
+function updateHubStats() {
+  // Count everything real-time
+  let buildings = 0;
+  let cruiseShips = 0;
+  let containerShips = 0;
+  let aircraft = 0;
+  let trains = 0;
+  let metros = 0;
+  let trams = 0;
+  let buses = 0;
+  let cars = 0;
+  let people = 0;
+  let drawCalls = 0; // approximate
+  let triangles = 0; // approximate
+  
+  // Count from scene
+  function countObjects(obj, depth = 0) {
+    if (!obj) return;
+    
+    if (obj.isMesh) {
+      triangles += obj.geometry.index ? obj.geometry.index.count / 3 * 2 : 2 * 3;
+      
+      if (obj.name && obj.name.includes('Building')) buildings++;
+      if (obj.name && obj.name.includes('Ship') && obj.userData && obj.userData.type === 'cruise') cruiseShips++;
+      if (obj.name && obj.name.includes('Ship') && obj.userData && obj.userData.type === 'container') containerShips++;
+    }
+    
+    if (obj.children) {
+      obj.children.forEach(child => countObjects(child, depth + 1));
+    }
+  }
+  
+  countObjects(scene);
+  
+  // Approximate draw calls (each mesh is roughly one)
+  drawCalls = (buildings + cruiseShips + containerShips + aircraft + trains + metros + trams + buses + cars) * 2;
+  
+  // People estimate
+  people = buildings * 50 + cruiseShips * 3000 + containerShips * 200;
+  
+  hubData.buildings = buildings;
+  hubData.cruiseShips = cruiseShips;
+  hubData.containerShips = containerShips;
+  hubData.aircraft = aircraft;
+  hubData.trains = trains;
+  hubData.metros = metros;
+  hubData.trams = trams;
+  hubData.buses = buses;
+  hubData.cars = cars;
+  hubData.people = people;
+  hubData.drawCalls = drawCalls;
+  hubData.triangles = triangles;
+  
+  // Update UI
+  const statsDiv = document.getElementById('stats');
+  if (statsDiv) {
+    statsDiv.innerHTML = `
+      Buildings: ${buildings}<br>
+      Cruise Ships: ${cruiseShips}<br>
+      Container Ships: ${containerShips}<br>
+      Aircraft: ${aircraft}<br>
+      Trains: ${trains}<br>
+      Metros: ${metros}<br>
+      Trams: ${trams}<br>
+      Buses: ${buses}<br>
+      Cars: ${cars}<br>
+      People: ${people.toLocaleString()}<br>
+      Draw Calls: ${drawCalls}<br>
+      Triangles: ~${triangles.toLocaleString()}
+    `;
+  }
+  
+  window.HUB_STATS = {
+    buildings,
+    cruiseShips,
+    containerShips,
+    aircraft,
+    trains,
+    metros,
+    trams,
+    buses,
+    cars,
+    people,
+    drawCalls,
+    triangles
+  };
+}
+
+// Navigation modes
+function toggleWalkMode() {
+  walkMode.enabled = !walkMode.enabled;
+  
+  if (walkMode.enabled) {
+    // Switch to pointer lock
+    pointerLockControls.lock();
+    document.body.style.cursor = 'none';
+  } else {
+    document.body.style.cursor = 'default';
+  }
+}
+
+function setSpeed(speed) {
+  clock.speed = speed;
+  document.querySelectorAll('#controls .btn').forEach(btn => {
+    btn.classList.toggle('active', parseInt(btn.innerMatch) === speed || (btn.innerText.includes('×') && parseInt(btn.innerText) === speed));
+  });
+}
+
+function pause() {
+  clock.paused = !clock.paused;
+  document.getElementById('controls').querySelector('.btn:last-child').classList.toggle('active', clock.paused);
+}
+
+// Initial view
+function view(viewName) {
+  // Simple camera positioning for different views
+  const positions = {
+    overview: { x: 0, y: 500, z: 1000 },
+    cruise: { x: -1500, y: 50, z: -100 },
+    container: { x: 1500, y: 50, z: -100 },
+    station: { x: 0, y: 50, z: 0 },
+    upper: { x: 0, y: 100, z: 0 },
+    lower: { x: 0, y: -30, z: 0 },
+    metro: { x: 200, y: 50, z: -100 },
+    airport: { x: -1500, y: 300, z: 2000 },
+    runway: { x: 0, y: 1000, z: 0 },
+    city: { x: 0, y: 300, z: 0 },
+    tram: { x: -1500, y: 50, z: -100 }
+  };
+  
+  const pos = positions[viewName] || positions.overview;
+  camera.position.set(pos.x, pos.y, pos.z);
+  orbitControls.target.set(0, 0, 0);
+  orbitControls.update();
+}
+
+// Startup
+realStartTime = Date.now();
+initShips();
+initTrains();
+initCityCars();
+initCityBuses();
+
+// Start animation loop
+requestAnimationFrame(animate);
+
+// Make controls global
+window.toggleWalkMode = toggleWalkMode;
+window.setSpeed = setSpeed;
+window.pause = pause;
+window.view = view;
+
+// Handle pointer lock state changes
+document.addEventListener('pointerchange', () => {
+  // Pointer lock state changed
+});
+
+// Keyboard controls
+document.addEventListener('keydown', (e) => {
+  if (e.code === 'Space') {
+    // Space = jump / up in walk mode
+    if (walkMode.enabled && pointerLockControls.isLocked) {
+      camera.position.y += 5;
+    }
+  }
+  if (e.code === 'KeyE' || e.code === 'ArrowUp') {
+    // E/Up = forward
+  }
+  if (e.code === 'KeyQ' || e.code === 'ArrowDown') {
+    // Q/Down = down
+  }
+  if (e.code === 'ShiftLeft') {
+    // Shift = run
+  }
+});
+
+// Click to start pointer lock on mobile/touch
+canvas.addEventListener('click', () => {
+  pointerLockControls.requestLock();
+});
+
+// Hide/show UI
+document.getElementById('ui').style.display = 'block';
+
+console.log('Transport Hub Benchmark starting...');
+console.log('Use mouse to orbit, click to walk, WASD to navigate');
+</script>
+</body>
+</html>
