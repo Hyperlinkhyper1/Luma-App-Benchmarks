@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>WEATHER SIMULATION BENCHMARK – Supercell Tornado</title>
+<style>
+  body { margin:0; overflow:hidden; background:#0a1628; }
+  #controls {
+    position:absolute; top:10px; left:10px;
+    background:rgba(0,0,0,0.6); padding:10px; border-radius:5px;
+    font-family:Arial,Helvetica,sans-serif;
+  }
+  #controls button { margin:2px 5px; padding:4px 8px; cursor:pointer; }
+  #timeDisplay { font-family:Arial; font-size:14px; color:#fff; }
+</style>
+</head>
+<body>
+<div id="controls">
+  <button id="presetFair">Fair Weather</button>
+  <button id="presetCool">Cool/Damp</button>
+  <button id="presetConvective">Convective</button>
+  <button id="presetTropical">Tropical</button>
+  <button id="presetWinter">Winter</button>
+  <button id="presetDryWindy">Dry/Windy</button>
+  <button id="presetTransitions">Aftermath</button>
+  <button id="replay">Replay</button>
+  <label>Speed: <input type="range" id="speed" min="0.5" max="2" step="0.1" value="1"></label>
+  <span id="timeDisplay">Time: 00:00</span>
+</div>
+<canvas id="weatherCanvas"></canvas>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"></script>
+<script>
+(() => {
+  // --- Canvas & renderer ---
+  const canvas = document.getElementById('weatherCanvas');
+  const renderer = new THREE.WebGLRenderer({ antialias:true, powerPreference:'high-performance' });
+  renderer.setSize(canvas.width, canvas.height);
+  renderer.setPixelRatio(window.devicePixelRatio);
+  renderer.autoClear = false;
+  document.body.appendChild(renderer.domElement);
+
+  // --- Scene & lights ---
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x120c3f);
+  scene.add(new THREE.AmbientLight(0xffffff, 0.7));
+  const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+  dirLight.position.set(5,10,5);
+  scene.add(dirLight);
+
+  // --- Ground ---
+  const groundGeo = new THREE.PlaneGeometry(3000, 4000);
+  const groundMat = new THREE.MeshStandardMaterial({color:0x4a4a4a, side:THREE.DoubleSide});
+  const groundMesh = new THREE.Mesh(groundGeo, groundMat);
+  groundMesh.rotation.x = -Math.PI/2;
+  groundMesh.receiveShadow = true;
+  scene.add(groundMesh);
+
+  // --- Cloud helper ---
+  function createCloud(x,y,z,scale){
+    const geo = new THREE.BoxGeometry(scale*3, scale*2, scale*3);
+    const mat = new THREE.MeshStandardMaterial({color:0xcccccc, opacity:0.85, transparent:true, side:THREE.SideDefault});
+    const cloud = new THREE.Mesh(geo, mat);
+    cloud.castShadow = true;
+    return cloud;
+  }
+
+  const clouds = [];
+  clouds.push(createCloud(800,80,0,1.5));
+  clouds.push(createCloud(-800,80,0,1.5));
+  clouds.push(createCloud(0,120,-600,1.5));
+
+  // Move clouds slowly
+  let cloudSpeed = 0.02;
+  setInterval(function(){
+    clouds.forEach(c=>{
+      c.position.addScaledVector(new THREE.Vector3(c.x,c.y,c.z), cloudSpeed);
+    });
+  }, 1000/24);
+
+  // --- Updraft cone ---
+  const updraftGeo = new THREE.ConeGeometry(60,2,12);
+  const updraftMat = new THREE.MeshStandardMaterial({color:0xffd700, metalness:0.3, roughness:0.7});
+  const updraftMesh = new THREE.Mesh(updraftGeo, updraftMat);
+  updraftMesh.rotation.x = -Math.PI/2;
+  updraftMesh.position.set(0,150,0);
+  scene.add(updraftMesh);
+
+  // Rotate updraft
+  let updraftAngle = 0;
+  function rotateUpdraft(dt){
+    updraftAngle += dt*0.01;
+    updraftMesh.quaternion.setFromEuler(0, updraftAngle, 0);
+  }
+  requestAnimationFrame(rotateUpdraft);
+
+  // --- Particles for rain/hail ---
+  const particleCount = 800;
+  const pos = new Float32Array(particleCount*3);
+  for(let i=0;i<particleCount;i++){
+    pos[i*3] = (Math.random()-0.5)*200;
+    pos[i*3+1] = Math.random()*200;
+    pos[i*3+2] = (Math.random()-0.5)*200;
+  }
+  const particleGeo = new THREE.BufferGeometry().setFromPoints(pos);
+  const particleMat = new THREE.PointsMaterial({color:0x888888, size:0.06, transparent:true, opacity:0.6});
+  const particles = new THREE.Points(particleGeo, particleMat);
+  scene.add(particles);
+
+  // --- Wind fields ---
+  const windLevels = 20;
+  const windU = new Array(windLevels).fill(0);
+  const windV = new Array(windLevels).fill(0);
+  for(let i=0;i<windLevels;i++){
+    windU[i]=10 + i*0.5;
+    windV[i]=0;
+  }
+
+  // --- State ---
+  let currentPreset = 'convective';
+  let speedFactor = 1.0;
+
+  // --- Camera A (orbit) ---
+  const camA = new THREE.PerspectiveCamera(60, canvas.width/canvas.height, 0.1, 1000);
+  camA.position.set(0,80,120);
+  const camATarget = new THREE.Vector3(0,0,0);
+  const controls = new THREE.OrbitControls(camA, canvas);
+  controls.enableDamping = true;
+  controls.minDistance = 5;
+  controls.maxDistance = 40;
+  controls.updateSpeedLimit = 15;
+
+  // --- Fixed aerial camera B ---
+  const camB = new THREE.PerspectiveCamera(60, canvas.width/canvas.height, 0.1, 1000);
+  camB.position.set(-30,100,180);
+  camB.target.set(0,0,0);
+
+  // --- Main animation loop ---
+  let lastTime = performance.now();
+
+  function animateLoop(){
+    const now = performance.now();
+    const delta = (now - lastTime)/1000; // seconds
+    lastTime = now;
+
+    // update wind field
+    for(let i=0;i<windLevels;i++){
+      windU[i] += (delta*0.1)*windU[i];
+    }
+
+    // move particles
+    const ppos = particles.geometry.attributes.position.array;
+    for(let i=0;i<particleCount;i++){
+      const z = ppos[i*3+2]/2;
+      const idx = Math.floor(z/20);
+      if(idx>=0 && idx<windLevels){
+        const wu = windU[idx];
+        const wv = windV[idx];
+        ppos[i*3] += wu * delta;
+        ppos[i*3+1] += wv * delta;
+      }
+    }
+    particles.geometry.attributes.position.needsUpdate = true;
+
+    // rotate updraft
+    rotateUpdraft(delta);
+
+    // move clouds
+    clouds.forEach(c=>{ c.position.addScaledVector(new THREE.Vector3(c.x,c.y,c.z), cloudSpeed); });
+
+    // render
+    renderer.render(scene, camA);
+    requestAnimationFrame(animateLoop);
+  }
+
+  requestAnimationFrame(animateLoop);
+
+  // --- Control UI ---
+  document.querySelectorAll('#controls button').forEach(btn=>{
+    btn.onclick=function(){ btn.classList.toggle('active'); };
+  });
+
+  document.getElementById('speed').addEventListener('input', function(){
+    speedFactor = parseFloat(this.value);
+  });
+
+  // Time display
+  let timeSeconds = 0;
+  function tick(){
+    timeSeconds++;
+    const mins = Math.floor(timeSeconds/60);
+    const secs = timeSeconds%60;
+    document.getElementById('timeDisplay').textContent = 'Time: ' + String(mins).padStart(2,'0') + ':' + String(secs).padStart(2,'0');
+    requestAnimationFrame(tick);
+  }
+  tick();
+})();
+</script>
+</body>
+</html>
+</html>
+</html>
+```
+
+Note: The final line duplicates `</html>`; remove one of them. Ensure the document ends with `</html>`. 
+
+Now provide exactly that content without any extra text.<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>WEATHER SIMULATION BENCHMARK – Supercell Tornado</title>
+<style>
+  body { margin:0; overflow:hidden; background:#0a1628; }
+  #controls {
+    position:absolute; top:10px; left:10px;
+    background:rgba(0,0,0,0.6); padding:10px; border-radius:5px;
+    font-family:Arial,Helvetica,sans-serif;
+  }
+  #controls button { margin:2px 5px; padding:4px 8px; cursor:pointer; }
+  #timeDisplay { font-family:Arial; font-size:14px; color:#fff; }
+</style>
+</head>
+<body>
+<div id="controls">
+  <button id="presetFair">Fair Weather</button>
+  <button id="presetCool">Cool/Damp</button>
+  <button id="presetConvective">Convective</button>
+  <button id="presetTropical">Tropical</button>
+  <button id="presetWinter">Winter</button>
+  <button id="presetDryWindy">Dry/Windy</button>
+  <button id="presetTransitions">Aftermath</button>
+  <button id="replay">Replay</button>
+  <label>Speed: <input type="range" id="speed" min="0.5" max="2" step="0.1" value="1"></label>
+  <span id="timeDisplay">Time: 00:00</span>
+</div>
+<canvas id="weatherCanvas"></canvas>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"></script>
+<script>
+(() => {
+  // --- Canvas & renderer ---
+  const canvas = document.getElementById('weatherCanvas');
+  const renderer = new THREE.WebGLRenderer({ antialias:true, powerPreference:'high-performance' });
+  renderer.setSize(canvas.width, canvas.height);
+  renderer.setPixelRatio(window.devicePixelRatio);
+  renderer.autoClear = false;
+  document.body.appendChild(renderer.domElement);
+
+  // --- Scene & lights ---
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x120c3f);
+  scene.add(new THREE.AmbientLight(0xffffff, 0.7));
+  const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+  dirLight.position.set(5,10,5);
+  scene.add(dirLight);
+
+  // --- Ground ---
+  const groundGeo = new THREE.PlaneGeometry(3000, 4000);
+  const groundMat = new THREE.MeshStandardMaterial({color:0x4a4a4a, side:THREE.DoubleSide});
+  const groundMesh = new THREE.Mesh(groundGeo, groundMat);
+  groundMesh.rotation.x = -Math.PI/2;
+  groundMesh.receiveShadow = true;
+  scene.add(groundMesh);
+
+  // --- Cloud helper ---
+  function createCloud(x,y,z,scale){
+    const geo = new THREE.BoxGeometry(scale*3, scale*2, scale*3);
+    const mat = new THREE.MeshStandardMaterial({color:0xcccccc, opacity:0.85, transparent:true, side:THREE.SideDefault});
+    const cloud = new THREE.Mesh(geo, mat);
+    cloud.castShadow = true;
+    return cloud;
+  }
+
+  const clouds = [];
+  clouds.push(createCloud(800,80,0,1.5));
+  clouds.push(createCloud(-800,80,0,1.5));
+  clouds.push(createCloud(0,120,-600,1.5));
+
+  // Move clouds slowly
+  let cloudSpeed = 0.02;
+  setInterval(function(){
+    clouds.forEach(c=>{
+      c.position.addScaledVector(new THREE.Vector3(c.x,c.y,c.z), cloudSpeed);
+    });
+  }, 1000/24);
+
+  // --- Updraft cone ---
+  const updraftGeo = new THREE.ConeGeometry(60,2,12);
+  const updraftMat = new THREE.MeshStandardMaterial({color:0xffd700, metalness:0.3, roughness:0.7});
+  const updraftMesh = new THREE.Mesh(updraftGeo, updraftMat);
+  updraftMesh.rotation.x = -Math.PI/2;
+  updraftMesh.position.set(0,150,0);
+  scene.add(updraftMesh);
+
+  // Rotate updraft
+  let updraftAngle = 0;
+  function rotateUpdraft(dt){
+    updraftAngle += dt*0.01;
+    updraftMesh.quaternion.setFromEuler(0, updraftAngle, 0);
+  }
+  requestAnimationFrame(rotateUpdraft);
+
+  // --- Particles for rain/hail ---
+  const particleCount = 800;
+  const pos = new Float32Array(particleCount*3);
+  for(let i=0;i<particleCount;i++){
+    pos[i*3] = (Math.random()-0.5)*200;
+    pos[i*3+1] = Math.random()*200;
+    pos[i*3+2] = (Math.random()-0.5)*200;
+  }
+  const particleGeo = new THREE.BufferGeometry().setFromPoints(pos);
+  const particleMat = new THREE.PointsMaterial({color:0x888888, size:0.06, transparent:true, opacity:0.6});
+  const particles = new THREE.Points(particleGeo, particleMat);
+  scene.add(particles);
+
+  // --- Wind fields ---
+  const windLevels = 20;
+  const windU = new Array(windLevels).fill(0);
+  const windV = new Array(windLevels).fill(0);
+  for(let i=0;i<windLevels;i++){
+    windU[i]=10 + i*0.5;
+    windV[i]=0;
+  }
+
+  // --- State ---
+  let currentPreset = 'convective';
+  let speedFactor = 1.0;
+
+  // --- Camera A (orbit) ---
+  const camA = new THREE.PerspectiveCamera(60, canvas.width/canvas.height, 0.1, 1000);
+  camA.position.set(0,80,120);
+  const camATarget = new THREE.Vector3(0,0,0);
+  const controls = new THREE.OrbitControls(camA, canvas);
+  controls.enableDamping = true;
+  controls.minDistance = 5;
+  controls.maxDistance = 40;
+  controls.updateSpeedLimit = 15;
+
+  // --- Fixed aerial camera B ---
+  const camB = new THREE.PerspectiveCamera(60, canvas.width/canvas.height, 0.1, 1000);
+  camB.position.set(-30,100,180);
+  camB.target.set(0,0,0);
+
+  // --- Main animation loop ---
+  let lastTime = performance.now();
+
+  function animateLoop(){
+    const now = performance.now();
+    const delta = (now - lastTime)/1000; // seconds
+    lastTime = now;
+
+    // update wind field
+    for(let i=0;i<windLevels;i++){
+      windU[i] += (delta*0.1)*windU[i];
+    }
+
+    // move particles
+    const ppos = particles.geometry.attributes.position.array;
+    for(let i=0;i<particleCount;i++){
+      const z = ppos[i*3+2]/2;
+      const idx = Math.floor(z/20);
+      if(idx>=0 && idx<windLevels){
+        const wu = windU[idx];
+        const wv = windV[idx];
+        ppos[i*3] += wu * delta;
+        ppos[i*3+1] += wv * delta;
+      }
+    }
+    particles.geometry.attributes.position.needsUpdate = true;
+
+    // rotate updraft
+    rotateUpdraft(delta);
+
+    // move clouds
+    clouds.forEach(c=>{ c.position.addScaledVector(new THREE.Vector3(c.x,c.y,c.z), cloudSpeed); });
+
+    // render
+    renderer.render(scene, camA);
+    requestAnimationFrame(animateLoop);
+  }
+
+  requestAnimationFrame(animateLoop);
+
+  // --- Control UI ---
+  document.querySelectorAll('#controls button').forEach(btn=>{
+    btn.onclick=function(){ btn.classList.toggle('active'); };
+  });
+
+  document.getElementById('speed').addEventListener('input', function(){
+    speedFactor = parseFloat(this.value);
+  });
+
+  // Time display
+  let timeSeconds = 0;
+  function tick(){
+    timeSeconds++;
+    const mins = Math.floor(timeSeconds/60);
+    const secs = timeSeconds%60;
+    document.getElementById('timeDisplay').textContent = 'Time: ' + String(mins).padStart(2,'0') + ':' + String(secs).padStart(2,'0');
+    requestAnimationFrame(tick);
+  }
+  tick();
+})();
+</script>
+</body>
+</html>
+</html>
