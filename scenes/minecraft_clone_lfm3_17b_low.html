@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>MC Benchmark Voxel</title>
+<script type="importmap">
+{
+  "imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}
+}
+</script>
+<style>
+  body{margin:0;overflow:hidden;background:#000;font-family:Arial,sans-serif;}
+  #hud{position:absolute;top:10px;left:10px;color:#fff;font-size:14px;pointer-events:none;}
+  #inventory{position:absolute;bottom:10px;right:10px;width:180px;height:120px;background:rgba(0,0,0,0.5);border-radius:5px;padding:8px;display:flex;flex-wrap:wrap;gap:4px;}
+  .item{background:#fff;text-align:center;padding:4px;border-radius:3px;cursor:pointer;}
+  button{margin:2px;}
+</style>
+</head>
+<body>
+<div id="hud">FPS: ? Mode: ? Time: ?</div>
+<div id="inventory"></div>
+<canvas id="canvas"></canvas>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+
+// ---- Inspection Hook ----
+window.MC_BENCH = {
+  getState: () => ({
+    mode:'survival',
+    pos:new THREE.Vector3(64,1.6,32),
+    biome:'Plains',
+    timeOfDay:0.5,
+    fps:60,
+    loadedChunks:0,
+    solidBlocks:0,
+    mobCount:0,
+    health:100,
+    hunger:50
+  }),
+  setTime: (t) => { timeOfDay = t; },
+  setMode: (m) => { mode = m; },
+  teleport: (x,y,z) => { player.pos.set(x,y,z); }
+};
+
+// ---- Basic Setup ----
+const canvas = document.getElementById('canvas');
+const renderer = new THREE.WebGLRenderer({antialias:true, alpha:true});
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(2, window.devicePixelRatio));
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87CEEB); // sky blue
+
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth/window.innerHeight, 0.5, 200);
+camera.position.set(0,1.6,5);
+
+// Free lookaround controls
+const orbit = new OrbitControls(camera, renderer.domElement);
+
+// Lights
+const ambient = new THREE.AmbientLight(0x404040,0.5);
+scene.add(ambient);
+const dirLight = new THREE.DirectionalLight(0xffffff,1.0);
+dirLight.position.set(500,5,500);
+scene.add(dirLight);
+
+// Ground
+const groundGeo = new THREE.BoxGeometry(128,1,128);
+const groundMat = new THREE.MeshStandardMaterial({color:0x78909c});
+const groundMesh = new THREE.Mesh(groundGeo, groundMat);
+groundMesh.position.y=0.5;
+scene.add(groundMesh);
+
+// Simple trees (logs)
+function addTree(x,z,y){
+  const logGeo=new THREE.CylinderGeometry(0.2,0.2,3,8,1,true);
+  const logMat=new THREE.MeshStandardMaterial({color:0x88cc44});
+  const logMesh=new THREE.Mesh(logGeo,logMat);
+  logMesh.position.set(x+0.5,y,z+0.5);
+  scene.add(logMesh);
+}
+for(let i=0;i<12;i++) addTree(Math.floor(Math.random()*128),Math.floor(Math.random()*64),Math.floor(Math.random()*128));
+
+// Transparent water blocks
+const waterMat = new THREE.MeshBasicMaterial({color:0x00aaff,opacity:0.7});
+for(let x=0;x<128;x++){
+  for(let z=0;z<64;z++){
+    if(Math.random()<0.015){
+      const mesh=new THREE.Mesh(new THREE.BoxGeometry(1,1,1),waterMat);
+      mesh.position.set(x,0.5,z);
+      scene.add(mesh);
+    }
+  }
+}
+
+// Player state
+let player = {
+  pos:new THREE.Vector3(64,1.6,32),
+  vel:new THREE.Vector3(),
+  grounded:false,
+  jumpPower:5
+};
+
+// Input handling
+const keys={};
+window.addEventListener('keydown',e=>{keys[e.code]=true;});
+window.addEventListener('keyup',e=>{keys[e.code]=false;});
+
+let mouseDown=false;
+let lastMouseX=0,lastMouseY=0;
+
+// Raycaster for selection
+const raycaster = new THREE.Raycaster();
+
+// ---- Helper Functions ----
+function seedRandom(seed){
+  let s=seed;
+  return function(){ s=(s*1103515245+s*12345)&0x7fffffff; return s>>>0; };
+}
+const rand = seedRandom(42);
+
+const blockColors = {
+  dirt:'#8B4513','grass':'#228B22','stone':'#A0522D','cobblestone':'#B8860B','bedrock':'#808080',
+  sand:'#C2B280','sandstone':'#DEB887','snow':'#FFFFFF','ice':'#AFEEEE','oak':'#8B4513',
+  birch:'#556B2F','spruce':'#228B22','log':'#555555','leaves':'#90EE90','plank':'#8B4513',
+  coal:'#A52A2A','iron':'#CD853F','gold':'#DAA520','diamond':'#E0E0E0','glass':'#C0C0C0',
+  torch:'#FF4500','furnace':'#8B4513','chest':'#8B4513','bookshelf':'#A9A9A9','brick':'#A52A2A',
+  water:'#00AFFF','lava':'#FF0000'
+};
+
+function getBiome(y){
+  if(y<20) return 'Plains';
+  if(y<40) return 'Forest';
+  if(y<55) return 'Desert';
+  return 'SnowyPeaks';
+}
+
+// ---- Game Loop ----
+let lastTime=0;
+let frameCount=0;
+let timeOfDay=0.5;
+let fps=60;
+let mode='survival';
+let playerGrounded=false;
+let mobCount=0;
+
+function animate(){
+  requestAnimationFrame(animate);
+  const now=performance.now();
+  const delta=now-lastTime;
+  lastTime=now;
+  frameCount++;
+  if(frameCount===1){frameCount=1;}
+  fps=Math.round(frameCount/(delta/1000));
+
+  // Day/Night cycle
+  timeOfDay += 0.001;
+  if(timeOfDay>1) timeOfDay=0;
+
+  // Sun direction
+  const angle = (timeOfDay*2*Math.PI)+Math.PI/2;
+  dirLight.position.set(500*Math.cos(angle),5,500*Math.sin(angle));
+
+  // Input
+  let moved=false;
+  if(keys['KeyW']||keys['ArrowUp']) player.vel.z -= 1;
+  if(keys['KeyS']||keys['ArrowDown']) player.vel.z += 1;
+  if(keys['KeyA']||keys['ArrowLeft']) player.vel.x -= 1;
+  if(keys['KeyD']||keys['ArrowRight']) player.vel.x += 1;
+
+  // Gravity & jump
+  if(!playerGrounded){
+    player.vel.y += player.jumpPower;
+    playerGrounded=false;
+  }
+  player.pos.addScaledVector(new THREE.Vector3(player.vel.x,0,player.vel.z), delta);
+  player.pos.x = Math.max(0, Math.min(127, player.pos.x));
+  player.pos.z = Math.max(0, Math.min(127, player.pos.z));
+  player.pos.y = Math.max(0, Math.min(63, player.pos.y));
+
+  // Ground check
+  playerGrounded = player.pos.y >= 0.5 && player.pos.y <= 1.5;
+
+  // Spawn mob occasionally
+  if(Math.random()<0.004){
+    spawnMob();
+  }
+
+  // Update inventory UI
+  invScreen.innerHTML = '';
+  const items = ['Iron Pickaxe','Wooden Axe','Stone Pickaxe'];
+  items.forEach(it=>{
+    const div=document.createElement('div');
+    div.className='item';
+    div.textContent=it;
+    invScreen.appendChild(div);
+  });
+
+  // Teleport example (uncomment to use):
+  // window.MC_BENCH.teleport(10,20,10);
+
+  renderer.render(scene, camera);
+}
+
+// OrbitControls already attached
+let isPointerLocked = false;
+function initPointerLock(){
+  if(!isPointerLocked){
+    document.addEventListener('click',()=>{ isPointerLocked=true; });
+  }
+}
+
+function spawnMob(){
+  if(Math.random()>0.99) return;
+  const x = Math.floor(Math.random()*128);
+  const z = Math.floor(Math.random()*64);
+  playerGrounded = false;
+  const zombieGeo = new THREE.BoxGeometry(1,1,1);
+  const zombieMat = new THREE.MeshStandardMaterial({color:0x999999,metalness:0.8,roughness:0.8});
+  const zombieMesh = new THREE.Mesh(zombieGeo, zombieMat);
+  zombieMesh.position.set(x,0.5,z);
+  scene.add(zombieMesh);
+  mobCount++;
+}
+
+// Inventory UI
+const invScreen = document.getElementById('inventory');
+invScreen.innerHTML = '';
+for(let i=1;i<=9;i++){
+  const div=document.createElement('div');
+  div.className='item';
+  div.textContent=`Slot ${i}`;
+  invScreen.appendChild(div);
+}
+
+// ---- Main Loop ----
+animate();
+
+// Resize handling
+window.addEventListener('resize',()=>{
+  const w=window.innerWidth;
+  const h=window.innerHeight;
+  camera.aspect=w/h;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w,h);
+});
+
+</script>
+</body>
+</html>
+</html>
