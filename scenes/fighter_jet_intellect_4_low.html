@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NF-42 STRIX — Sixth-Generation Fighter Flight Simulator</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#000;font-family:'Segoe UI',Arial,sans-serif;color:#ddf}
+  canvas#sim{display:block;position:fixed;inset:0}
+  #hud{position:fixed;inset:0;pointer-events:none;z-index:5}
+  .panel{position:fixed;background:rgba(8,12,20,.78);border:1px solid rgba(120,160,220,.35);border-radius:8px;padding:8px 12px;font-size:12px;backdrop-filter:blur(3px)}
+  #bindings{top:10px;left:10px;max-width:280px}
+  #bindings h3{margin:0 0 6px;font-size:13px;color:#8fd}
+  #bindings .row{display:flex;justify-content:space-between;gap:14px;opacity:.9}
+  #status{top:10px;right:10px;text-align:right;min-width:200px}
+  #status div{margin:2px 0}
+  #exo{top:10px;left:50%;transform:translateX(-50%);text-align:center;display:none}
+  #exo .title{font-weight:bold;color:#ffd98a}
+  #msg{position:fixed;top:35%;width:100%;text-align:center;font-size:26px;letter-spacing:3px;pointer-events:none;z-index:8;color:#fff;text-shadow:0 0 12px #48f;opacity:0;transition:opacity .25s}
+  #touch{position:fixed;bottom:10px;left:50%;transform:translateX(-50%);display:flex;gap:8px;z-index:6}
+  #touch button{pointer-events:auto;background:rgba(8,12,20,.8);border:1px solid rgba(120,160,220,.5);color:#ddf;border-radius:6px;padding:10px 14px;font-size:13px}
+  #pause,#reset{position:fixed;z-index:6;pointer-events:auto}
+  #pause{top:10px;left:50%;margin-left:-180px}
+  #reset{top:10px;left:50%;margin-left:-120px}
+  button{cursor:pointer}
+  #startScreen{position:fixed;inset:0;z-index:20;background:linear-gradient(#0a1020,#05070e);display:flex;flex-direction:column;align-items:center;justify-content:center;color:#cdf}
+  #startScreen h1{font-size:38px;letter-spacing:8px;color:#9df;margin:0 0 6px}
+  #startScreen .sub{letter-spacing:4px;color:#89c;margin-bottom:26px}
+  #startScreen button{font-size:16px;padding:12px 34px;margin:6px;border-radius:8px;border:1px solid #68c;background:#123;color:#cdf;letter-spacing:2px}
+</style>
+</head>
+<body>
+<canvas id="sim"></canvas>
+<canvas id="hud"></canvas>
+<div id="startScreen">
+  <h1>NF-42 STRIX</h1>
+  <div class="sub">SIXTH-GENERATION TACTICAL SIMULATOR — RANGE 7</div>
+  <button onclick="startSim(false)">RUNWAY START — TAXI, TAKE OFF, FLY</button>
+  <button onclick="startSim(true)">AIRBORNE START — QUICK EVALUATION</button>
+</div>
+<div id="msg"></div>
+<div class="panel" id="bindings">
+  <h3>CONTROLS</h3>
+  <div class="row"><span>Pitch</span><span>W / S &nbsp;↑&nbsp;↓</span></div>
+  <div class="row"><span>Roll</span><span>A / D &nbsp;←&nbsp;→</span></div>
+  <div class="row"><span>Throttle</span><span>R / F</span></div>
+  <div class="row"><span>Rudder</span><span>Q / E</span></div>
+  <div class="row"><span>Brakes</span><span>B</span></div>
+  <div class="row"><span>Gear</span><span>G</span></div>
+  <div class="row"><span>Cameras</span><span>C</span></div>
+  <div class="row"><span>Lockbeam Tag</span><span>T</span></div>
+  <div class="row"><span>EMPulse Tag</span><span>X</span></div>
+</div>
+<div class="panel" id="status">
+  <div id="sA">AIRSPEED — kt</div><div id="sB">ALT — ft</div><div id="sC">HDG — °</div>
+  <div id="sD">V/S — ft/min</div><div id="sE">THR — %</div><div id="sF">GEAR UP</div>
+</div>
+<div class="panel" id="exo"><div class="title" id="exoT">AERIAL TAGGING EXERCISE — RANGE 7</div>
+  <div id="exoP">Tagged 0 / 5 drones &nbsp;|&nbsp; Score 0</div>
+  <div id="exoObj">Objective: tag all drones with Lockbeam or EMPulse. Restart anytime.</div></div>
+<div id="touch">
+  <button ontouchstart="touchCtrl('thrU',1)" ontouchend="touchCtrl('thrU',0)">THR+</button>
+  <button ontouchstart="touchCtrl('thrD',1)" ontouchend="touchCtrl('thrD',0)">THR−</button>
+  <button ontouchstart="touchCtrl('brk',1)" ontouchend="touchCtrl('brk',0)">BRAKE</button>
+  <button onclick="toggleCam()">CAM</button>
+</div>
+<button id="pause" onclick="togglePause()">PAUSE</button>
+<button id="reset" onclick="resetSim()">RESET</button>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
+/* ---------------- SIM STATE ---------------- */
+const SIM={running:false, paused:false, dt:1/60, t:0};
+let plane={
+  pos:new THREE.Vector3(0,1.2,60), vel:new THREE.Vector3(0,0,0),
+  hdg:0, pit:0, rol:0,   // euler degrees-ish (rad internally)
+  p:0,q:0,r:0,
+  thr:0.05, thrIn:0.05,
+  pitchIn:0,rollIn:0,yawIn:0,
+  gear:1, gearT:1, brk:0,
+  onGround:false, gearDamaged:false, crashed:false,
+  wheelSpin:0, touchdownTime:-99
+};
+const KEYS={};
+addEventListener('keydown',e=>{KEYS[e.code]=true;});
+addEventListener('keyup',e=>{KEYS[e.code]=false;});
+function k(code){return KEYS[code]||false}
+
+/* cameras */
+let camMode=0; //0 chase,1 cockpit
+const cam={pos:new THREE.Vector3(),look:new THREE.Vector3()};
+
+/* ---------------- SCENE ---------------- */
+const scene=new THREE.Scene();
+scene.background=new THREE.Color(0x87b8d8);
+scene.fog=new THREE.Fog(0x87b8d8,3000,14000);
+const camera=new THREE.PerspectiveCamera(60,innerWidth/innerHeight,0.1,30000);
+const renderer=new THREE.WebGLRenderer({canvas:document.getElementById('sim'),antialias:true});
+renderer.setSize(innerWidth,innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.shadowMap.enabled=true; renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+
+const hemi=new THREE.HemisphereLight(0xcfe4ff,0x3a4a2a,0.7); scene.add(hemi);
+const sun=new THREE.DirectionalLight(0xfff2dd,1.4); sun.position.set(800,1200,600); sun.castShadow=true;
+sun.shadow.mapSize.set(2048,2048); sun.shadow.camera.left=-800;sun.shadow.camera.right=800;
+sun.shadow.camera.top=800;sun.shadow.camera.bottom=-800;sun.shadow.camera.far=3000;
+scene.add(sun);
+
+/* terrain */
+const ground=new THREE.Mesh(new THREE.PlaneGeometry(40000,40000,120,120),
+ new THREE.MeshStandardMaterial({color:0x3d6b3a,roughness:1}));
+ground.rotation.x=-Math.PI/2;
+{
+  const p=ground.geometry.attributes.position;
+  for(let i=0;i<p.count;i++){
+    const x=p.getX(i),z=p.getZ(i);
+    const d=Math.hypot(x,z);
+    let y=0;
+    if(d>2500) y=Math.sin(x*0.003)*Math.cos(z*0.0025)*80 + Math.max(0,(d-2500))*0.02*Math.sin(x*0.001+z*0.0007)*40;
+    p.setY(i,y);
+  }
+  ground.geometry.computeVertexNormals();
+}
+ground.receiveShadow=true; scene.add(ground);
+
+/* runway */
+function runwayTexture(){
+  const c=document.createElement('canvas');c.width=1024;c.height=256;
+  const g=c.getContext('2d');
+  g.fillStyle='#2a2a2e';g.fillRect(0,0,1024,256);
+  g.fillStyle='#c9c07a';
+  for(let i=0;i<40;i++){ // centerline dashes
+    const x=(i*1024/40)+30;
+    g.fillRect(x,124,26,8);
+  }
+  g.fillStyle='#fff'; g.fillRect(0,120,1024,2); g.fillRect(0,134,1024,2);
+  g.fillStyle='#8ab'; g.font='48px sans-serif'; g.fillText('07',60,60); g.fillText('25',900,60);
+  const tex=new THREE.CanvasTexture(c); tex.wrapS=THREE.RepeatWrapping;
+  tex.repeat.set(20,1); tex.colorSpace=THREE.SRGBColorSpace;
+  return tex;
+}
+const rw=new THREE.Mesh(new THREE.PlaneGeometry(6000,60), new THREE.MeshStandardMaterial({map:runwayTexture(),roughness:0.55}));
+rw.rotation.x=-Math.PI/2; rw.position.y=0.02; rw.receiveShadow=true; scene.add(rw);
+// runway lights
+for(let i=0;i<60;i++){
+  const lx=-3000+i*100;
+  for(const off of [-14,14]){
+    const m=new THREE.Mesh(new THREE.SphereGeometry(0.7,6,6),new THREE.MeshBasicMaterial({color:0xffcc88}));
+    m.position.set(lx,0.9,off); scene.add(m);
+    const pl=new THREE.PointLight(0xffbb66,8,40); pl.position.set(lx,1.2,off); scene.add(pl);
+  }
+}
+scene.add(new THREE.AxesHelper(1)); // hidden size ref (removed visually far)
+
+/* hills as cones far */
+{
+  const g=new THREE.ConeGeometry(300,400,7);
+  const mat=new THREE.MeshStandardMaterial({color:0x5a6b4a,roughness:1,flatShading:true});
+  for(let i=0;i<40;i++){
+    const a=Math.random()*Math.PI*2, r=4500+Math.random()*6000;
+    const m=new THREE.Mesh(g,mat);
+    m.position.set(Math.cos(a)*r,200,Math.sin(a)*r);
+    m.scale.set(0.6+Math.random(),0.8+Math.random()*1.6,0.6+Math.random());
+    scene.add(m);
+  }
+}
+
+/* ---------------- AIRCRAFT MODEL: NF-42 STRIX ---------------- */
+const airGroup=new THREE.Group(); scene.add(airGroup);
+const matF=new THREE.MeshStandardMaterial({color:0x8a9aad,metalness:0.75,roughness:0.35});
+const matDark=new THREE.MeshStandardMaterial({color:0x2c3440,metalness:0.6,roughness:0.5});
+const matGlass=new THREE.MeshStandardMaterial({color:0x9fd4ff,transparent:true,opacity:0.25,metalness:0.9,roughness:0.05});
+
+function box(w,h,d,mat,x,y,z,rx=0,ry=0,rz=0,parent=airGroup){
+  const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),mat);
+  m.position.set(x,y,z);
+  m.rotation.set(rx,ry,rz);
+  m.castShadow=true;
+  parent.add(m); return m;
+}
+function cyl(r,t,h,mat,x,y,z,rx=0,parent=airGroup){
+  const m=new THREE.Mesh(new THREE.CylinderGeometry(r,t,h,12),mat);
+  m.position.set(x,y,z); m.rotation.x=rx;
+  m.castShadow=true; parent.add(m); return m;
+}
+// fuselage spine
+box(2.4,2.6,14.5,matF,0,1.4,-4.5);
+box(2.2,2.2,8,matF,0,1.6,-12.5);
+box(1.7,1.6,6,matF,0,1.7,-17.5);
+// nose
+const nose=new THREE.Mesh(new THREE.ConeGeometry(1.5,6,16),matF); nose.rotation.x=-Math.PI/2;
+nose.position.set(0,1.7,4.5); nose.castShadow=true; airGroup.add(nose);
+// canopy bubble
+const can=new THREE.Mesh(new THREE.SphereGeometry(1.5,20,12,0,Math.PI*2,0,Math.PI/2),matGlass);
+can.position.set(0,2.9,0.5); can.scale.set(1.1,1,2.2); can.rotation.x=Math.PI; airGroup.add(can);
+// cranked delta wing planform: two swept pieces each side
+const wingL=new THREE.Group(); airGroup.add(wingL);
+{
+  const g=new THREE.BoxGeometry(9,0.28,6);
+  const m=new THREE.Mesh(g,matF); m.position.set(-4.5,1.0,-3); m.rotation.z=0.35; wingL.add(m);
+  const m2=new THREE.Mesh(g,matF); m2.position.set(-6.5,0.9,0); m2.scale.set(1,1,0.9); m2.rotation.z=-0.25; wingL.add(m2);
+}
+const wingR=wingL.clone(); wingR.scale.x=-1; airGroup.add(wingR);
+// LERX strakes
+box(3.4,0.25,4,matDark,0,1.5,2,0,0,0.25);
+// twin canted tails on wingtips
+for(const s of [-1,1]){
+  const t=new THREE.Mesh(new THREE.BoxGeometry(0.35,4.2,2.2),matF);
+  t.position.set(s*8.0,4.4,-1.5); t.rotation.z=s*0.35; airGroup.add(t);
+  const rud=new THREE.Mesh(new THREE.BoxGeometry(0.1,2.6,0.35),matDark);
+  rud.position.set(s*8.05,3.4,-2.9); rud.rotation.z=s*0.35; rud.name=s<0?'rudL':'rudR';
+  airGroup.add(rud);
+}
+// canards (pitch)
+for(const s of [-1,1]){
+  const c=new THREE.Mesh(new THREE.BoxGeometry(2.4,0.22,1.4),matF);
+  c.position.set(s*2.1,1.6,4.6); airGroup.add(c);
+}
+// chin DSI intakes
+for(const s of [-1,1]){ cyl(0.75,0.7,1.8,matDark,s*1.2,0.6,0.5,0.35); }
+// twin engines nozzles
+for(const s of [-1,1]){
+  const n=new THREE.Mesh(new THREE.CylinderGeometry(0.75,0.6,1.6,16),matDark);
+  n.position.set(s*0.9,1.0,-20.6); airGroup.add(n);
+  const pet=new THREE.Mesh(new THREE.CylinderGeometry(0.62,0.62,0.5,10),new THREE.MeshBasicMaterial({color:0xff6600}));
+  pet.position.set(s*0.9,1.0,-21.4); airGroup.add(pet);
+}
+// exhaust glow sprites
+const glow=new THREE.Sprite(new THREE.SpriteMaterial({color:0xff9922,transparent:true,opacity:0,depthWrite:false,blending:THREE.AdditiveBlending}));
+glow.scale.set(6,3,1); glow.position.set(0,1.0,-22); airGroup.add(glow);
+const ab=new THREE.Sprite(new THREE.SpriteMaterial({color:0xffffff,transparent:true,opacity:0,depthWrite:false,blending:THREE.AdditiveBlending}));
+ab.scale.set(10,5,1); ab.position.set(0,1.0,-24); airGroup.add(ab);
+// pitot, fins details
+cyl(0.06,0.06,2.4,matDark,0,2.0,6.8,Math.PI/2);
+box(0.05,1.6,2.2,matDark,0,3.6,-3);
+// control surfaces groups named
+const elevL=new THREE.Group(); elevL.position.set(-4.6,1.0,-7.5); airGroup.add(elevL);
+box(2.6,0.26,1.6,matDark,0,0,0,0,0,0,elevL);
+const elevR=elevL.clone(); elevR.scale.x=-1; airGroup.add(elevR);
+const ailL=new THREE.Group(); ailL.position.set(-7.6,0.9,3.5); airGroup.add(ailL);
+box(2.2,0.22,1.2,matDark,0,0,0,0,0,0,ailL);
+const ailR=ailL.clone(); ailR.scale.x=-1; airGroup.add(ailR);
+
+/* landing gear */
+const gearParts=[];
+function makeGear(x,y,z,scale){
+  const g=new THREE.Group(); g.position.set(x,y,z); airGroup.add(g);
+  const strut=new THREE.Mesh(new THREE.CylinderGeometry(0.09,0.11,3.2*scale,8),matDark);
+  strut.position.y=-1.6*scale; g.add(strut);
+  const wheel=new THREE.Mesh(new THREE.CylinderGeometry(0.45*scale,0.45*scale,0.3,12),
+    new THREE.MeshStandardMaterial({color:0x111}));
+  wheel.rotation.z=Math.PI/2; wheel.position.y=-3.1*scale; g.add(wheel);
+  gearParts.push({g,scale,door:null});
+  return g;
+}
+makeGear(0,1.2,3.5,0.9);
+makeGear(3.6,1.2,-6,1);
+makeGear(-3.6,1.2,-6,1);
+gearParts.forEach(gp=>{gp.g.traverse(m=>{m.castShadow=true;});});
+// gear doors
+const doorN=box(1.6,0.1,2.4,matDark,0,0.8,4.2);
+const doorL=box(2.2,0.1,1.8,matDark,-2.4,0.8,-6,0,0,0.6);
+const doorR=box(2.2,0.1,1.8,matDark,2.4,0.8,-6,0,0,-0.6);
+gearParts.forEach((gp,i)=>{gp.door=[doorN,doorL,doorR][i];});
+
+/* cockpit interior (visible in cockpit view) */
+const cockpit=new THREE.Group(); airGroup.add(cockpit);
+cockpit.visible=false;
+{
+  const dash=new THREE.Mesh(new THREE.BoxGeometry(3.4,0.9,0.6),matDark);
+  dash.position.set(0,2.3,2.6); cockpit.add(dash);
+  const screen=new THREE.Mesh(new THREE.BoxGeometry(2.4,0.5,0.08),
+    new THREE.MeshBasicMaterial({color:0x0a1a2a}));
+  screen.position.set(0,2.35,2.95); cockpit.add(screen);
+  const stick=new THREE.Mesh(new THREE.CylinderGeometry(0.06,0.09,0.8,8),matDark);
+  stick.position.set(0.5,1.3,2.0); stick.rotation.x=0.4; cockpit.add(stick);
+  const thr=new THREE.Mesh(new THREE.BoxGeometry(0.2,0.7,0.15),matDark);
+  thr.position.set(-1.3,1.2,2.6); cockpit.add(thr);
+  seatBack=box(1.0,1.4,0.3,matDark,0,1.3,-2.2,0,0,0,cockpit);
+}
+let seatBack;
+/* canopy frame over cockpit view handled by aircraft glass */
+
+/* ---------------- DRONES ---------------- */
+const drones=[];
+function spawnDrones(){
+  drones.length=0;
+  for(let i=0;i<5;i++){
+    const d={
+      pos:new THREE.Vector3((Math.random()-0.5)*1600,700+Math.random()*600,(Math.random()-0.5)*1600),
+      vel:new THREE.Vector3(), hdg:Math.random()*Math.PI*2, spd:55+Math.random()*25,
+      tagged:false, tagFlash:0,
+      mesh:null
+    };
+    const g=new THREE.Group();
+    const body=new THREE.Mesh(new THREE.BoxGeometry(2.6,0.5,2.6),new THREE.MeshStandardMaterial({color:0x99aabb,metalness:0.6}));
+    g.add(body);
+    for(const s of [-1,1]){ const w=new THREE.Mesh(new THREE.BoxGeometry(0.15,0.9,2.2),new THREE.MeshStandardMaterial({color:0x778899})); w.position.set(s*1.0,0.2,0); g.add(w);}
+    d.mesh=g; scene.add(g);
+    drones.push(d);
+  }
+}
+spawnDrones();
+
+/* exercise state */
+const EX={on:true, score:0, lockHold:0, lockTarget:null, pulseCd:0, lockCd:0, done:false, startT:0};
+
+/* ---------------- SIM PHYSICS ---------------- */
+const MASS=15500, S=46, RHO=1.225;
+const THRUST_MAX=180000;
+function airVelBody(){
+  // world air-relative vel
+  const av=plane.vel.clone();
+  const q=new THREE.Quaternion().setFromEuler(new THREE.Euler(plane.pit,plane.hdg,plane.rol,'YXZ'));
+  return av.applyQuaternion(q.conjugate());
+}
+function step(){
+  if(SIM.paused||!SIM.running) return;
+  // controls
+  let pi=0,ri=0,ya=0;
+  if(k('KeyW')||k('ArrowUp')) pi=1; if(k('KeyS')||k('ArrowDown')) pi=-1;
+  if(k('KeyD')||k('ArrowRight')) ri=-1; if(k('KeyA')||k('ArrowLeft')) ri=1;
+  if(k('KeyQ')) ya=1; if(k('KeyE')) ya=-1;
+  plane.pitchIn=pi; plane.rollIn=ri; plane.yawIn=ya;
+  let tu=0,td=0;
+  if(k('KeyR')) tu=1; if(k('KeyF')) td=1;
+  if(touchState.thrU)tu=1; if(touchState.thrD)td=1;
+  plane.thrIn=THREE.MathUtils.clamp(plane.thrIn+(tu-td)*0.02,0.02,1);
+  plane.brk=k('KeyB')||touchState.brk?1:0;
+  if(k('KeyG')&&!kG){gearToggle();} kG=k('KeyG');
+  // engine response lag
+  plane.thr+= (plane.thrIn-plane.thr)*0.06;
+  const thrust=THRUST_MAX*(0.07+0.93*plane.thr);
+
+  // gravity & thrust force in world
+  const F=new THREE.Vector3(0,-MASS*9.81,0);
+  const fwd=new THREE.Vector3(Math.sin(plane.hdg)*Math.cos(plane.pit),Math.sin(plane.pit),Math.cos(plane.hdg)*Math.cos(plane.pit));
+  // careful: heading rotation about y; pitch about lateral axis
+  const q=new THREE.Quaternion().setFromEuler(new THREE.Euler(plane.pit,plane.hdg,plane.rol,'YXZ'));
+  const lx=new THREE.Vector3(1,0,0).applyQuaternion(q);
+  F.addScaledVector(lx,thrust);
+
+  const spd=plane.vel.length();
+  const avb=airVelBody();
+  const qc=q.clone().conjugate();
+  const vb=plane.vel.clone().applyQuaternion(qc);
+  const alpha=Math.atan2(-vb.y,Math.max(0.1,Math.sqrt(vb.x*vb.x+vb.z*vb.z)))*180/Math.PI;
+  const beta=Math.atan2(vb.z,Math.max(0.1,vb.x))*180/Math.PI;
+  const qbar=0.5*RHO*spd*spd*S;
+  // lift
+  const a0=alpha*Math.PI/180;
+  let Cl=0.08*a0*57.3*0.08; // per rad slope 4.5
+  Cl=0.0+a0*4.5;
+  if(Math.abs(alpha)>18){ // stall
+    Cl=4.5*(18*Math.PI/180)*Math.cos((Math.abs(alpha)-18)*Math.PI/60)*0.3;
+  }
+  const CL=THREE.MathUtils.clamp(Cl,0,1.4);
+  const lift=qbar*CL;
+  const liftDir=new THREE.Vector3(0,1,0).applyQuaternion(q).cross(new THREE.Vector3(1,0,0).applyQuaternion(q)).normalize();
+  // lift perpendicular to flight path in pitch plane: use up vector rotated by bank
+  const up=new THREE.Vector3(0,1,0).applyQuaternion(q);
+  const right=new THREE.Vector3(0,0,1).applyQuaternion(q);
+  // lift dir = up projected perpendicular to vel
+  let ld=up.clone().sub(plane.vel.clone().normalize().multiplyScalar(up.dot(plane.vel.clone().normalize())));
+  if(ld.lengthSq()<0.01) ld.copy(right).cross(plane.vel).normalize();
+  ld.normalize();
+  F.addScaledVector(ld,lift);
+  // drag
+  const Cd=0.022+0.045*CL*CL;
+  const drag=qbar*Cd;
+  const dv=plane.vel.clone();
+  if(dv.length()>1) F.addScaledVector(dv.clone().normalize(),-drag);
+  // side force
+  const side=qbar*0.02*beta*Math.PI/180;
+  F.addScaledVector(right,side);
+
+  // gear drag
+  if(plane.gear>0.5) F.addScaledVector(plane.vel.clone().normalize(),-spd*spd*0.15*MASS*0.0004);
+
+  // integrate velocity
+  const acc=F.clone().divideScalar(MASS);
+  plane.vel.addScaledVector(acc,SIM.dt);
+  plane.pos.addScaledVector(plane.vel,SIM.dt);
+
+  // angular rates with authority scaled by qbar
+  const auth=THREE.MathUtils.clamp(qbar/(0.5*1.225*100*100*S),0.05,1);
+  const pr=plane.pitchIn*1.1*auth - plane.q*0.5;
+  plane.q=THREE.MathUtils.clamp(plane.q+pr*SIM.dt,-1.2,1.2)*0.999;
+  const rr=plane.rollIn*1.6*auth - plane.p*0.6;
+  plane.p=THREE.MathUtils.clamp(plane.p+rr*SIM.dt,-2.4,2.4)*0.998;
+  const yr=plane.yawIn*0.5*auth - plane.r*0.3;
+  plane.r=THREE.MathUtils.clamp(plane.r+yr*SIM.dt,-0.8,0.8)*0.999;
+  // integrate attitude
+  plane.pit+=plane.q*SIM.dt*Math.cos(plane.rol)*1 + plane.r*SIM.dt*Math.sin(plane.rol)*0;
+  plane.rol+=plane.p*SIM.dt;
+  plane.hdg-=plane.r*SIM.dt*Math.cos(plane.pit)*0 + (plane.p*Math.sin(plane.rol)*SIM.dt)*0;
+  // yaw from roll+pitch coupling: heading change from r
+  plane.hdg-=plane.r*SIM.dt*Math.cos(plane.pit);
+  plane.pit=THREE.MathUtils.clamp(plane.pit,-1.4,1.4);
+  plane.hdg=((plane.hdg% (Math.PI*2))+Math.PI*2)%(Math.PI*2);
+
+  // ground contact
+  groundContact();
+  // stall recovery message handled by HUD alpha
+  plane.stallFlag=Math.abs(alpha)>16;
+  SIM.t+=SIM.dt;
+}
+let kG=false;
+function gearToggle(){plane.gear=1-plane.gear;}
+
+function groundContact(){
+  const gearH=(plane.gear>0.5)?1.15:0;
+  const base=0.9; // fuselage clearance
+  const nosePos=plane.pos.clone().add(new THREE.Vector3(0,0,3.5).applyQuaternion(qNow()));
+  const m1=plane.pos.clone().add(new THREE.Vector3(3.6,0,-6).applyQuaternion(qNow()));
+  const m2=plane.pos.clone().add(new THREE.Vector3(-3.6,0,-6).applyQuaternion(qNow()));
+  let contact=false;
+  const pts=[nosePos,m1,m2];
+  const gndY=(x,z)=>{const d=Math.hypot(x,z);return d<2500?0:Math.sin(x*0.003)*Math.cos(z*0.0025)*80+Math.max(0,(d-2500))*0.02*Math.sin(x*0.001+z*0.0007)*40;};
+  let vs=0;
+  for(const pt of pts){
+    const gy=gndY(pt.x,pt.z);
+    if(pt.y<gy+ (plane.gear>0.5?gearH:0.4)){
+      contact=true;
+      // spring
+      const depth=(gy+(plane.gear>0.5?gearH:0.4))-pt.y;
+      const n=new THREE.Vector3(0,1,0);
+      // estimate ground normal from terrain slope approx flat
+      Fpush(pt,n,depth);
+      vs=Math.min(vs,plane.vel.y);
+    }
+  }
+  plane.onGround=contact;
+  if(contact){
+    // friction
+    const fric=(plane.brk>0.5)?2.2:0.12;
+    const horiz=plane.vel.clone(); horiz.y=0;
+    const f=horiz.clone().multiplyScalar(-fric*9.81*0.5);
+    plane.vel.addScaledVector(f,SIM.dt*0.5);
+    plane.vel.y=Math.max(plane.vel.y,-2);
+  }
+  // touchdown detection
+  if(contact&&plane.vel.y<-4&&plane.gear>0.5&&SIM.t-plane.touchdownTime>1){
+    plane.touchdownTime=SIM.t;
+    if(plane.vel.y<-12){plane.gearDamaged=true; showMsg('HARD TOUCHDOWN — GEAR DAMAGED');}
+    else if(plane.vel.y<-8){showMsg('FIRM TOUCHDOWN');}
+    else showMsg('STABILIZED TOUCHDOWN');
+  }
+}
+function qNow(){return new THREE.Quaternion().setFromEuler(new THREE.Euler(plane.pit,plane.hdg,plane.rol,'YXZ'));}
+function Fpush(pt,n,depth){
+  const k=45000;
+  const f=n.clone().multiplyScalar(k*depth*0.5);
+  plane.vel.y+= f.y/MASS*SIM.dt*0.5;
+  plane.pos.y+= Math.max(0,depth*0.05);
+}
+</script>
+</body>
+</html>
