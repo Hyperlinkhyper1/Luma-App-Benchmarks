@@ -1,0 +1,791 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Weather Simulation Benchmark</title>
+<style>
+html,body,#app{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#0b1020;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;}
+#gl-canvas{display:block;width:100%;height:100%;}
+#ui{position:absolute;top:10px;left:10px;z-index:50;pointer-events:none;color:#eef;text-shadow:0 1px 2px #000;}
+#ui *{pointer-events:auto;}
+.panel{background:rgba(15,20,35,0.75);backdrop-filter:blur(6px);border:1px solid rgba(255,255,255,0.08);border-radius:10px;padding:10px 12px;box-shadow:0 8px 32px rgba(0,0,0,0.35);user-select:none;}
+.panel h2{margin:0 0 8px 0;font-size:13px;text-transform:uppercase;letter-spacing:1px;color:#9fb3d8;border-bottom:1px solid rgba(255,255,255,0.1);padding-bottom:4px;}
+.row{display:flex;gap:8px;align-items:center;margin-bottom:7px;flex-wrap:wrap;}
+.row label{font-size:12px;color:#c7d3e8;white-space:nowrap;}
+select,input[type=range]{font-size:12px;padding:4px 8px;border-radius:6px;border:1px solid rgba(255,255,255,0.15);background:rgba(255,255,255,0.06);color:#eef;cursor:pointer;}
+button{font-size:12px;padding:4px 10px;border-radius:6px;border:1px solid rgba(255,255,255,0.2);background:rgba(255,255,255,0.08);color:#eef;cursor:pointer;}
+button.active{background:#2a6cd8;border-color:#4a90ff;}
+button:hover{background:rgba(255,255,255,0.15);}
+input[type=checkbox]{width:16px;height:16px;accent-color:#4a90ff;}
+#flash{position:fixed;inset:0;background:#ffffff;opacity:0;pointer-events:none;z-index:99;transition:opacity 120ms linear;}
+#readings{position:absolute;bottom:20px;left:20px;z-index:50;color:#eef;text-shadow:0 1px 2px #000;pointer-events:none;}
+#readings .row{margin-bottom:3px;font-size:12px;}
+#readings b{color:#8bb3f0;}
+#timeline{position:absolute;bottom:20px;left:50%;transform:translateX(-50%);z-index:50;display:flex;gap:6px;flex-wrap:wrap;pointer-events:auto;}
+#timeline button{font-size:11px;padding:3px 8px;}
+#camBtn{position:absolute;top:10px;right:10px;z-index:50;}
+#radar{position:absolute;bottom:20px;right:20px;width:220px;height:220px;z-index:50;pointer-events:none;background:rgba(0,0,0,0.35);border:1px solid rgba(255,255,255,0.12);border-radius:8px;box-shadow:0 8px 32px rgba(0,0,0,0.4);}
+</style>
+</head>
+<body>
+<div id="app"><canvas id="gl-canvas"></canvas></div>
+<div id="flash"></div>
+<div id="ui">
+  <div class="panel">
+    <h2>Weather Simulation</h2>
+    <div class="row"><label>Scenario</label><select id="preset"></select></div>
+    <div class="row"><button id="btnPause">Pause</button><button id="btnReplay">Replay</button></div>
+    <div class="row"><label>Speed</label><input type="range" id="speed" min="0" max="4" step="0.25" value="1"></div>
+    <div class="row"><label>Time of day</label><input type="range" id="tod" min="0" max="1" step="0.01" value="0.45"></div>
+    <div class="row"><label><input type="checkbox" id="reducedFlash"> Reduced flash</label></div>
+    <div class="row"><button id="btnCam">Aerial Camera</button></div>
+  </div>
+  <div id="timeline"></div>
+</div>
+<div id="readings"></div>
+<canvas id="radar"></canvas>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+
+/*============================================================
+  UTILS & PROCEDURAL TEXTURES
+============================================================*/
+const $ = (id)=>document.getElementById(id);
+const lerp=(a,b,t)=>a+(b-a)*t;
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const rand=(a,b)=>a+Math.random()*(b-a);
+const deg=(d)=>d*Math.PI/180;
+
+function makeNoiseTex(size=256){
+  const c=document.createElement('canvas');c.width=c.height=size;
+  const ctx=c.getContext('2d');
+  const img=ctx.createImageData(size,size);
+  for(let i=0;i<img.data.length;i+=4){
+    const v=Math.random()*255;
+    img.data[i]=img.data[i+1]=img.data[i+2]=v;img.data[i+3]=255;
+  }
+  ctx.putImageData(img,0,0);
+  // two box-blur passes
+  for(let pass=0;pass<2;pass++){
+    const t=ctx.getImageData(0,0,size,size);
+    for(let y=1;y<size-1;y++)for(let x=1;x<size-1;x++){
+      const i=(y*size+x)*4;
+      for(let ch=0;ch<3;ch++){
+        t.data[i+ch]=(img.data[i-size*4+ch]+img.data[i+size*4+ch]+img.data[i-4+ch]+img.data[i+4+ch]+img.data[i+ch])*0.2;
+      }
+      t.data[i+3]=255;
+    }
+    ctx.putImageData(t,0,0);
+  }
+  const tex=new THREE.CanvasTexture(c);
+  tex.wrapS=tex.wrapT=THREE.RepeatWrapping;
+  return tex;
+}
+const noiseTex=makeNoiseTex();
+
+/*============================================================
+  ATMOSPHERE / STORM STATE (simplified time-stepped model)
+============================================================*/
+const sim={
+  time:0, dt:0, paused:false, speed:1, tod:0.45,
+  temp:24, dew:20, pressure:1010, wind:10, windDir:90,
+  shear:0.7, instability:0.8, moisture:0.85,
+  precip:'rain', precipRate:1,
+  fog:0, sky:0x87CEEB, fogCol:0x87CEEB, fogDen:0.0004,
+  cells:[], tornado:null, surface:null
+};
+const GRID_N=32, CELL=150;
+sim.surface=[];for(let i=0;i<GRID_N*GRID_N;i++)sim.surface.push({temp:24,dew:20,rain:0,snow:0,water:0,ice:0,u:0,v:0,dust:0});
+
+const PRESETS=[
+  {name:'Tornadic Supercell',type:'convective',special:'tornadoSupercell',temp:26,dew:22,pressure:1006,wind:14,windDir:220,shear:0.85,instability:0.95,moisture:0.92,precip:'hail',precipRate:2.5,fog:0,sky:0x6b7aa1,fogCol:0x4a5568,fogDen:0.0003,tod:0.5},
+  {name:'Supercell (Hail / Wind, No Tornado)',type:'convective',special:'supercellNoTornado',temp:24,dew:16,pressure:1004,wind:18,windDir:230,shear:0.7,instability:0.75,moisture:0.7,precip:'hail',precipRate:3,fog:0,sky:0x5a6b8a,fogCol:0x3d4a5e,fogDen:0.0003,tod:0.55},
+  {name:'Fair Weather',type:'fair',temp:22,dew:10,pressure:1018,wind:6,windDir:180,shear:0.1,instability:0.1,moisture:0.3,precip:'none',precipRate:0,fog:0,sky:0x5aa9e6,fogCol:0x8fb3d9,fogDen:0.00008,tod:0.4},
+  {name:'Clear Skies',type:'fair',temp:20,dew:8,pressure:1020,wind:4,windDir:160,shear:0.05,instability:0,moisture:0.15,precip:'none',precipRate:0,fog:0,sky:0x4a90e2,fogCol:0x8cc9f0,fogDen:0.00005,tod:0.45},
+  {name:'High Cirrus',type:'fair',temp:16,dew:2,pressure:1016,wind:20,windDir:240,shear:0.2,instability:0,moisture:0.2,precip:'none',precipRate:0,fog:0,sky:0x5b8ed9,fogCol:0xa9c6ec,fogDen:0.0001,tod:0.5},
+  {name:'Overcast',type:'fair',temp:14,dew:12,pressure:1008,wind:10,windDir:200,shear:0.3,instability:0.05,moisture:0.95,precip:'none',precipRate:0,fog:0.1,sky:0x6b7a8c,fogCol:0x55606e,fogDen:0.0007,tod:0.6},
+  {name:'Ground Fog & Drizzle',type:'cool',temp:8,dew:7.5,pressure:1014,wind:3,windDir:140,shear:0.05,instability:0,moisture:0.98,precip:'drizzle',precipRate:0.4,fog:0.9,sky:0x8aa0b2,fogCol:0x7a8896,fogDen:0.003,tod:0.75},
+  {name:'Frontal Rain',type:'cool',temp:12,dew:11,pressure:1006,wind:14,windDir:210,shear:0.4,instability:0.2,moisture:0.95,precip:'rain',precipRate:1.2,fog:0.3,sky:0x5c6b84,fogCol:0x4a5565,fogDen:0.0009,tod:0.65},
+  {name:'Pulse Thunderstorm',type:'convective',special:'pulse',temp:29,dew:21,pressure:1004,wind:9,windDir:190,shear:0.25,instability:0.65,moisture:0.8,precip:'rain',precipRate:2,fog:0,sky:0x5f7aa5,fogCol:0x4a5a70,fogDen:0.0004,tod:0.5},
+  {name:'Squall Line',type:'convective',special:'squall',temp:25,dew:20,pressure:1002,wind:22,windDir:220,shear:0.5,instability:0.7,moisture:0.85,precip:'rain',precipRate:2.2,fog:0,sky:0x526582,fogCol:0x3e4c65,fogDen:0.0004,tod:0.5},
+  {name:'Downburst',type:'convective',special:'downburst',temp:27,dew:18,pressure:1003,wind:12,windDir:200,shear:0.3,instability:0.6,moisture:0.6,precip:'rain',precipRate:3,fog:0,sky:0x60728c,fogCol:0x475569,fogDen:0.0004,tod:0.5},
+  {name:'Lightning & Heavy Hail',type:'convective',special:'hailstorm',temp:23,dew:17,pressure:1000,wind:16,windDir:210,shear:0.65,instability:0.9,moisture:0.82,precip:'hail',precipRate:4,fog:0,sky:0x4a5a78,fogCol:0x323d50,fogDen:0.0005,tod:0.55},
+  {name:'Tropical Cyclone',type:'tropical',special:'cyclone',temp:29,dew:26,pressure:972,wind:45,windDir:300,shear:0.15,instability:0.95,moisture:0.98,precip:'rain',precipRate:4,fog:0.15,sky:0x5e88b0,fogCol:0x4e6d8a,fogDen:0.0005,tod:0.35,waterRise:2},
+  {name:'Steady Snow',type:'winter',temp:-2,dew:-4,pressure:1010,wind:10,windDir:160,shear:0.3,instability:0.1,moisture:0.9,precip:'snow',precipRate:1,fog:0.2,sky:0x8aa4b8,fogCol:0x7c8aa0,fogDen:0.0008,tod:0.7},
+  {name:'Blizzard',type:'winter',special:'blizzard',temp:-10,dew:-12,pressure:1000,wind:35,windDir:170,shear:0.5,instability:0.3,moisture:0.99,precip:'snow',precipRate:4,fog:0.85,sky:0x6f7e90,fogCol:0x5d6a78,fogDen:0.0025,tod:0.75},
+  {name:'Sleet & Freezing Rain',type:'winter',temp:0,dew:0,pressure:1004,wind:14,windDir:150,shear:0.35,instability:0.2,moisture:0.95,precip:'sleet',precipRate:1.5,fog:0.4,sky:0x7a8696,fogCol:0x66707d,fogDen:0.001,tod:0.7},
+  {name:'Heat Haze',type:'dry',temp:39,dew:4,pressure:1012,wind:8,windDir:210,shear:0.2,instability:0.4,moisture:0.1,precip:'none',precipRate:0,fog:0,sky:0x4a8cc9,fogCol:0x8cc9f0,fogDen:0.00006,tod:0.45},
+  {name:'Dust Storm',type:'dry',special:'dust',temp:36,dew:2,pressure:1004,wind:30,windDir:240,shear:0.4,instability:0.3,moisture:0.05,precip:'dust',precipRate:3,fog:0.6,sky:0xaa7e4a,fogCol:0x8a6638,fogDen:0.0015,tod:0.5},
+  {name:'Passing Front',type:'transition',temp:15,dew:13,pressure:1005,wind:18,windDir:210,shear:0.5,instability:0.3,moisture:0.9,precip:'rain',precipRate:1,fog:0.35,sky:0x6b7a8c,fogCol:0x54606e,fogDen:0.0008,tod:0.6},
+  {name:'Flash Flood',type:'transition',special:'flood',temp:18,dew:17,pressure:1002,wind:10,windDir:200,shear:0.3,instability:0.5,moisture:0.98,precip:'rain',precipRate:5,fog:0.4,sky:0x5f6f8c,fogCol:0x4a5565,fogDen:0.0009,tod:0.65,waterRise:6},
+  {name:'Rainbow',type:'transition',special:'rainbow',temp:16,dew:14,pressure:1012,wind:7,windDir:140,shear:0.2,instability:0.3,moisture:0.85,precip:'rain',precipRate:0.8,fog:0.1,sky:0x6fa8dc,fogCol:0x9fc3e8,fogDen:0.0002,tod:0.4}
+];
+
+function makeCell(opts){
+  return {
+    type:opts.type||'fair', x:opts.x||0, z:opts.z||0, vx:opts.vx||0, vz:opts.vz||0,
+    life:opts.life||0, maxLife:opts.maxLife||500, intensity:opts.intensity||0.5,
+    rotation:0, updraft:0, tornadoPhase:opts.tornadoPhase||'none', tornadoLife:0,
+    variant:opts.variant||'slender', rain:0, hail:0, snow:0,
+    lightTimer:0, shelf:0
+  };
+}
+
+function spawnTornado(cell){
+  if(sim.tornado) return;
+  sim.tornado={
+    x:cell.x,z:cell.z, baseY:80, topY:220, radius:40, life:0, phase:'wall',
+    variant:cell.variant||'slender', rotation:1, debris:[], contact:false,
+    vx:cell.vx*0.4, vz:cell.vz*0.4
+  };
+  for(let i=0;i<400;i++){
+    sim.tornado.debris.push({x:0,y:rand(0,12),z:0,vx:0,vy:rand(-1,1),vz:0,life:Math.random()});
+  }
+}
+
+function updateTornado(dt){
+  const T=sim.tornado; if(!T) return;
+  const cell=sim.cells.find(c=>c.type==='supercell'||c.type==='tornadoSupercell');
+  T.x+=T.vx*dt; T.z+=T.vz*dt;
+  T.life+=dt;
+  const stage=cell?clamp(cell.life,0,1):0.5;
+  // phase progression
+  if(T.phase==='wall' && stage>0.55) T.phase='funnel';
+  if(T.phase==='funnel' && stage>0.72) T.phase='contact';
+  if(T.phase==='contact' && stage>0.82) T.phase='mature';
+  if(T.phase==='mature' && stage>0.92) T.phase='rope';
+  if(T.phase==='rope' && stage>0.98) T.phase='dissip';
+  if(T.phase==='dissip'){ T.radius*=0.98; T.topY=lerp(T.topY,100,dt*0.5); if(T.radius<5) sim.tornado=null; return; }
+  T.contact = T.phase==='contact'||T.phase==='mature'||T.phase==='rope';
+  T.baseY = T.contact?0:80;
+  T.topY = lerp(T.topY, T.contact?700:220, dt*0.6);
+  T.radius = lerp(T.radius, T.variant==='wedge'?110:(T.variant==='slender'?25:55), dt*0.5);
+  // debris near surface
+  if(T.contact){
+    for(const d of T.debris){
+      const ang=sim.time*2+d.life*6;
+      d.x=T.x+Math.cos(ang)*rand(5,T.radius*0.7);
+      d.z=T.z+Math.sin(ang)*rand(5,T.radius*0.7);
+      d.y+=d.vy*dt; if(d.y<0){d.y=rand(0,6);d.vy=rand(0.5,2);}
+      d.vx=(Math.cos(ang))*4; d.vz=(Math.sin(ang))*4;
+    }
+  }
+}
+
+function updateSim(dt){
+  const E=sim;
+  // surface environment tendencies (diurnal very light)
+  E.time+=dt;
+  // advect surface grid towards wind
+  for(const s of E.surface){
+    s.u=lerp(s.u,Math.cos(deg(E.windDir))*E.wind*0.6,dt*0.5);
+    s.v=lerp(s.v,Math.sin(deg(E.windDir))*E.wind*0.6,dt*0.5);
+  }
+  // update cells
+  for(const c of E.cells){
+    c.x+=c.vx*dt; c.z+=c.vz*dt;
+    c.life=Math.min(1,c.life+dt/c.maxLife);
+    const phase=Math.sin(c.life*Math.PI);
+    c.intensity=phase*E.instability*0.85+0.15;
+    c.updraft=c.intensity*50+E.instability*30;
+    if(c.type==='supercell'||c.type==='tornadoSupercell'){
+      c.rotation=Math.min(1,c.intensity*E.shear*1.1+Math.sin(E.time*0.4)*0.15);
+    }
+    // precip cores
+    c.rain=lerp(c.rain, c.type==='supercell'||c.type==='tornadoSupercell'?clamp(c.intensity*E.moisture,0,1):0, dt);
+    c.hail=lerp(c.hail, (c.type==='hailstorm'||(c.type==='supercell'&&Math.random()<0.02))?clamp(c.intensity,0,1):0, dt);
+    // tornado
+    if(c.type==='tornadoSupercell' && c.rotation>0.6 && c.life>0.45 && !E.tornado){
+      spawnTornado(c);
+    }
+    if(E.tornado && c.type==='tornadoSupercell') updateTornado(dt);
+    // lightning
+    if((c.type==='supercell'||c.type==='tornadoSupercell'||c.type==='hailstorm'||c.type==='pulse') && c.intensity>0.5){
+      c.lightTimer-=dt;
+      if(c.lightTimer<=0){ c.lightTimer=rand(1.2,4); triggerLightning(c); }
+    }
+  }
+  // surface accumulation & outflow from precipitation
+  const gx=E.precip==='rain'||E.precip==='drizzle'||E.precip==='sleet'?E.precipRate:0;
+  for(const s of E.surface){
+    s.rain=lerp(s.rain,gx,dt*0.5);
+    s.water=lerp(s.water, E.special==='flood'?Math.min(1,s.water+dt*0.002):s.rain*0.3, dt);
+    if(E.precip==='snow') s.snow=lerp(s.snow,E.precipRate,dt*0.4);
+    if(E.precip==='sleet') s.ice=lerp(s.ice,E.precipRate*0.5,dt*0.3);
+  }
+}
+
+function triggerLightning(cell){
+  const flash=$('flash');
+  const reduced=$('reducedFlash').checked;
+  flash.style.opacity = reduced?0.18:0.9;
+  setTimeout(()=>{flash.style.opacity='0';}, reduced?250:700);
+  // bolt meshes handled in visual layer
+}
+
+/*============================================================
+  THREE.JS SETUP
+============================================================*/
+const canvas=$('gl-canvas');
+const renderer=new THREE.WebGLRenderer({canvas,antialias:true,alpha:false});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
+renderer.setSize(window.innerWidth,window.innerHeight);
+renderer.shadowMap.enabled=true;
+renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+
+const scene=new THREE.Scene();
+scene.background=new THREE.Color(0x0b1020);
+scene.fog=new THREE.FogExp2(0x87CEEB,0.0004);
+
+const camGround=new THREE.PerspectiveCamera(55,window.innerWidth/window.innerHeight,1,40000);
+const camAerial=new THREE.PerspectiveCamera(45,window.innerWidth/window.innerHeight,1,40000);
+let activeCam=camGround;
+camGround.position.set(-2600,550,2600);
+camGround.lookAt(0,100,0);
+camAerial.position.set(0,1800,3400);
+camAerial.lookAt(0,200,0);
+
+const ctrlGround=new OrbitControls(camGround,canvas);
+ctrlGround.enableDamping=true; ctrlGround.dampingFactor=0.08; ctrlGround.minDistance=200; ctrlGround.maxDistance=12000;
+ctrlGround.minPolarAngle=0.1; ctrlGround.maxPolarAngle=1.45;
+
+const ctrlAerial=new OrbitControls(camAerial,canvas);
+ctrlAerial.enableDamping=true; ctrlAerial.dampingFactor=0.08; ctrlAerial.minDistance=400; ctrlAerial.maxDistance=14000;
+ctrlAerial.minPolarAngle=0.2; ctrlAerial.maxPolarAngle=1.55;
+ctrlAerial.enabled=false;
+
+const hemi=new THREE.HemisphereLight(0xbbd4ee,0x2b3a4e,0.7);
+scene.add(hemi);
+const sun=new THREE.DirectionalLight(0xffffff,1.4);
+sun.castShadow=true; sun.shadow.mapSize.width=2048; sun.shadow.mapSize.height=2048;
+sun.shadow.camera.near=200; sun.shadow.camera.far=12000; sun.shadow.camera.left=sun.shadow.camera.bottom=-3000; sun.shadow.camera.right=sun.shadow.camera.top=3000;
+const sunMesh=new THREE.Mesh(new THREE.SphereGeometry(25,16,16),new THREE.MeshBasicMaterial({color:0xfff2cc}));
+scene.add(sun); scene.add(sunMesh);
+
+const terrainGeo=new THREE.PlaneGeometry(5000,5000,120,120);
+terrainGeo.rotateX(-Math.PI/2);
+const posAttr=terrainGeo.attributes.position;
+const tColors=[];
+const tNoise=(x,z)=>{
+  let n=0;let amp=1;let f=0.004;
+  for(let o=0;o<4;o++){n+=Math.sin(x*f+Math.cos(z*f*0.7))*amp;amp*=0.5;f*=2;}
+  return n*70;
+};
+for(let i=0;i<posAttr.count;i++){
+  const x=posAttr.getX(i),z=posAttr.getZ(i);
+  const h=tNoise(x,z);
+  posAttr.setY(i,h);
+  let col=new THREE.Color();
+  if(h<4) col.setHex(0x2b5aa0); // water
+  else if(h<22) col.setHex(0x5a8a3a); // grass
+  else if(h<45) col.setHex(0x8a744a); // dirt
+  else col.setHex(0xb8a88a); // rock
+  tColors.push(col.r,col.g,col.b);
+}
+terrainGeo.setAttribute('color',new THREE.Float32BufferAttribute(tColors,3));
+terrainGeo.computeVertexNormals();
+const terrain=new THREE.Mesh(terrainGeo,new THREE.MeshStandardMaterial({vertexColors:true,roughness:1,metalness:0}));
+terrain.receiveShadow=true;
+scene.add(terrain);
+
+const waterGeo=new THREE.PlaneGeometry(5000,5000,1,1);waterGeo.rotateX(-Math.PI/2);
+const water=new THREE.Mesh(waterGeo,new THREE.MeshStandardMaterial({color:0x1e4a70,transparent:true,opacity:0.85,roughness:0.3}));
+water.position.y=-3;water.receiveShadow=true;
+scene.add(water);
+
+const cloudMat=new THREE.MeshStandardMaterial({color:0xffffff,roughness:1,metalness:0,transparent:true,alphaMap:noiseTex,alphaTest:0.06,depthWrite:false});
+cloudMat.depthWrite=false;
+
+function sphereCloud(x,y,z,s){
+  const m=new THREE.Mesh(new THREE.SphereGeometry(1,10,10),cloudMat);
+  m.scale.set(s,s*0.65,s);
+  m.position.set(x,y,z);
+  m.castShadow=false;
+  return m;
+}
+
+// containers
+const cloudsGroup=new THREE.Group();scene.add(cloudsGroup);
+const stormGroup=new THREE.Group();scene.add(stormGroup);
+const shadowGroup=new THREE.Group();scene.add(shadowGroup);
+
+// Precipitation Points
+const PCOUNT=4500;
+const pPos=new Float32Array(PCOUNT*3), pCol=new Float32Array(PCOUNT*3), pSize=new Float32Array(PCOUNT);
+const pState=[]; // {type, x,y,z, vx,vy,vz, ownerIdx, life}
+for(let i=0;i<PCOUNT;i++){pState.push({type:'rain',x:0,y:1000,z:0,vx:0,vy:-8,vz:0,owner:-1,life:0});}
+const precipGeo=new THREE.BufferGeometry();
+precipGeo.setAttribute('position',new THREE.BufferAttribute(pPos,3));
+precipGeo.setAttribute('color',new THREE.BufferAttribute(pCol,3));
+precipGeo.setAttribute('size',new THREE.BufferAttribute(pSize,1));
+const precipMat=new THREE.PointsMaterial({size:3,vertexColors:true,transparent:true,opacity:0.85,sizeAttenuation:true});
+const precip=new THREE.Points(precipGeo,precipMat);scene.add(precip);
+
+// Tornado meshes
+const funnelGeo=new THREE.CylinderGeometry(0,1,1,40,12);
+const funnelMat=new THREE.MeshStandardMaterial({color:0x9fb0c8,transparent:true,alphaMap:noiseTex,alphaTest:0.08,depthWrite:false,roughness:1});
+const funnel=new THREE.Mesh(funnelGeo,funnelMat);funnel.visible=false;scene.add(funnel);
+const debrisGeo=new THREE.BufferGeometry();const dPos=new Float32Array(400*3);const dCol=new Float32Array(400*3);
+debrisGeo.setAttribute('position',new THREE.BufferAttribute(dPos,3));
+debrisGeo.setAttribute('color',new THREE.BufferAttribute(dCol,3));
+const debris=new THREE.Points(debrisGeo,new THREE.PointsMaterial({size:4,vertexColors:true,transparent:true,opacity:0.7}));
+debris.visible=false;scene.add(debris);
+const dustRingGeo=new THREE.CircleGeometry(1,64);dustRingGeo.rotateX(-Math.PI/2);
+const dustMat=new THREE.MeshBasicMaterial({color:0x8a6e3c,transparent:true,opacity:0,side:THREE.DoubleSide});
+const dustRing=new THREE.Mesh(dustRingGeo,dustMat);dustRing.position.y=1;scene.add(dustRing);
+
+// Lightning bolts
+const boltGeo=new THREE.BufferGeometry();const bPos=new Float32Array(200*3);const bCol=new Float32Array(200*3);
+boltGeo.setAttribute('position',new THREE.BufferAttribute(bPos,3));
+boltGeo.setAttribute('color',new THREE.BufferAttribute(bCol,3));
+const bolts=new THREE.LineSegments(boltGeo,new THREE.LineBasicMaterial({vertexColors:true,transparent:true}));
+bolts.visible=false;scene.add(bolts);
+let boltLife=0;
+
+/*============================================================
+  PRESET APPLICATION
+============================================================*/
+const sel=$('preset');PRESETS.forEach((p,i)=>{const o=document.createElement('option');o.value=i;o.text=p.name;sel.add(o);});
+let currentPreset=null;
+
+function envColor(c){scene.background.setHex(c);scene.fog.color.setHex(c);hemi.color.setHex(c);hemi.groundColor.setHex(0x141c24);}
+
+function buildClouds(p){
+  cloudsGroup.clear();
+  const cx=0,cy=150,cz=0;
+  if(p.type==='fair'||p.type==='transition'){
+    const count=p.name==='Overcast'?2:p.name==='Clear Skies'?0:p.name==='High Cirrus'?0:80;
+    for(let i=0;i<count;i++){
+      const s=rand(40,160);
+      const m=sphereCloud(rand(-2500,2500),rand(600,1800),rand(-2500,2500),s);
+      cloudsGroup.add(m);
+    }
+    if(p.name==='High Cirrus'){
+      for(let i=0;i<40;i++){
+        const m=new THREE.Mesh(new THREE.BoxGeometry(rand(300,900),20,rand(60,180)),cloudMat);
+        m.position.set(rand(-3000,3000),rand(5500,7500),rand(-3000,3000));m.rotation.z=rand(0,Math.PI);
+        m.scale.set(1,0.15,1);cloudsGroup.add(m);
+      }
+    }
+    if(p.name==='Overcast'){
+      const ov=new THREE.Mesh(new THREE.BoxGeometry(5000,300,5000),cloudMat);
+      ov.position.set(0,1100,0);ov.scale.set(1,0.35,1);cloudsGroup.add(ov);
+    }
+  }
+}
+
+function buildStormVisuals(p){
+  stormGroup.clear();
+  shadowGroup.clear();
+  if(p.special==='tornadoSupercell'||p.special==='supercellNoTornado'||p.special==='pulse'||p.special==='hailstorm'){
+    // environment wind shear visualized by tilted updraft
+    const tilt=deg(p.shear*30);
+    // updraft volume
+    const upGeo=new THREE.CylinderGeometry(180,260,1600,40,8);
+    upGeo.translate(0,800,0);
+    const upMat=new THREE.MeshStandardMaterial({color:0x7a8da3,transparent:true,opacity:0.35,depthWrite:false,roughness:1});
+    const updraft=new THREE.Mesh(upGeo,upMat);
+    updraft.rotation.z=tilt;
+    updraft.position.set(0,0,0);
+    stormGroup.add(updraft);
+    // anvil
+    const anvil=new THREE.Mesh(new THREE.BoxGeometry(1400,60,1400),cloudMat);
+    anvil.position.set(0,1650,0);anvil.scale.set(1.2,1,0.7);
+    stormGroup.add(anvil);
+    // wall cloud
+    const wall=new THREE.Mesh(new THREE.BoxGeometry(450,220,450),new THREE.MeshStandardMaterial({color:0x4a5b6e,transparent:true,opacity:0.75,alphaMap:noiseTex,alphaTest:0.1,depthWrite:false}));
+    wall.position.set(0,120,0);stormGroup.add(wall);
+    // rain & hail core markers (visual only, actual precip from particle system)
+    const rainCore=new THREE.Mesh(new THREE.SphereGeometry(1,16,16),new THREE.MeshBasicMaterial({color:0x2f6aa8,transparent:true,opacity:0}));
+    stormGroup.add(rainCore);
+    // funnel initially hidden
+    funnel.visible=false;
+  }
+  if(p.special==='squall'){
+    // shelf cloud line
+    for(let i=-2;i<=2;i++){
+      const sh=new THREE.Mesh(new THREE.BoxGeometry(900,140,300),cloudMat);
+      sh.position.set(i*950,400,0);sh.rotation.z=deg(-12);stormGroup.add(sh);
+    }
+  }
+  if(p.special==='cyclone'){
+    // eye
+    const eye=new THREE.Mesh(new THREE.CylinderGeometry(400,400,2000,64),new THREE.MeshBasicMaterial({color:0x122230,transparent:true,opacity:0.6}));
+    eye.position.set(0,1000,0);stormGroup.add(eye);
+    // eyewall
+    const ew=new THREE.Mesh(new THREE.CylinderGeometry(560,560,2000,64),new THREE.MeshStandardMaterial({color:0xffffff,transparent:true,opacity:0.85,alphaMap:noiseTex,alphaTest:0.05,depthWrite:false}));
+    ew.position.set(0,1000,0);stormGroup.add(ew);
+    // spiral bands simple rotated boxes
+    for(let i=0;i<6;i++){
+      const b=new THREE.Mesh(new THREE.BoxGeometry(2200,300,120),cloudMat);
+      b.position.set(0,1200,0);b.rotation.y=deg(i*60);b.position.x=Math.cos(deg(i*60))*1500;b.position.z=Math.sin(deg(i*60))*1500;
+      stormGroup.add(b);
+    }
+  }
+}
+
+function applyPreset(idx){
+  const p=PRESETS[idx];currentPreset=p;
+  Object.assign(sim,{temp:p.temp,dew:p.dew,pressure:p.pressure,wind:p.wind,windDir:p.windDir,shear:p.shear,instability:p.instability,moisture:p.moisture,precip:p.precip,precipRate:p.precipRate,fog:p.fog,sky:p.sky,fogCol:p.fogCol,fogDen:p.fogDen,tod:p.tod,special:p.special,waterRise:p.waterRise||0});
+  sim.cells=[];
+  envColor(p.sky);
+  scene.fog.density=p.fogDen;
+  water.material.opacity=p.waterRise>0?0.95:0.85;
+  water.position.y=p.waterRise>0?p.waterRise-3:-3;
+  buildClouds(p);
+  buildStormVisuals(p);
+  // initial cells
+  if(p.special==='tornadoSupercell'){
+    sim.cells.push(makeCell({type:'tornadoSupercell',x:0,z:0,life:0.78,intensity:0.9,tornadoPhase:'contact',variant:'wedge',maxLife:700}));
+  }else if(p.special==='supercellNoTornado'){
+    sim.cells.push(makeCell({type:'supercell',x:0,z:0,life:0.72,intensity:0.85,maxLife:700}));
+  }else if(p.special==='pulse'){sim.cells.push(makeCell({type:'pulse',x:0,z:0,life:0.5,intensity:0.6,maxLife:300}));}
+  else if(p.special==='hailstorm'){sim.cells.push(makeCell({type:'hailstorm',x:0,z:0,life:0.65,intensity:0.8,maxLife:400}));}
+  else if(p.special==='squall'){
+    for(let i=-2;i<=2;i++)sim.cells.push(makeCell({type:'squall',x:i*1100,z:0,life:rand(0.4,0.8),intensity:0.7,maxLife:400,vx:18}));}
+  else if(p.special==='downburst'){sim.cells.push(makeCell({type:'downburst',x:0,z:0,life:0.4,intensity:0.7,maxLife:250}));}
+  else if(p.special==='cyclone'){sim.cells.push(makeCell({type:'cyclone',x:0,z:0,life:0.85,intensity:0.95,maxLife:900}));}
+  else if(p.special==='blizzard'){sim.cells.push(makeCell({type:'blizzard',x:0,z:0,life:0.7,intensity:0.8,maxLife:600}));}
+  else if(p.special==='dust'){sim.cells.push(makeCell({type:'dust',x:-2500,z:0,life:0.5,intensity:0.8,maxLife:500,vx:22}));}
+  else if(p.special==='flood'){sim.cells.push(makeCell({type:'frontal',x:0,z:0,life:0.8,intensity:0.9,maxLife:500}));}
+  else if(p.special==='rainbow'){sim.cells.push(makeCell({type:'frontal',x:1200,z:800,life:0.65,intensity:0.7,maxLife:400}));}
+  else if(p.type==='convective'){sim.cells.push(makeCell({type:'pulse',x:0,z:0,life:0.5,intensity:0.5,maxLife:350}));}
+  else if(p.type==='cool'){sim.cells.push(makeCell({type:'frontal',x:0,z:0,life:0.6,intensity:0.5,maxLife:500}));}
+  // timeline
+  const tl=$('timeline');tl.innerHTML='';
+  const phases=p.special==='tornadoSupercell'?['Developing Cumulus','Mature Supercell','Wall Cloud','Funnel','Ground Contact','Mature Tornado','Rope Out','Dissipation']:
+              p.special==='supercellNoTornado'?['Developing','Mature Supercell','Hail Core','Strong Winds','Dissipation']:[];
+  phases.forEach((ph,i2)=>{
+    const b=document.createElement('button');b.textContent=ph;
+    b.onclick=()=>jumpPhase(p,i2,phases.length);
+    tl.appendChild(b);
+  });
+  tl.style.display=phases.length?'flex':'none';
+}
+
+function jumpPhase(p,index,total){
+  const c=sim.cells[0];if(!c)return;
+  const target=(index+0.5)/total;
+  c.life=target;
+  if(p.special==='tornadoSupercell'){
+    if(index<2){c.tornadoPhase='none';sim.tornado=null;}
+    else if(index===2)c.tornadoPhase='wall';
+    else if(index===3)c.tornadoPhase='funnel';
+    else if(index===4)c.tornadoPhase='contact';
+    else if(index===5)c.tornadoPhase='mature';
+    else if(index===6)c.tornadoPhase='rope';
+    else c.tornadoPhase='dissip';
+  }else if(p.special==='supercellNoTornado'){
+    c.tornadoPhase='none';sim.tornado=null;
+  }
+}
+
+/*============================================================
+  VISUAL UPDATE
+============================================================*/
+function spawnPrecip(){
+  const E=sim;
+  const now=E.time;
+  let emitted=0;
+  for(let ci=0;ci<sim.cells.length && emitted<40;ci++){
+    const c=sim.cells[ci];
+    const rate = (c.type==='tornadoSupercell'||c.type==='supercell'||c.type==='hailstorm'||c.type==='cyclone'||c.type==='frontal'||c.type==='blizzard'||c.type==='squall'||c.type==='downburst'||c.type==='pulse')?3:0;
+    const n=Math.floor(rate*sim.dt)+ (Math.random()<rate*sim.dt?1:0);
+    for(let k=0;k<n && emitted<PCOUNT;k++,emitted++){
+      // find dead particle
+      let idx=-1;for(let i=0;i<PCOUNT;i++){if(pState[i].life<=0){idx=i;break;}}if(idx<0)continue;
+      const p=pState[idx];const type=E.precip==='hail'&&Math.random()<0.55?'hail':E.precip==='snow'?'snow':E.precip==='sleet'?(Math.random()<0.5?'sleet':'rain'):E.precip==='dust'?'dust':'rain';
+      p.type=type;p.owner=ci;
+      const spread= c.type==='cyclone'?1400:(c.type==='squall'?1000:500);
+      p.x=c.x+rand(-spread,spread);p.z=c.z+rand(-spread,spread);
+      p.y=rand(1500,3500);
+      const fall = type==='hail'?rand(12,20):type==='snow'?rand(2,5):type==='sleet'?rand(6,10):type==='dust'?rand(1,3):rand(7,11);
+      p.vx=Math.cos(deg(E.windDir))*E.wind*0.5+rand(-3,3);p.vz=Math.sin(deg(E.windDir))*E.wind*0.5+rand(-3,3);p.vy=-fall;
+      p.life=300;
+    }
+  }
+  if(E.special==='dust'){
+    let emitted=0;
+    for(let i=0;i<PCOUNT && emitted<15;i++){
+      let idx=-1;for(let j=0;j<PCOUNT;j++){if(pState[j].life<=0){idx=j;break;}}if(idx<0)break;emitted++;
+      const p=pState[idx];p.type='dust';p.x=-2000+Math.random()*600;p.z=rand(-1200,1200);p.y=rand(0,150);p.vx=22+rand(-2,2);p.vy=rand(-1,1);p.vz=rand(-2,2);p.life=200;
+    }
+  }
+}
+
+function updatePrecip(dt){
+  const E=sim;
+  let active=0;
+  for(let i=0;i<PCOUNT;i++){
+    const p=pState[i];if(p.life<=0)continue;active++;
+    p.x+=p.vx*dt;p.y+=p.vy*dt;p.z+=p.vz*dt;
+    // drag into storm updraft
+    if(p.owner>=0){
+      const c=sim.cells[p.owner];
+      const dx=p.x-c.x,dz=p.z-c.z;const dist2=dx*dx+dz*dz;
+      if(dist2<700*700){
+        p.vy+=c.updraft*0.0015*dt; // weak updraft carry
+        p.vx+=-dx*0.0002*dt;p.vz+=-dz*0.0002*dt;
+      }
+    }
+    p.life-=dt;
+    pPos.set([p.x,p.y,p.z],i*3);
+    if(p.type==='hail'){pCol.set([0.75,0.78,0.85],i*3);pSize[i]=5;}
+    else if(p.type==='snow'){pCol.set([0.9,0.95,1],i*3);pSize[i]=3;}
+    else if(p.type==='sleet'){pCol.set([0.8,0.85,0.9],i*3);pSize[i]=4;}
+    else if(p.type==='dust'){pCol.set([0.75,0.55,0.3],i*3);pSize[i]=4;}
+    else {pCol.set([0.45,0.62,0.8],i*3);pSize[i]=2.2;}
+    // ground impact
+    if(p.y<2){
+      const gx=Math.floor((p.x+2500)/CELL),gz=Math.floor((p.z+2500)/CELL);
+      if(gx>=0&&gx<GRID_N&&gz>=0&&gz<GRID_N){
+        const s=sim.surface[gz*GRID_N+gx];
+        if(p.type==='rain'||p.type==='drizzle'){s.rain=Math.min(1,s.rain+0.015);s.water=Math.min(1,s.water+0.005);s.temp-=0.02;}
+        if(p.type==='snow'){s.snow=Math.min(1,s.snow+0.02);}
+        if(p.type==='sleet'){s.ice=Math.min(1,s.ice+0.015);}
+      }
+      p.life=0;
+    }
+  }
+  precipGeo.attributes.position.needsUpdate=true;
+  precipGeo.attributes.color.needsUpdate=true;
+  precipGeo.attributes.size.needsUpdate=true;
+  return active;
+}
+
+function updateTornadoVisuals(dt){
+  const T=sim.tornado;if(!T){funnel.visible=false;debris.visible=false;dustMat.opacity=0;return;}
+  funnel.visible=true;
+  // funnel geometry: cylinder from base to top, radius varying
+  funnel.position.set(T.x,(T.baseY+T.topY)/2,T.z);
+  funnel.scale.set(T.radius, (T.topY-T.baseY)/2, T.radius);
+  funnel.rotation.y=sim.time*1.5;
+  // opacity by phase & condensation (surface humidity)
+  let op=0;
+  if(T.phase==='wall')op=0.5;
+  else if(T.phase==='funnel')op=0.65;
+  else if(T.phase==='contact'||T.phase==='mature')op=0.75;
+  else if(T.phase==='rope')op=0.4;
+  else op=0.15;
+  // rain-wrapped variant hides funnel
+  if(T.variant==='rainwrapped')op*=0.45;
+  funnel.material.opacity=clamp(op,0,1);
+  // debris
+  debris.visible=T.contact;
+  if(T.contact){
+    for(let i=0;i<T.debris.length;i++){const d=T.debris[i];dPos.set([d.x,1+d.y,d.z],i*3);dCol.set([0.6,0.55,0.45],i*3);}
+    debrisGeo.attributes.position.needsUpdate=true;debrisGeo.attributes.color.needsUpdate=true;
+  }
+  // dust ring
+  dustRing.position.set(T.x,1,T.z);
+  dustRing.scale.set(T.radius*0.05,T.radius*0.05,1);
+  dustMat.opacity=T.contact?lerp(dustMat.opacity,0.35,dt*3):lerp(dustMat.opacity,0,dt*3);
+}
+
+function updateLightning(dt){
+  boltLife-=dt;
+  if(boltLife<=0){bolts.visible=false;return;}
+  bolts.visible=true;
+  // simple jagged bolt near active convective cell
+  const c=sim.cells.find(cd=>cd.type==='supercell'||cd.type==='tornadoSupercell'||cd.type==='hailstorm'||cd.type==='pulse');
+  if(!c){bolts.visible=false;return;}
+  const n=40;const h=800;
+  for(let i=0;i<n;i++){
+    const t=i/(n-1);const baseX=c.x+(Math.random()-0.5)*120;const baseZ=c.z+(Math.random()-0.5)*120;
+    const y=lerp(120,h,t);
+    bPos.set([baseX+(i%2?40:-40),y,baseZ+(i%2?-30:30)],i*3);
+    bCol.set([0.8,0.9,1],i*3);
+  }
+  boltGeo.attributes.position.needsUpdate=true;boltGeo.attributes.color.needsUpdate=true;
+}
+
+function updateClouds(dt){
+  // drift fair-weather clouds
+  const windX=Math.cos(deg(sim.windDir))*sim.wind*0.3;
+  const windZ=Math.sin(deg(sim.windDir))*sim.wind*0.3;
+  cloudsGroup.children.forEach(m=>{
+    m.position.x+=windX*dt;m.position.z+=windZ*dt;
+    if(m.position.x>3000)m.position.x=-3000;
+    if(m.position.x<-3000)m.position.x=3000;
+    if(m.position.z>3000)m.position.z=-3000;
+    if(m.position.z<-3000)m.position.z=3000;
+    m.material.opacity=0.75+Math.sin(sim.time*0.5+m.position.x*0.001)*0.15;
+  });
+  // storm group transforms per cell
+  const c=sim.cells[0];
+  if(c && stormGroup.children.length){
+    // updraft/anvil/wall track cell
+    stormGroup.position.set(c.x,0,c.z);
+    const tilt=deg(sim.shear*30*Math.sin(sim.time*0.2));
+    const up=stormGroup.children[0];if(up)up.rotation.z=tilt;
+    const wall=stormGroup.children[2];if(wall){
+      wall.material.opacity=c.rotation>0.45?0.8:0.3;
+      wall.scale.set(1,0.5+c.rotation*0.5,1);
+    }
+    const rainCore=stormGroup.children[3];if(rainCore){rainCore.position.set(0,600,0);rainCore.material.opacity=c.rain;}
+  }
+  // cyclone rotation
+  if(sim.special==='cyclone'){
+    stormGroup.rotation.y+=dt*0.12;
+  }
+  // squall motion
+  if(sim.special==='squall'){
+    stormGroup.position.x+=15*dt;if(stormGroup.position.x>2600)stormGroup.position.x=-2600;
+  }
+  // dust front
+  if(sim.special==='dust'){
+    stormGroup.position.x+=20*dt;if(stormGroup.position.x>2600)stormGroup.position.x=-3000;
+  }
+}
+
+function updateShadows(){
+  // simple sun-aligned cloud shadows on ground
+  while(shadowGroup.children.length)shadowGroup.remove(shadowGroup.children[0]);
+  const sunDir=new THREE.Vector3(sun.position.x,sun.position.y,sun.position.z).normalize();
+  const matsh=new THREE.MeshBasicMaterial({color:0x000000,transparent:true,opacity:0.35});
+  cloudsGroup.children.forEach(cl=>{
+    const sx=cl.position.x-sunDir.x*cl.position.y*0.9;
+    const sz=cl.position.z-sunDir.z*cl.position.y*0.9;
+    const sh=new THREE.Mesh(new THREE.CircleGeometry(cl.scale.x*0.55,16),matsh);
+    sh.position.set(sx,0.5,sz);sh.rotation.x=-Math.PI/2;shadowGroup.add(sh);
+  });
+  if(stormGroup.children.length){
+    const sh=new THREE.Mesh(new THREE.CircleGeometry(600,32),matsh);
+    sh.position.set(stormGroup.position.x,0.5,stormGroup.position.z);sh.rotation.x=-Math.PI/2;shadowGroup.add(sh);
+  }
+  if(sim.tornado){
+    const sh=new THREE.Mesh(new THREE.CircleGeometry(sim.tornado.radius*0.9,32),matsh);
+    sh.position.set(sim.tornado.x,0.5,sim.tornado.z);sh.rotation.x=-Math.PI/2;shadowGroup.add(sh);
+  }
+}
+
+function updateSun(){
+  const a=(sim.tod-0.25)*Math.PI*2; // 0 at sunrise-ish
+  const h=Math.sin(a); // -1..1
+  sun.position.set(Math.cos(a)*5000,Math.max(100,h*5000),Math.sin(a)*5000);
+  sunMesh.position.copy(sun.position);
+  sunMesh.visible=h>0;
+  hemi.intensity=0.5+clamp(h,0,1)*0.6;
+  sun.intensity=1+clamp(h,0,1)*1.2;
+  // sky tint by tod
+  const base=currentPreset?currentPreset.sky:0x87CEEB;
+  const col=new THREE.Color(base);
+  if(h<0){col.lerp(new THREE.Color(0x050810),clamp(-h,0,1));}
+  scene.background.copy(col);scene.fog.color.copy(col);
+}
+
+/*============================================================
+  CAMERA & HUD & RADAR
+============================================================*/
+let aerial=false;
+$('btnCam').onclick=()=>{
+  aerial=!aerial;activeCam=aerial?camAerial:camGround;
+  ctrlAerial.enabled=aerial;ctrlGround.enabled=!aerial;
+  $('btnCam').textContent=aerial?'Ground Camera':'Aerial Camera';
+};
+$('btnPause').onclick=()=>{sim.paused=!sim.paused;$('btnPause').textContent=sim.paused?'Resume':'Pause';};
+$('btnReplay').onclick=()=>{sim.time=0;applyPreset(sel.selectedIndex);};
+sel.onchange=()=>{applyPreset(sel.selectedIndex);};
+$('speed').oninput=e=>{sim.speed=parseFloat(e.target.value);};
+$('tod').oninput=e=>{sim.tod=parseFloat(e.target.value);};
+
+const rd=$('readings');
+function updateHUD(){
+  // read surface under camera
+  let cx=activeCam.position.x,cz=activeCam.position.z;
+  const gx=clamp(Math.floor((cx+2500)/CELL),0,GRID_N-1),gz=clamp(Math.floor((cz+2500)/CELL),0,GRID_N-1);
+  const s=sim.surface[gz*GRID_N+gx];
+  const wind=Math.sqrt(s.u*s.u+s.v*s.v).toFixed(1);
+  rd.innerHTML=`
+    <div class="row"><b>Temp</b> ${s.temp.toFixed(1)}°C</div>
+    <div class="row"><b>Wind</b> ${wind} m/s</div>
+    <div class="row"><b>Pressure</b> ${sim.pressure.toFixed(1)} hPa</div>
+    <div class="row"><b>Visibility</b> ${(1/(sim.fogDen*100+0.01)*100).toFixed(0)} m</div>
+    <div class="row"><b>Precip</b> ${(s.rain*10).toFixed(2)} mm/h</div>
+    <div class="row"><b>Sim time</b> ${(sim.time/60).toFixed(1)} min</div>
+  `;
+}
+
+const radarCanvas=$('radar');const rctx=radarCanvas.getContext('2d');
+function updateRadar(){
+  const w=radarCanvas.width=radarCanvas.clientWidth||220;
+  const h=radarCanvas.height=radarCanvas.clientHeight||220;
+  rctx.clearRect(0,0,w,h);
+  rctx.strokeStyle='rgba(100,140,180,0.3)';rctx.lineWidth=1;
+  rctx.beginPath();rctx.arc(w/2,h/2,90,0,Math.PI*2);rctx.stroke();
+  rctx.beginPath();rctx.arc(w/2,h/2,45,0,Math.PI*2);rctx.stroke();
+  rctx.fillStyle='rgba(0,255,120,0.45)';
+  sim.cells.forEach(c=>{
+    const dx=c.x/20,dz=c.z/20;
+    const r=Math.sqrt(dx*dx+dz*dz);if(r>110)return;
+    const x=w/2+dx,y=h/2-dz;
+    // reflectivity
+    const refl=c.rain+c.hail*1.5;
+    if(refl>0.1){
+      rctx.fillStyle=refl>0.6?'#ff2a2a':refl>0.35?'#ffa500':'#00ff78';
+      rctx.beginPath();rctx.arc(x,y,6+refl*14,0,Math.PI*2);rctx.fill();
+    }
+    // hook echo indicator near supercell
+    if(c.rotation>0.5){
+      rctx.strokeStyle='#ffff40';rctx.lineWidth=2;rctx.beginPath();rctx.arc(x,y,22,0,Math.PI*1.6);rctx.stroke();
+    }
+  });
+  // radial velocity couplet near tornado
+  if(sim.tornado){
+    const T=sim.tornado;const dx=T.x/20,dz=T.z/20;const x=w/2+dx,y=h/2-dz;
+    rctx.fillStyle='#ff3b3b';rctx.fillRect(x-10,y-4,10,8);
+    rctx.fillStyle='#3b8dff';rctx.fillRect(x,y-4,10,8);
+    rctx.fillStyle='#fff';rctx.font='10px sans-serif';rctx.fillText('VR',x+14,y+4);
+  }
+  rctx.fillStyle='#fff';rctx.font='11px sans-serif';rctx.fillText('Reflectivity (dBZ) / Radial Velocity',8,h-8);
+}
+
+/*============================================================
+  MAIN LOOP
+============================================================*/
+const clock=new THREE.Clock();
+function animate(){
+  requestAnimationFrame(animate);
+  const raw=clock.getDelta();
+  const dt=Math.min(raw,0.06)*sim.speed;
+  sim.dt=dt;
+  if(!sim.paused){
+    sim.time+=dt;
+    updateSim(dt);
+    spawnPrecip();
+  }
+  updatePrecip(dt);
+  updateTornadoVisuals(dt);
+  updateClouds(dt);
+  updateLightning(dt);
+  updateShadows();
+  updateSun();
+  if(ctrlAerial.enabled)ctrlAerial.update();else ctrlGround.update();
+  renderer.render(scene,activeCam);
+  updateHUD();updateRadar();
+}
+applyPreset(0);
+animate();
+
+window.addEventListener('resize',()=>{
+  const w=window.innerWidth,h=window.innerHeight;
+  camGround.aspect=w/h;camGround.updateProjectionMatrix();
+  camAerial.aspect=w/h;camAerial.updateProjectionMatrix();
+  renderer.setSize(w,h);
+});
+// touch: prevent scroll on canvas
+canvas.addEventListener('touchmove',e=>e.preventDefault(),{passive:false});
+</script>
+</body>
+</html>
