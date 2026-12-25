@@ -17,6 +17,8 @@
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
     import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+    import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+    import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
     import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
     import { Sky } from 'three/addons/objects/Sky.js';
     import { Water } from 'three/addons/objects/Water.js';
@@ -24,13 +26,9 @@
 
     let scene, camera, renderer, composer, controls, clock, worldGenerator, player, ui;
 
-    init();
-    animate();
-
     function init() {
       scene = new THREE.Scene();
       scene.background = new THREE.Color(0x808080);
-      scene.environment = new RoomEnvironment({ files: '/build/environmentmaps/equirectangular/lake/' });
 
       camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
       camera.position.y = 1.6;
@@ -38,10 +36,15 @@
       renderer = new THREE.WebGLRenderer();
       renderer.setSize(window.innerWidth, window.innerHeight);
       renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 0.5;
+      scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment()).texture;
       document.body.appendChild(renderer.domElement);
 
       composer = new EffectComposer(renderer);
-      composer.addPass(new UnrealBloomPass(new THREE.Vector3(0.4, 0.25, 0.25), 1.5, 0, 0));
+      composer.addPass(new RenderPass(scene, camera));
+      composer.addPass(new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.1, 0.25, 0.95));
+      composer.addPass(new OutputPass());
 
       controls = new OrbitControls(camera, renderer.domElement);
       controls.minDistance = 1;
@@ -68,11 +71,15 @@
 
       const delta = clock.getDelta();
 
-      controls.update(delta);
       player.update(delta);
+      if (!player.controls.isLocked) {
+        controls.target.set(player.position.x, player.position.y - 0.6, player.position.z - 3);
+        controls.update();
+      }
       worldGenerator.update(delta);
 
       composer.render();
+      ui.frames++;
     }
 
     function onWindowResize() {
@@ -96,13 +103,31 @@
         this.sun = new THREE.Vector3();
         this.moon = new THREE.Vector3();
         this.day = 0;
+        this.mode = 'Survival';
+        this.timeOfDay = 'Day';
+        this.biome = 'Plains';
+        this.solidBlocks = 0;
+        this.mobCount = 0;
       }
 
       generate(scene) {
-        this.sky.scale.setByVector3(this.sun, 400000);
+        this.scene = scene;
+        this.sun.setFromSphericalCoords(1, THREE.MathUtils.degToRad(50), Math.PI);
+        this.sky.scale.setScalar(900);
         scene.add(this.sky);
-        scene.add(new Water());
+        const water = new Water(new THREE.PlaneGeometry(this.worldSize, this.worldSize), {
+          textureWidth: 256, textureHeight: 256, sunDirection: this.sun.clone(),
+          waterColor: 0x1e5f8f, distortionScale: 1
+        });
+        water.rotation.x = -Math.PI / 2;
+        water.position.set(this.worldSize / 2, 3.8, this.worldSize / 2);
+        scene.add(water);
+        this.water = water;
+        const sunLight = new THREE.DirectionalLight(0xffffff, 3);
+        sunLight.position.copy(this.sun).multiplyScalar(100);
+        scene.add(sunLight);
         scene.add(new THREE.AmbientLight(0x404040));
+        scene.add(new THREE.HemisphereLight(0xdfefff, 0x8a7a60, 2.5));
 
         for (let x = 0; x < this.worldSize / this.chunkSize; x++) {
           for (let z = 0; z < this.worldSize / this.chunkSize; z++) {
@@ -113,12 +138,25 @@
         }
       }
 
+      noise(x, z) {
+        const s = this.seed * 100;
+        return Math.floor(6
+          + Math.sin(x * 0.9 + s) * 2.2 + Math.cos(z * 0.8 + s * 1.7) * 2.2
+          + Math.sin((x + z) * 2.1 + s) * 0.9 + Math.cos((x - z) * 1.7 - s) * 0.9);
+      }
+
+      heightAt(x, z) {
+        if (x < 0 || z < 0 || x >= this.worldSize || z >= this.worldSize) return 0;
+        return this.noise(Math.floor(x) / this.chunkSize, Math.floor(z) / this.chunkSize);
+      }
+
       update(delta) {
         this.day += delta * 0.002;
-        this.sky.scale.setByVector3(this.sun, 400000 * (1 + Math.sin(this.day)));
+        this.sun.setFromSphericalCoords(1, THREE.MathUtils.degToRad(50) + this.day, Math.PI);
+        this.sky.material.uniforms.sunPosition.value.copy(this.sun);
+        this.water.material.uniforms.time.value += delta;
         this.sky.material.uniforms.turbidity.value = 10;
         this.sky.material.uniforms.rayleigh.value = 3;
-        this.sky.material.uniforms.luminance.value = 1.5;
       }
     }
 
@@ -136,14 +174,25 @@
       generate() {
         for (let x = 0; x < this.chunkSize; x++) {
           for (let z = 0; z < this.chunkSize; z++) {
-            const height = this.generator.noise(x / this.chunkSize, z / this.chunkSize);
+            const height = this.generator.heightAt(this.chunkWorldPos.x + x, this.chunkWorldPos.z + z);
             for (let y = 0; y < height; y++) {
               const block = new Block(this, x, y, z);
               this.blocks.push(block);
-              block.generate();
+              block.setType(y === height - 1 ? (height <= 4 ? 4 : 1) : y >= height - 3 ? 2 : 3);
             }
           }
         }
+        // One instanced mesh per chunk instead of a mesh per block
+        const mesh = new THREE.InstancedMesh(Block.geometry, Block.material, this.blocks.length);
+        const matrix = new THREE.Matrix4();
+        this.blocks.forEach((block, i) => {
+          matrix.makeTranslation(this.chunkWorldPos.x + block.x + 0.5, block.y + 0.5, this.chunkWorldPos.z + block.z + 0.5);
+          mesh.setMatrixAt(i, matrix);
+          mesh.setColorAt(i, block.color);
+        });
+        this.voxels.push(mesh);
+        this.generator.scene.add(mesh);
+        this.generator.solidBlocks += this.blocks.length;
       }
 
       getBlock(x, y, z) {
@@ -158,20 +207,16 @@
         this.y = y;
         this.z = z;
         this.type = 0;
-        this.material = new THREE.MeshBasicMaterial({ color: 0xffffff });
+        this.color = new THREE.Color(0xffffff);
       }
 
-      generate() {
-        const geometry = new THREE.BoxGeometry(1, 1, 1);
-        const mesh = new THREE.Mesh(geometry, this.material);
-        mesh.position.set(this.x + 0.5, this.y + 0.5, this.z + 0.5);
-        this.chunk.voxels.push(mesh);
-        this.chunk.generator.scene.add(mesh);
-      }
+      static geometry = new THREE.BoxGeometry(1, 1, 1);
+      static material = new THREE.MeshLambertMaterial({ color: 0xffffff });
+      static colors = [0xffffff, 0x5da13a, 0x7a5230, 0x7d7d7d, 0xd8c98a];
 
       setType(type) {
         this.type = type;
-        this.material.color.setHex(0xffffff);
+        this.color.setHex(Block.colors[type]).offsetHSL(0, 0, (Math.random() - 0.5) * 0.05);
       }
     }
 
@@ -179,7 +224,10 @@
       constructor(scene, camera) {
         this.scene = scene;
         this.camera = camera;
-        this.position = new THREE.Vector3();
+        this.position = new THREE.Vector3(64.5, 30, 100.5);
+        this.health = 10;
+        this.hunger = 10;
+        this.keys = {};
         this.velocity = new THREE.Vector3();
         this.jumpVelocity = 5;
         this.gravity = 9.81;
@@ -192,6 +240,13 @@
 
       init() {
         this.scene.add(this.controls.getObject());
+        this.position.y = this.floor();
+        renderer.domElement.addEventListener('dblclick', () => this.controls.lock());
+        window.addEventListener('keyup', event => { this.keys[event.code] = false; });
+      }
+
+      floor() {
+        return Math.max(4, worldGenerator.heightAt(this.position.x, this.position.z)) + 1.6;
       }
 
       onLock() {
@@ -199,12 +254,10 @@
       }
 
       onUnlock() {
-        ui.hideHUD();
+        ui.showHUD();
       }
 
       update(delta) {
-        this.controls.getObject().position.copy(this.position);
-
         if (this.controls.isLocked) {
           this.move(delta);
         }
@@ -212,13 +265,18 @@
         this.velocity.y -= this.gravity * delta;
         this.position.y += this.velocity.y * delta;
 
-        if (this.position.y < 0) {
-          this.position.y = 0;
+        const floor = this.floor();
+        if (this.position.y < floor) {
+          this.position.y = floor;
           this.velocity.y = 0;
+          this.jumping = false;
         }
+        this.controls.getObject().position.copy(this.position);
+        ui.updatePos();
       }
 
       handleKeyDown(event) {
+        this.keys[event.code] = true;
         if (event.key === ' ') {
           this.jump();
         }
@@ -233,19 +291,14 @@
 
       move(delta) {
         const direction = new THREE.Vector3();
-        const forward = new THREE.Vector3(0, 0, -1);
-        const right = new THREE.Vector3(1, 0, 0);
-
-        if (this.controls.getObject().getWorldDirection(direction)) {
-          direction.y = 0;
-          direction.normalize();
-
-          if (event.altKey) {
-            direction.cross(right).negate();
-          }
-
-          direction.multiplyScalar(this.speed * delta);
-          this.position.add(direction);
+        const forward = this.camera.getWorldDirection(new THREE.Vector3());
+        forward.y = 0;
+        forward.normalize();
+        const right = new THREE.Vector3().crossVectors(forward, new THREE.Vector3(0, 1, 0));
+        direction.addScaledVector(forward, (this.keys.KeyW ? 1 : 0) - (this.keys.KeyS ? 1 : 0));
+        direction.addScaledVector(right, (this.keys.KeyD ? 1 : 0) - (this.keys.KeyA ? 1 : 0));
+        if (direction.lengthSq() > 0) {
+          this.position.addScaledVector(direction.normalize(), this.speed * delta);
         }
       }
     }
@@ -266,7 +319,8 @@
       }
 
       init() {
-        this.updateFPS();
+        this.frames = 0;
+        setInterval(() => this.updateFPS(), 1000);
         this.updateMode();
         this.updateTime();
         this.updatePos();
@@ -275,7 +329,9 @@
       }
 
       updateFPS() {
-        this.hud.querySelector('#fps').innerText = `FPS: ${Math.floor(1000 / clock.getDelta())}`;
+        this.hud.querySelector('#fps').innerText = `FPS: ${this.frames}`;
+        this.fps = this.frames;
+        this.frames = 0;
       }
 
       updateMode() {
@@ -307,13 +363,16 @@
       }
     }
 
+    init();
+    animate();
+
     window.MC_BENCH = {
       getState: () => ({
         mode: worldGenerator.mode,
         pos: [Math.floor(player.position.x), Math.floor(player.position.y), Math.floor(player.position.z)],
         biome: worldGenerator.biome,
         timeOfDay: worldGenerator.timeOfDay,
-        fps: Math.floor(1000 / clock.getDelta()),
+        fps: ui.fps || 0,
         loadedChunks: worldGenerator.chunks.length,
         solidBlocks: worldGenerator.solidBlocks,
         mobCount: worldGenerator.mobCount,

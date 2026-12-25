@@ -218,6 +218,131 @@ BOARD.faults={
  'drop one VRM phase':{active:false},
  'stop all fans':{active:false}
 };
+BOARD.faultNames=Object.keys(BOARD.faults);
+
+/* =====================================================================
+   SOLVER — steady-state spreading model on a 2 mm grid
+===================================================================== */
+const $=id=>document.getElementById(id);
+const GRID=86,CELL=170/(GRID-1);
+const COOL={'open test bench':1,'closed case':1.25,'tower air cooler':0.85,'AIO liquid cooler':0.75,'fan failure':1.9};
+const MAPS={thermal:'Board temperature (°C)',power:'Power density (W/cm²)',current:'Core supply current (A)',none:'No map'};
+const state={map:'thermal',wl:'all-core render',cool:'closed case',fan:70,amb:25,layer:'all',xray:false,flat:false,on:true};
+const fault=n=>BOARD.faults[n].active;
+const watts=p=>state.on?p.power.find(q=>q.wl===state.wl).w*(p.role.startsWith('core power stage')&&fault('drop one VRM phase')?(p.ref==='Q12'?0:12/11):1):0;
+function runAll(){
+  const amb=fault('ambient 40C')?40:state.amb,air=COOL[state.cool]*(fault('stop all fans')?1.9:1.45-state.fan/200);
+  const maps={thermal:[],power:[],current:[]};
+  for(let j=0;j<GRID;j++)for(let i=0;i<GRID;i++){
+    const x=i*CELL,y=j*CELL;let t=amb,q=0,a=0;
+    for(const p of P){const w=watts(p);if(!w)continue;
+      const cooled=p===BOARD.cpuPart?0.16:p.role.startsWith('core')?(fault('remove VRM heatsink')?1.5:0.7):1;
+      const dx=Math.max(0,Math.abs(x-p.x)-p.foot[0]/2),dy=Math.max(0,Math.abs(y-p.y)-p.foot[1]/2),d=Math.hypot(dx,dy);
+      t+=w*cooled*air*2.1*Math.exp(-d/16);if(!d)q+=w/(p.foot[0]*p.foot[1]/100);}
+    const cpu=watts(BOARD.cpuPart)/1.15,path=Math.exp(-((y-34)**2)/260)*(x>8&&x<76?1:0);a=cpu*path*(fault('neck VRM output trace')?1.4:1)*(fault('disconnect EPS 8-pin')?0:1);
+    maps.thermal.push(t);maps.power.push(q);maps.current.push(a);
+  }
+  BOARD.maps=maps;
+  const at=p=>maps.thermal[Math.round(Math.min(169,p.y)/CELL)*GRID+Math.round(Math.min(169,p.x)/CELL)];
+  P.forEach(p=>{p.tj=at(p)+watts(p)*(p===BOARD.cpuPart?p.therm.tjc:Math.min(p.therm.tjb,12)*0.25);});
+  const eps=fault('disconnect EPS 8-pin'),checks=[];
+  const check=(name,ok,text)=>checks.push({name,level:ok===true?'pass':ok===false?'fail':'warn',text});
+  const hot=P.filter(p=>watts(p)).sort((a,b)=>(b.tj-b.therm.tjmax)-(a.tj-a.therm.tjmax))[0];BOARD.hottest=hot;
+  check('EPS 8-pin',!eps,eps?'CPU has no 12 V supply; the board will not boot':'connected');
+  check('Hottest part',hot?hot.tj<hot.therm.tjmax-10?true:hot.tj<hot.therm.tjmax?null:false:true,hot?`${hot.ref} at ${hot.tj.toFixed(0)} °C of ${hot.therm.tjmax} °C`:'powered off');
+  check('Core rail',fault('neck VRM output trace')?false:fault('remove core bulk caps')?null:true,fault('neck VRM output trace')?'drop beyond ±3%':fault('remove core bulk caps')?'load steps ring':'inside ±3%');
+  check('PCIe 5.0 pairs',fault('PCIe pair across plane split')?false:true,fault('PCIe pair across plane split')?'return path broken at the plane split':'85 Ω over solid ground');
+  BOARD.checks=checks;
+  BOARD.verdict=checks.some(c=>c.level==='fail')?'FAIL':checks.some(c=>c.level==='warn')?'WARNING':'PASS';
+  draw();
+}
+
+/* =====================================================================
+   3D BOARD
+===================================================================== */
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x14181e);
+const camera=new THREE.PerspectiveCamera(40,innerWidth/innerHeight,1,3000);
+const renderer=new THREE.WebGLRenderer({antialias:true});renderer.setPixelRatio(Math.min(devicePixelRatio,2));renderer.setSize(innerWidth,innerHeight);$('scene').appendChild(renderer.domElement);
+const controls=new OrbitControls(camera,renderer.domElement);controls.enableDamping=true;
+scene.add(new THREE.HemisphereLight(0xffffff,0x4a5564,2));const sun=new THREE.DirectionalLight(0xffffff,2.6);sun.position.set(-120,240,140);scene.add(sun);
+const std=(color,o)=>new THREE.MeshStandardMaterial({color,roughness:0.6,metalness:0.15,...o});
+// solder mask with traces, pads and part outlines painted from the database
+const art=document.createElement('canvas');art.width=art.height=1360;const ink=art.getContext('2d'),K=8;
+ink.fillStyle='#10261f';ink.fillRect(0,0,1360,1360);
+const route=(a,b,n,color)=>{ink.strokeStyle=color;ink.lineWidth=1.6;for(let i=0;i<n;i++){const o=(i-n/2)*4,ax=a.x*K+o,ay=a.y*K+o,bx=b.x*K+o,by=b.y*K+o,m=Math.min(Math.abs(bx-ax),Math.abs(by-ay));ink.beginPath();ink.moveTo(ax,ay);ink.lineTo(ax+Math.sign(bx-ax)*m,ay+Math.sign(by-ay)*m);ink.lineTo(bx,by);ink.stroke();}};
+const byRef=r=>P.find(p=>p.ref===r),cpu=BOARD.cpuPart;
+[['J1',32],['M1',8],['J2',36],['J3',36],['U2',10]].forEach(([r,n])=>route(cpu,byRef(r),n,'#2f7a5c'));
+[['M2',8],['U5',4],['U6',4],['U7',5],['U8',4],['J6',6],['W1',4],['U9',2]].forEach(([r,n])=>route(BOARD.chipsetPart,byRef(r),n,'#2a6b7a'));
+ink.strokeStyle='#d9e2e8';ink.fillStyle='#e6edf2';ink.font='14px monospace';
+P.forEach(p=>{ink.lineWidth=1.5;ink.strokeRect((p.x-p.foot[0]/2)*K-5,(p.y-p.foot[1]/2)*K-5,p.foot[0]*K+10,p.foot[1]*K+10);ink.fillText(p.ref,(p.x-p.foot[0]/2)*K-4,(p.y-p.foot[1]/2)*K-9);});
+BOARD.design.holes.forEach(h=>{ink.fillStyle='#c9a64a';ink.beginPath();ink.arc(h.x*K,h.y*K,30,0,7);ink.fill();ink.fillStyle='#101216';ink.beginPath();ink.arc(h.x*K,h.y*K,14,0,7);ink.fill();});
+const artMap=new THREE.CanvasTexture(art);artMap.colorSpace=THREE.SRGBColorSpace;artMap.anisotropy=8;
+const maskMat=std(0xffffff,{map:artMap,transparent:true});
+const pcb=new THREE.Mesh(new THREE.BoxGeometry(170,1.6,170),[1,1,0,1,1,1].map((e,i)=>i===2?maskMat:std(0x17382c,{transparent:true})));pcb.position.y=-0.8;scene.add(pcb);
+// copper layers, seen when a single one is picked or in x-ray
+const layers=BOARD.design.stackup.filter(l=>l.cu).map((l,i)=>{const m=new THREE.Mesh(new THREE.BoxGeometry(168,0.3,168),std(i%2?0xb87333:0xd08c4a,{transparent:true,opacity:0.75}));m.position.y=-4-i*7;m.visible=false;scene.add(m);return{l,m};});
+const HEIGHT=p=>/slot|socket/i.test(p.pkg)?9:/heatsink/i.test(p.pkg)?18:/inductor/.test(p.pkg)?5:/header/.test(p.pkg)?11:/coin/.test(p.pkg)?4:/M\.2/.test(p.pkg)?2.4:p===cpu?5:p.foot[0]>20?2.4:1.4;
+const COLOR=p=>p===cpu?0xb9c0c8:/inductor/.test(p.pkg)?0x4b5058:/heatsink/i.test(p.pkg)?0x8d97a3:/header|slot|socket/i.test(p.pkg)?0x25282e:/coin/.test(p.pkg)?0xcfd4da:/M\.2/.test(p.pkg)?0x1c4a7a:0x15171b;
+const meshes=P.map(p=>{
+  const turned=p.rot===90,w=turned?p.foot[1]:p.foot[0],d=turned?p.foot[0]:p.foot[1],h=HEIGHT(p),group=new THREE.Group();
+  const body=new THREE.Mesh(/coin/.test(p.pkg)?new THREE.CylinderGeometry(w/2,w/2,h,40):new THREE.BoxGeometry(w,h,d),std(COLOR(p),/heatsink/i.test(p.pkg)?{transparent:true,opacity:0.55}:{}));body.position.y=h/2;group.add(body);
+  if(/DIMM|PCIe x16/.test(p.pn)){const slit=new THREE.Mesh(new THREE.BoxGeometry(w*0.94,0.4,d*0.2),std(0x050607));slit.position.y=h;group.add(slit);}
+  if(/heatsink/i.test(p.pkg))for(let i=0;i<9;i++){const fin=new THREE.Mesh(new THREE.BoxGeometry(w,3,0.9),std(0xaab4c0));fin.position.set(0,h+1.5,(i-4)*d/9.5);group.add(fin);}
+  if(/header/.test(p.pkg))for(let i=0;i<w/4.3;i++)for(const s of [-1,1]){const pin=new THREE.Mesh(new THREE.BoxGeometry(2.6,0.3,2.6),std(0xd4a94a));pin.position.set(-w/2+2.6+i*4.2,h,s*2);if(Math.abs(pin.position.x)<w/2)group.add(pin);}
+  if(p.ref==='LED1')body.material.emissive.set(0x8a0f0f);
+  group.position.set(p.x-85,0,p.y-85);body.userData.part=p;scene.add(group);return{p,group,body};
+});
+for(let i=0;i<150;i++){const a=i*2.399,r=26+(i%30)*2.4,x=Math.cos(a)*r-27,z=Math.sin(a)*r-30;if(Math.abs(x)>80||Math.abs(z)>80||P.some(p=>Math.abs(x+85-p.x)<p.foot[0]/2+2&&Math.abs(z+85-p.y)<p.foot[1]/2+2))continue;const c=new THREE.Mesh(new THREE.BoxGeometry(1.6,0.8,0.8),std(0xb9a27c));c.position.set(x,0.4,z);scene.add(c);}
+const over=document.createElement('canvas');over.width=over.height=GRID;const overInk=over.getContext('2d'),overMap=new THREE.CanvasTexture(over);overMap.colorSpace=THREE.SRGBColorSpace;
+const overlay=new THREE.Mesh(new THREE.PlaneGeometry(170,170).rotateX(-Math.PI/2),new THREE.MeshBasicMaterial({map:overMap,transparent:true,opacity:0.55,depthWrite:false}));overlay.position.y=0.25;scene.add(overlay);
+const heat=(f,c=new THREE.Color())=>c.setHSL((1-Math.max(0,Math.min(1,f)))*0.66,0.95,0.5);
+
+function draw(){
+  const values=BOARD.maps[state.map];overlay.visible=!!values;$('legend').style.display=values?'block':'none';
+  if(values){let lo=Infinity,hi=-Infinity;for(const v of values){lo=Math.min(lo,v);hi=Math.max(hi,v);}const img=overInk.createImageData(GRID,GRID),c=new THREE.Color();
+    values.forEach((v,i)=>{heat((v-lo)/(hi-lo||1),c);img.data.set([c.r*255,c.g*255,c.b*255,255],i*4);});overInk.putImageData(img,0,0);overMap.needsUpdate=true;
+    $('legend').innerHTML=`${MAPS[state.map]}<div style="height:10px;margin:4px 0;background:linear-gradient(90deg,#00f,#0ff,#0f0,#ff0,#f00)"></div>${lo.toFixed(1)} – ${hi.toFixed(1)} · <span class="${BOARD.verdict==='PASS'?'pass':BOARD.verdict==='FAIL'?'fail':'warn'}">${BOARD.verdict}</span>`;}
+  meshes.forEach(({p,group})=>{if(p.ref==='HS1')group.visible=!fault('remove VRM heatsink');});
+  const single=layers.find(l=>l.l.name===state.layer);
+  layers.forEach(l=>l.m.visible=single?l===single:state.xray);
+  pcb.material.forEach(m=>{m.opacity=single?0.12:state.xray?0.35:1;m.depthWrite=m.opacity===1;});
+  tab();
+}
+
+/* ---------- panel ---------- */
+const row=(...c)=>'<tr>'+c.map(x=>`<td>${x}</td>`).join('')+'</tr>',table=(h,r)=>'<table><tr>'+h.map(x=>`<th>${x}</th>`).join('')+'</tr>'+r.join('')+'</table>';
+const TABS={
+  VERDICT:()=>`<div class="verdictBox"><b class="${BOARD.verdict==='PASS'?'pass':BOARD.verdict==='FAIL'?'fail':'warn'}">${BOARD.verdict}</b></div>`+table(['check','result','detail'],BOARD.checks.map(c=>row(c.name,`<span class="${c.level}">${c.level}</span>`,c.text))),
+  PARTS:()=>table(['ref','part','W','Tj °C'],P.map(p=>row(`<span class="hotspot" data-ref="${p.ref}">${p.ref}</span>`,p.pn+'<br><span class="lbl">'+p.role+'</span>',watts(p).toFixed(2),watts(p)?p.tj.toFixed(0):'–'))),
+  POWER:()=>table(['rail','source','V','tolerance','max A'],BOARD.rails.map(r=>row(r.name,r.src,r.v,r.tol,r.imax)))+'<br>'+BOARD.powerTree.nodes.map(n=>`<div class="ds-card"><h4>${n.n}</h4>${n.kids.join(' · ')}</div>`).join(''),
+  STACKUP:()=>table(['layer','material','mm','role'],BOARD.design.stackup.map(l=>row(l.name,l.material,l.t,l.role))),
+  NETS:()=>table(['net','class','target Ω'],BOARD.nets.map(n=>row(n.name,n.cls,n.targetZ||'–'))),
+  FAULTS:()=>BOARD.faultNames.map((n,i)=>`<div class="faultrow"><span>${n}</span><button class="btn" data-fault="${i}">${fault(n)?'ACTIVE':'off'}</button></div>`).join(''),
+  BRIEF:()=>Object.entries(BOARD.design.brief).map(([k,v])=>`<div class="ds-card"><h4>${k}</h4>${v}</div>`).join('')
+};
+let current='VERDICT';
+function tab(){$('ptabs').innerHTML=Object.keys(TABS).map(t=>`<div class="ptab${t===current?' active':''}">${t}</div>`).join('');$('pbody').innerHTML=TABS[current]();}
+$('ptabs').onclick=e=>{if(TABS[e.target.textContent]){current=e.target.textContent;tab();}};
+$('pbody').onclick=e=>{const f=e.target.dataset.fault,r=e.target.dataset.ref;if(f!==undefined){const x=BOARD.faults[BOARD.faultNames[f]];x.active=!x.active;runAll();}if(r)probe(byRef(r));};
+function probe(p){$('probe').style.display=p?'block':'none';if(!p)return;$('probe').innerHTML=`<b>${p.ref}</b> ${p.pn}<br>${p.role}<br>${p.pkg}<br>${watts(p).toFixed(2)} W · Tj ${p.tj.toFixed(0)} °C of ${p.therm.tjmax} °C`;$('probe').style.right=$('panel').classList.contains('open')?'456px':'8px';}
+
+/* ---------- toolbar ---------- */
+$('selMap').innerHTML=Object.entries(MAPS).map(([k,v])=>`<option value="${k}">${v}</option>`).join('');
+$('selLayer').innerHTML='<option value="all">all</option>'+layers.map(l=>`<option>${l.l.name}</option>`).join('');
+const bind=(id,key,num)=>$(id).addEventListener('input',e=>{state[key]=num?+e.target.value:e.target.value;runAll();});
+bind('selMap','map');bind('selWl','wl');bind('selCool','cool');bind('fanPct','fan',true);bind('ambC','amb',true);bind('selLayer','layer');
+function view(){controls.target.set(0,0,0);if(state.flat)camera.position.set(0,285,0.01);else camera.position.set(-85,150,190);}
+$('btn2d').onclick=e=>{state.flat=!state.flat;e.target.textContent=state.flat?'3D':'2D';view();};
+$('btnXray').onclick=e=>{state.xray=!state.xray;e.target.textContent='X-RAY '+(state.xray?'ON':'OFF');draw();};
+$('btnPower').onclick=e=>{state.on=!state.on;e.target.textContent=state.on?'POWER ON':'POWER OFF';byRef('LED1')&&meshes.find(m=>m.p.ref==='LED1').body.material.emissive.set(state.on?0x8a0f0f:0);runAll();};
+$('btnPanel').onclick=()=>$('panel').classList.toggle('open');
+$('btnFault').onclick=()=>{current='FAULTS';$('panel').classList.add('open');tab();};
+const ray=new THREE.Raycaster();let from=[0,0];
+renderer.domElement.addEventListener('pointerdown',e=>from=[e.clientX,e.clientY]);
+renderer.domElement.addEventListener('click',e=>{if(Math.hypot(e.clientX-from[0],e.clientY-from[1])>5)return;ray.setFromCamera(new THREE.Vector2(e.clientX/innerWidth*2-1,1-e.clientY/innerHeight*2),camera);const h=ray.intersectObjects(meshes.map(m=>m.body))[0];probe(h&&h.object.userData.part);});
+addEventListener('resize',()=>{renderer.setSize(innerWidth,innerHeight);camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();});
+view();runAll();$('loadstate').remove();
+renderer.setAnimationLoop(()=>{controls.update();renderer.render(scene,camera);});
 </script>
 </body>
 </html>
