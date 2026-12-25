@@ -1,0 +1,969 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Transport Hub Benchmark</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { overflow: hidden; background: #000; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; }
+#canvas-container { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+#ui {
+position: absolute; top: 10px; left: 10px; z-index: 100;
+background: rgba(0,0,0,0.75); color: #fff; padding: 15px;
+border-radius: 8px; font-size: 12px; max-width: 320px;
+backdrop-filter: blur(5px); border: 1px solid rgba(255,255,255,0.2);
+}
+#ui h1 { font-size: 14px; margin-bottom: 10px; color: #0cf; }
+.control-group { margin-bottom: 10px; display: flex; gap: 5px; flex-wrap: wrap; }
+button {
+background: #222; color: #fff; border: 1px solid #444; padding: 5px 10px;
+cursor: pointer; border-radius: 4px; font-size: 11px; transition: all 0.2s;
+}
+button:hover { background: #444; border-color: #0cf; }
+button.active { background: #0cf; color: #000; }
+select, input[type="range"] { background: #222; color: #fff; border: 1px solid #444; padding: 3px; }
+#departure-board {
+background: rgba(0,20,40,0.9); border: 1px solid #0cf; padding: 10px;
+margin-top: 10px; max-height: 200px; overflow-y: auto; font-family: monospace;
+}
+.departure-row { display: flex; justify-content: space-between; margin: 2px 0; cursor: pointer; }
+.departure-row:hover { background: rgba(0,200,255,0.2); }
+.time { color: #ff0; width: 40px; }
+.destination { color: #fff; flex: 1; margin: 0 5px; }
+.platform { color: #0f0; width: 30px; text-align: right; }
+#stats { position: absolute; bottom: 10px; left: 10px; color: #0f0; font-family: monospace; font-size: 10px; background: rgba(0,0,0,0.7); padding: 5px; border-radius: 4px; }
+#loading { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); color: #0cf; font-size: 24px; font-weight: bold; z-index: 200; }
+#audio-start { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); background: #0cf; color: #000; padding: 20px; border-radius: 8px; cursor: pointer; z-index: 300; font-weight: bold; display: none; }
+</style>
+</head>
+<body>
+<div id="loading">GENERATING WORLD...</div>
+<div id="audio-start">CLICK TO START AUDIO</div>
+<div id="canvas-container"></div>
+<div id="ui">
+<h1>TRANSPORT HUB</h1>
+<div class="control-group">
+<button id="cam-overview" class="active">OVERVIEW</button>
+<button id="cam-port">PORT</button>
+<button id="cam-station">STATION</button>
+<button id="cam-airport">AIRPORT</button>
+</div>
+<div class="control-group">
+<button id="mode-walk">WALK</button>
+<button id="mode-fly">FLY</button>
+<button id="toggle-audio">MUTE</button>
+</div>
+<div class="control-group">
+<label>Time: <span id="clock-display">12:00</span></label>
+<input type="range" id="time-slider" min="0" max="1440" value="720">
+<button id="pause-time">PAUSE</button>
+</div>
+<div class="control-group">
+<label>Speed: </label>
+<select id="sim-speed">
+<option value="1">1x</option>
+<option value="4">4x</option>
+<option value="16">16x</option>
+</select>
+<button id="next-ship">NEXT SHIP</button>
+</div>
+<div id="departure-board">
+<div style="color:#0cf; border-bottom:1px solid #0cf; margin-bottom:5px;">DEPARTURES</div>
+<div id="departure-list"></div>
+</div>
+</div>
+<div id="stats"></div>
+
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+import { Sky } from 'three/addons/objects/Sky.js';
+import { Water } from 'three/addons/objects/Water.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+// Global State
+const HUB = {
+time: 0, // minutes since midnight
+speed: 1,
+paused: false,
+audioEnabled: false,
+mode: 'fly', // 'fly' or 'walk'
+vehicles: [],
+ships: [],
+trains: [],
+planes: [],
+trams: [],
+cars: [],
+stats: { buildings: 0, cruiseShips: 0, containerShips: 0, aircraft: 0, trains: 0, metros: 0, trams: 0, buses: 0, cars: 0, people: 0, drawCalls: 0, triangles: 0 }
+};
+
+// Audio Context
+let audioCtx;
+const AudioSys = {
+init() {
+if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+HUB.audioEnabled = true;
+},
+playTone(freq, duration, type='sine', volume=0.1) {
+if (!HUB.audioEnabled || !audioCtx) return;
+const osc = audioCtx.createOscillator();
+const gain = audioCtx.createGain();
+osc.type = type;
+osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+gain.gain.setValueAtTime(volume, audioCtx.currentTime);
+gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + duration);
+osc.connect(gain);
+gain.connect(audioCtx.destination);
+osc.start();
+osc.stop(audioCtx.currentTime + duration);
+},
+playShipHorn(size='large') {
+if (!HUB.audioEnabled) return;
+const baseFreq = size === 'large' ? 80 : 120;
+this.playTone(baseFreq, 2, 'sawtooth', 0.3);
+setTimeout(() => this.playTone(baseFreq * 1.2, 2, 'sawtooth', 0.3), 200);
+},
+playJetEngine() {
+if (!HUB.audioEnabled) return;
+const noise = audioCtx.createOscillator();
+noise.type = 'sawtooth';
+noise.frequency.setValueAtTime(100, audioCtx.currentTime);
+const filter = audioCtx.createBiquadFilter();
+filter.type = 'lowpass';
+filter.frequency.setValueAtTime(200, audioCtx.currentTime);
+const gain = audioCtx.createGain();
+gain.gain.setValueAtTime(0.1, audioCtx.currentTime);
+noise.connect(filter);
+filter.connect(gain);
+gain.connect(audioCtx.destination);
+noise.start();
+noise.stop(audioCtx.currentTime + 5);
+}
+};
+
+// Scene Setup
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0xcccccc, 0.0005);
+const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 10000);
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+document.getElementById('canvas-container').appendChild(renderer.domElement);
+
+// Post Processing
+const composer = new EffectComposer(renderer);
+const renderPass = new RenderPass(scene, camera);
+composer.addPass(renderPass);
+const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.5, 0.4, 0.85);
+composer.addPass(bloomPass);
+
+// Lighting
+const ambientLight = new THREE.AmbientLight(0x404040, 0.5);
+scene.add(ambientLight);
+const sunLight = new THREE.DirectionalLight(0xffffff, 1);
+sunLight.position.set(100, 200, 100);
+sunLight.castShadow = true;
+sunLight.shadow.mapSize.width = 2048;
+sunLight.shadow.mapSize.height = 2048;
+sunLight.shadow.camera.near = 0.5;
+sunLight.shadow.camera.far = 5000;
+sunLight.shadow.camera.left = -2000;
+sunLight.shadow.camera.right = 2000;
+sunLight.shadow.camera.top = 2000;
+sunLight.shadow.camera.bottom = -2000;
+scene.add(sunLight);
+
+// Water
+const waterGeometry = new THREE.PlaneGeometry(10000, 10000);
+const water = new Water(waterGeometry, {
+textureWidth: 512,
+textureHeight: 512,
+waterNormals: new THREE.DataTexture(new Uint8Array(3), 1, 1, THREE.RGBFormat),
+sunDirection: new THREE.Vector3(),
+sunColor: 0xffffff,
+waterColor: 0x001e0f,
+distortionScale: 3.7
+});
+water.rotation.x = -Math.PI / 2;
+scene.add(water);
+
+// Sky
+const sky = new Sky();
+sky.scale.setScalar(10000);
+scene.add(sky);
+const skyUniforms = sky.material.uniforms;
+skyUniforms['turbidity'].value = 10;
+skyUniforms['rayleigh'].value = 2;
+skyUniforms['mieCoefficient'].value = 0.005;
+skyUniforms['mieDirectionalG'].value = 0.8;
+
+// Materials
+const materials = {
+concrete: new THREE.MeshStandardMaterial({ color: 0x999999, roughness: 0.9 }),
+asphalt: new THREE.MeshStandardMaterial({ color: 0x333333, roughness: 0.8 }),
+steel: new THREE.MeshStandardMaterial({ color: 0x888899, metalness: 0.6, roughness: 0.3 }),
+glass: new THREE.MeshPhysicalMaterial({ color: 0x88ccff, metalness: 0.1, roughness: 0.05, transmission: 0.6, thickness: 0.5 }),
+water: new THREE.MeshStandardMaterial({ color: 0x006699, roughness: 0.1 }),
+hullWhite: new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.3 }),
+hullBlue: new THREE.MeshStandardMaterial({ color: 0x003366, roughness: 0.3 }),
+hullBlack: new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.3 }),
+deckWood: new THREE.MeshStandardMaterial({ color: 0x8b4513, roughness: 0.8 }),
+containerRed: new THREE.MeshStandardMaterial({ color: 0xcc0000 }),
+containerBlue: new THREE.MeshStandardMaterial({ color: 0x0033cc }),
+containerGreen: new THREE.MeshStandardMaterial({ color: 0x009900 }),
+containerYellow: new THREE.MeshStandardMaterial({ color: 0xffcc00 }),
+runway: new THREE.MeshStandardMaterial({ color: 0x2a2a2a, roughness: 0.9 }),
+grass: new THREE.MeshStandardMaterial({ color: 0x228822 })
+};
+
+// Texture generators
+function createStripedTexture(color1, color2) {
+const canvas = document.createElement('canvas');
+canvas.width = 64; canvas.height = 64;
+const ctx = canvas.getContext('2d');
+ctx.fillStyle = color1; ctx.fillRect(0,0,64,64);
+ctx.fillStyle = color2; ctx.fillRect(0,0,32,64);
+return new THREE.CanvasTexture(canvas);
+}
+
+// Geometry Builders
+class ShipBuilder {
+static createCruiseShip(type) {
+const group = new THREE.Group();
+const hullMat = materials.hullWhite;
+const deckMat = materials.deckWood;
+let length, width, hullHeight = 15;
+
+switch(type) {
+case 'preziosa': length = 333; width = 38; break;
+case 'grandiosa': length = 331; width = 43; break;
+case 'icon': length = 365; width = 48; break;
+case 'rotterdam': length = 300; width = 35; break;
+case 'edge': length = 306; width = 39; break;
+default: length = 300; width = 40;
+}
+
+// Hull
+const hullGeom = new THREE.BoxGeometry(length, hullHeight, width, 10, 1, 1);
+// Taper bow
+const pos = hullGeom.attributes.position;
+for (let i = 0; i < pos.count; i++) {
+const x = pos.getX(i);
+const z = pos.getZ(i);
+if (x > length/2 - 50) {
+const taper = Math.max(0, (x - (length/2 - 50)) / 50);
+pos.setZ(i, z * (1 - taper * 0.8));
+if (type === 'icon' && x > length/2 - 20) {
+pos.setY(i, pos.getY(i) + taper * 10); // Raised bow
+}
+}
+if (x < -length/2 + 30) {
+const taper = Math.max(0, (-x - (length/2 - 30)) / 30);
+pos.setZ(i, z * (1 - taper * 0.3));
+}
+}
+hullGeom.computeVertexNormals();
+const hull = new THREE.Mesh(hullGeom, hullMat);
+hull.position.y = hullHeight/2;
+hull.castShadow = true;
+group.add(hull);
+
+// Decks (superstructure)
+const deckCount = type === 'icon' ? 8 : 6;
+for (let i = 0; i < deckCount; i++) {
+const deckLength = length - 40 - (i * 15);
+const deckWidth = width - 4 - (i * 2);
+const deck = new THREE.Mesh(new THREE.BoxGeometry(deckLength, 3, deckWidth), deckMat);
+deck.position.y = hullHeight + 1.5 + (i * 3);
+deck.position.x = -10 + (i * 5);
+group.add(deck);
+
+// Balconies
+if (i > 0) {
+const balcony = new THREE.Mesh(new THREE.BoxGeometry(deckLength, 0.5, 1), materials.steel);
+balcony.position.y = deck.position.y - 1.5;
+balcony.position.z = deckWidth/2;
+group.add(balcony.clone());
+balcony.position.z = -deckWidth/2;
+group.add(balcony);
+}
+}
+
+// Funnel
+const funnelGeom = new THREE.CylinderGeometry(3, 4, 12, 16);
+let funnelColor = 0xffff00; // MSC yellow
+if (type === 'rotterdam') funnelColor = 0xff6600; // HAL orange
+if (type === 'edge') funnelColor = 0x00ccff; // Celebrity blue
+
+const funnelMat = new THREE.MeshStandardMaterial({ color: funnelColor });
+const funnel = new THREE.Mesh(funnelGeom, funnelMat);
+funnel.position.set(-length/4, hullHeight + deckCount * 3 + 6, 0);
+group.add(funnel);
+
+// Icon's AquaDome
+if (type === 'icon') {
+const dome = new THREE.Mesh(new THREE.SphereGeometry(8, 16, 8, 0, Math.PI * 2, 0, Math.PI/2), materials.glass);
+dome.position.set(length/2 - 15, hullHeight + 8, 0);
+group.add(dome);
+}
+
+// Edge's Magic Carpet
+if (type === 'edge') {
+const carpet = new THREE.Mesh(new THREE.BoxGeometry(20, 2, 4), new THREE.MeshStandardMaterial({ color: 0xff6600 }));
+carpet.position.set(0, hullHeight + 15, width/2 + 2);
+group.add(carpet);
+}
+
+// Lifeboats
+for (let i = 0; i < 8; i++) {
+const boat = new THREE.Mesh(new THREE.BoxGeometry(6, 2, 2), new THREE.MeshStandardMaterial({ color: 0xff6600 }));
+boat.position.set(-length/4 + i * 15, hullHeight + 5, width/2 + 1);
+group.add(boat.clone());
+boat.position.z = -width/2 - 1;
+group.add(boat);
+}
+
+// Bridge
+const bridge = new THREE.Mesh(new THREE.BoxGeometry(10, 4, 20), materials.glass);
+bridge.position.set(length/2 - 20, hullHeight + 12, 0);
+group.add(bridge);
+
+// Name
+const nameGeom = new THREE.TextGeometry ? undefined : new THREE.BoxGeometry(20, 2, 1);
+const namePlate = new THREE.Mesh(new THREE.BoxGeometry(20, 2, 0.5), materials.hullBlack);
+namePlate.position.set(length/2 - 10, hullHeight/2, 0);
+namePlate.rotation.y = Math.PI/2;
+group.add(namePlate);
+
+HUB.stats.cruiseShips++;
+return { mesh: group, length, width, type };
+}
+
+static createContainerShip(type) {
+const group = new THREE.Group();
+let length, width, deckhousePos;
+switch(type) {
+case 'irina': length = 400; width = 61; deckhousePos = -100; break;
+case 'gulsun': length = 400; width = 62; deckhousePos = -120; break;
+case 'oscar': length = 395; width = 59; deckhousePos = -80; break;
+case 'daniela': length = 366; width = 51; deckhousePos = -90; break;
+default: length = 380; width = 55; deckhousePos = -100;
+}
+
+const hull = new THREE.Mesh(new THREE.BoxGeometry(length, 20, width), materials.hullBlue);
+hull.position.y = 10;
+hull.castShadow = true;
+group.add(hull);
+
+// Deckhouse
+const deckhouse = new THREE.Mesh(new THREE.BoxGeometry(40, 25, 20), materials.hullWhite);
+deckhouse.position.set(deckhousePos, 22, 0);
+group.add(deckhouse);
+
+// Funnel (MSC style)
+const funnel = new THREE.Mesh(new THREE.CylinderGeometry(2, 3, 8, 16), new THREE.MeshStandardMaterial({ color: 0xffff00 }));
+funnel.position.set(deckhousePos, 35, 0);
+group.add(funnel);
+
+// Containers
+const colors = [materials.containerRed, materials.containerBlue, materials.containerGreen, materials.containerYellow];
+const contGeom = new THREE.BoxGeometry(6, 2.5, 2.5);
+for (let i = 0; i < length/2 - 20; i += 6) {
+for (let j = 0; j < width - 4; j += 2.6) {
+const height = Math.floor(Math.random() * 4) + 1;
+if (Math.random() > 0.3) {
+for (let h = 0; h < height; h++) {
+const mat = colors[Math.floor(Math.random() * colors.length)];
+const container = new THREE.Mesh(contGeom, mat);
+container.position.set(i - length/4, 21.25 + h * 2.6, j - width/2 + 2);
+group.add(container);
+}
+}
+}
+}
+
+HUB.stats.containerShips++;
+return { mesh: group, length, width, type };
+}
+}
+
+class TransportSystem {
+constructor() {
+this.waypoints = [];
+this.vehicles = [];
+}
+
+createPath(points) {
+const curve = new THREE.CatmullRomCurve3(points);
+return curve;
+}
+}
+
+// World Generation
+function generateWorld() {
+// Ground plane (city base)
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(8000, 8000), materials.grass);
+ground.rotation.x = -Math.PI/2;
+ground.position.y = -2;
+scene.add(ground);
+
+// Port Area (East)
+const portBasin = new THREE.Mesh(new THREE.PlaneGeometry(1000, 800), materials.water);
+portBasin.rotation.x = -Math.PI/2;
+portBasin.position.set(1500, -1, 0);
+scene.add(portBasin);
+
+// Cruise Terminal
+const cruiseTerminal = new THREE.Mesh(new THREE.BoxGeometry(200, 20, 100), materials.concrete);
+cruiseTerminal.position.set(1200, 10, -200);
+cruiseTerminal.castShadow = true;
+scene.add(cruiseTerminal);
+
+// Container Terminal
+const containerTerminal = new THREE.Mesh(new THREE.BoxGeometry(400, 2, 300), materials.asphalt);
+containerTerminal.position.set(1400, 0, 400);
+containerTerminal.receiveShadow = true;
+scene.add(containerTerminal);
+
+// Cranes
+for (let i = 0; i < 4; i++) {
+const crane = new THREE.Group();
+const leg = new THREE.Mesh(new THREE.BoxGeometry(5, 80, 5), materials.steel);
+leg.position.y = 40;
+const boom = new THREE.Mesh(new THREE.BoxGeometry(60, 3, 3), materials.steel);
+boom.position.set(30, 75, 0);
+crane.add(leg, boom);
+crane.position.set(1300, 0, 300 + i * 60);
+crane.userData = { type: 'crane', id: i };
+scene.add(crane);
+HUB.stats.buildings++;
+}
+
+// Station (Center)
+const station = new THREE.Group();
+station.position.set(0, 0, 0);
+
+// Lower level (underground)
+const stationPit = new THREE.Mesh(new THREE.BoxGeometry(400, 30, 200), materials.concrete);
+stationPit.position.y = -15;
+station.add(stationPit);
+
+// Upper level (viaduct)
+const viaduct = new THREE.Mesh(new THREE.BoxGeometry(600, 10, 100), materials.concrete);
+viaduct.position.set(0, 10, 0);
+station.add(viaduct);
+
+// Glass roof
+const roof = new THREE.Mesh(new THREE.BoxGeometry(500, 2, 150), materials.glass);
+roof.position.set(0, 35, 0);
+station.add(roof);
+
+// Platforms
+for (let i = -2; i <= 2; i++) {
+const platform = new THREE.Mesh(new THREE.BoxGeometry(400, 1, 8), materials.asphalt);
+platform.position.set(0, 5, i * 20);
+station.add(platform);
+}
+
+scene.add(station);
+HUB.stats.buildings += 5;
+
+// Airport (West)
+const airportGroup = new THREE.Group();
+airportGroup.position.set(-2000, 0, 0);
+
+// Terminal
+const terminal = new THREE.Mesh(new THREE.BoxGeometry(300, 25, 200), materials.glass);
+terminal.position.y = 12.5;
+terminal.castShadow = true;
+airportGroup.add(terminal);
+
+// Piers
+for (let i = 0; i < 4; i++) {
+const pier = new THREE.Mesh(new THREE.BoxGeometry(100, 15, 40), materials.concrete);
+pier.position.set(-150, 7.5, -150 + i * 100);
+airportGroup.add(pier);
+}
+
+// Control Tower
+const towerBase = new THREE.Mesh(new THREE.CylinderGeometry(10, 12, 60, 16), materials.concrete);
+towerBase.position.set(100, 30, 200);
+const towerTop = new THREE.Mesh(new THREE.CylinderGeometry(15, 10, 10, 16), materials.glass);
+towerTop.position.set(100, 65, 200);
+airportGroup.add(towerBase, towerTop);
+
+// Runways
+function createRunway(angle, x, z) {
+const runway = new THREE.Mesh(new THREE.BoxGeometry(2000, 1, 60), materials.runway);
+runway.position.set(x, 0, z);
+runway.rotation.y = angle;
+runway.receiveShadow = true;
+return runway;
+}
+
+airportGroup.add(createRunway(0, -300, -800));
+airportGroup.add(createRunway(Math.PI/6, -200, 0));
+airportGroup.add(createRunway(-Math.PI/8, -400, 600));
+
+scene.add(airportGroup);
+
+// City Blocks
+const cityGroup = new THREE.Group();
+const buildingGeoms = [];
+for (let x = -3000; x <= 3000; x += 200) {
+for (let z = -3000; z <= 3000; z += 200) {
+if (Math.abs(x) < 500 && Math.abs(z) < 500) continue; // Clear center for station
+if (x > 1000 && Math.abs(z) < 600) continue; // Port area
+if (x < -1500 && Math.abs(z) < 1000) continue; // Airport
+
+if (Math.random() > 0.3) {
+const height = 20 + Math.random() * 80;
+const width = 30 + Math.random() * 40;
+const building = new THREE.Mesh(new THREE.BoxGeometry(width, height, width), 
+new THREE.MeshStandardMaterial({ color: new THREE.Color().setHSL(0.6, 0.1, 0.3 + Math.random() * 0.4) }));
+building.position.set(x, height/2, z);
+building.castShadow = true;
+building.receiveShadow = true;
+cityGroup.add(building);
+HUB.stats.buildings++;
+}
+}
+}
+scene.add(cityGroup);
+
+// Tram Line
+const tramCurve = new THREE.CatmullRomCurve3([
+new THREE.Vector3(1200, 2, 300),
+new THREE.Vector3(800, 2, 200),
+new THREE.Vector3(400, 2, 100),
+new THREE.Vector3(0, 2, 0),
+new THREE.Vector3(-500, 2, -100),
+new THREE.Vector3(-1500, 2, -200),
+new THREE.Vector3(-1800, 2, 0)
+]);
+const tramLine = new THREE.Mesh(new THREE.TubeGeometry(tramCurve, 100, 2, 4, false), materials.steel);
+scene.add(tramLine);
+
+// Ships at berth
+const shipTypes = ['preziosa', 'grandiosa', 'icon', 'rotterdam', 'edge'];
+shipTypes.forEach((type, i) => {
+const shipData = ShipBuilder.createCruiseShip(type);
+const ship = shipData.mesh;
+ship.position.set(1450, 0, -300 + i * 80);
+ship.userData = { 
+type: 'cruise', 
+id: i, 
+name: type.toUpperCase(), 
+berth: i + 1,
+state: 'docked',
+speed: 0,
+path: new THREE.CatmullRomCurve3([
+new THREE.Vector3(1450, 0, -300 + i * 80),
+new THREE.Vector3(1600, 0, -300 + i * 80),
+new THREE.Vector3(2000, 0, -400 + i * 50),
+new THREE.Vector3(2500, 0, 0)
+])
+};
+scene.add(ship);
+HUB.ships.push(ship);
+});
+
+// Container ships
+const containerTypes = ['irina', 'gulsun', 'oscar', 'daniela'];
+containerTypes.forEach((type, i) => {
+const shipData = ShipBuilder.createContainerShip(type);
+const ship = shipData.mesh;
+ship.position.set(1450, 0, 400 + i * 100);
+ship.userData = {
+type: 'container',
+id: i + 5,
+name: 'MSC ' + type.toUpperCase(),
+berth: i + 6,
+state: 'docked'
+};
+scene.add(ship);
+HUB.ships.push(ship);
+});
+
+// Aircraft
+function createAircraft(size = 'large') {
+const group = new THREE.Group();
+const fuselageLength = size === 'large' ? 70 : 40;
+const wingspan = size === 'large' ? 60 : 30;
+
+// Fuselage
+const body = new THREE.Mesh(new THREE.CylinderGeometry(3, 3, fuselageLength, 16), materials.hullWhite);
+body.rotation.z = Math.PI/2;
+group.add(body);
+
+// Wings
+const wingGeom = new THREE.BoxGeometry(10, 1, wingspan);
+// Sweep wings
+const positions = wingGeom.attributes.position;
+for (let i = 0; i < positions.count; i++) {
+const z = positions.getZ(i);
+if (Math.abs(z) > 5) {
+positions.setX(i, positions.getX(i) + (Math.abs(z) - 5) * 0.3);
+}
+}
+wingGeom.computeVertexNormals();
+const wings = new THREE.Mesh(wingGeom, materials.hullWhite);
+group.add(wings);
+
+// Engines
+const engineGeom = new THREE.CylinderGeometry(1.5, 1.5, 4, 16);
+engineGeom.rotateZ(Math.PI/2);
+const engine1 = new THREE.Mesh(engineGeom, materials.steel);
+engine1.position.set(0, -2, wingspan/3);
+const engine2 = engine1.clone();
+engine2.position.z = -wingspan/3;
+group.add(engine1, engine2);
+
+// Tail
+const tail = new THREE.Mesh(new THREE.BoxGeometry(8, 10, 12), materials.hullBlue);
+tail.position.set(-fuselageLength/2 + 5, 5, 0);
+group.add(tail);
+
+return group;
+}
+
+// Trains
+function createTrain() {
+const train = new THREE.Group();
+const carCount = 6;
+for (let i = 0; i < carCount; i++) {
+const car = new THREE.Mesh(new THREE.BoxGeometry(25, 3.5, 3), materials.steel);
+car.position.set(i * 26 - (carCount * 13), 2, 0);
+// Windows
+const windowStrip = new THREE.Mesh(new THREE.BoxGeometry(20, 1, 3.1), materials.glass);
+windowStrip.position.copy(car.position);
+windowStrip.position.y += 0.5;
+train.add(car);
+train.add(windowStrip);
+}
+HUB.stats.trains++;
+return train;
+}
+
+// Add some trains
+const train1 = createTrain();
+train1.position.set(-300, 15, 0);
+scene.add(train1);
+HUB.trains.push(train1);
+
+// Trams
+function createTram() {
+const tram = new THREE.Group();
+const body = new THREE.Mesh(new THREE.BoxGeometry(30, 3, 2.8), new THREE.MeshStandardMaterial({ color: 0xff0000 }));
+body.position.y = 1.5;
+const pantograph = new THREE.Mesh(new THREE.BoxGeometry(4, 0.5, 2), materials.steel);
+pantograph.position.set(0, 3.2, 0);
+tram.add(body, pantograph);
+return tram;
+}
+
+const tram1 = createTram();
+scene.add(tram1);
+HUB.trams.push({ mesh: tram1, progress: 0, curve: tramCurve });
+
+// Cars
+function createCar() {
+const car = new THREE.Group();
+const body = new THREE.Mesh(new THREE.BoxGeometry(4, 1.5, 2), new THREE.MeshStandardMaterial({ color: Math.random() * 0xffffff }));
+body.position.y = 0.75;
+const roof = new THREE.Mesh(new THREE.BoxGeometry(2, 1, 1.8), materials.glass);
+roof.position.set(0, 1.8, 0);
+car.add(body, roof);
+return car;
+}
+
+for (let i = 0; i < 50; i++) {
+const car = createCar();
+car.position.set(Math.random() * 4000 - 2000, 0, Math.random() * 4000 - 2000);
+if (Math.abs(car.position.x) > 500 || Math.abs(car.position.z) > 500) {
+scene.add(car);
+HUB.cars.push({ mesh: car, speed: 0.5 + Math.random() * 0.5, direction: Math.random() * Math.PI * 2 });
+HUB.stats.cars++;
+}
+}
+}
+
+// Animation System
+function updateSimulation(delta) {
+if (HUB.paused) return;
+
+const dt = delta * HUB.speed;
+HUB.time = (HUB.time + dt/60) % 1440; // 24 hours in minutes
+
+// Update ships
+HUB.ships.forEach((ship, idx) => {
+if (ship.userData.state === 'departing') {
+ship.userData.pathProgress = (ship.userData.pathProgress || 0) + dt * 0.0005;
+if (ship.userData.pathProgress >= 1) {
+ship.userData.state = 'out';
+} else {
+const point = ship.userData.path.getPointAt(ship.userData.pathProgress);
+ship.position.copy(point);
+// Rotate to follow path
+const tangent = ship.userData.path.getTangentAt(ship.userData.pathProgress);
+ship.rotation.y = Math.atan2(tangent.x, tangent.z);
+}
+} else if (ship.userData.state === 'docked' && Math.random() < 0.001) {
+// Random departure
+ship.userData.state = 'departing';
+ship.userData.pathProgress = 0;
+AudioSys.playShipHorn('large');
+}
+});
+
+// Update trams
+HUB.trams.forEach(tram => {
+tram.progress += dt * 0.0001;
+if (tram.progress > 1) tram.progress = 0;
+const point = tram.curve.getPointAt(tram.progress);
+tram.mesh.position.copy(point);
+const tangent = tram.curve.getTangentAt(tram.progress);
+tram.mesh.rotation.y = Math.atan2(tangent.x, tangent.z);
+});
+
+// Update cars
+HUB.cars.forEach(car => {
+car.mesh.position.x += Math.cos(car.direction) * car.speed * dt;
+car.mesh.position.z += Math.sin(car.direction) * car.speed * dt;
+car.mesh.rotation.y = -car.direction + Math.PI/2;
+// Wrap around
+if (Math.abs(car.mesh.position.x) > 3000) car.mesh.position.x *= -0.9;
+if (Math.abs(car.mesh.position.z) > 3000) car.mesh.position.z *= -0.9;
+});
+}
+
+// Time of Day
+function updateTimeOfDay() {
+const hours = Math.floor(HUB.time / 60);
+const minutes = Math.floor(HUB.time % 60);
+document.getElementById('clock-display').textContent = 
+`${hours.toString().padStart(2,'0')}:${minutes.toString().padStart(2,'0')}`;
+
+const sunAngle = (HUB.time / 1440) * Math.PI * 2 - Math.PI/2;
+sunLight.position.x = Math.cos(sunAngle) * 1000;
+sunLight.position.y = Math.sin(sunAngle) * 1000;
+sunLight.position.z = 200;
+
+const isDay = sunAngle > -Math.PI/2 && sunAngle < Math.PI/2;
+sunLight.intensity = isDay ? 1 : 0;
+ambientLight.intensity = isDay ? 0.5 : 0.1;
+
+// Sky
+const phi = THREE.MathUtils.degToRad(90 - (sunAngle * 180 / Math.PI));
+const theta = THREE.MathUtils.degToRad(180);
+const sunPosition = new THREE.Vector3().setFromSphericalCoords(1, phi, theta);
+sky.material.uniforms['sunPosition'].value.copy(sunPosition);
+water.material.uniforms['sunDirection'].value.copy(sunPosition).normalize();
+
+// Night lights
+if (!isDay) {
+bloomPass.strength = 1.5;
+} else {
+bloomPass.strength = 0.5;
+}
+}
+
+// Camera System
+let controls;
+const orbitControls = new OrbitControls(camera, renderer.domElement);
+orbitControls.enableDamping = true;
+orbitControls.dampingFactor = 0.05;
+orbitControls.maxPolarAngle = Math.PI / 2 - 0.05; // Don't go below ground
+
+const flyControls = {
+enabled: false,
+velocity: new THREE.Vector3(),
+direction: new THREE.Vector3(),
+speed: 100
+};
+
+camera.position.set(2000, 1000, 2000);
+camera.lookAt(0, 0, 0);
+
+// Input handling
+const keys = {};
+window.addEventListener('keydown', (e) => keys[e.key.toLowerCase()] = true);
+window.addEventListener('keyup', (e) => keys[e.key.toLowerCase()] = false);
+
+function updateCamera(delta) {
+if (HUB.mode === 'fly') {
+const moveSpeed = keys['shift'] ? flyControls.speed * 3 : flyControls.speed;
+if (keys['w'] || keys['arrowup']) camera.translateZ(-moveSpeed * delta);
+if (keys['s'] || keys['arrowdown']) camera.translateZ(moveSpeed * delta);
+if (keys['a'] || keys['arrowleft']) camera.translateX(-moveSpeed * delta);
+if (keys['d'] || keys['arrowright']) camera.translateX(moveSpeed * delta);
+if (keys['q']) camera.translateY(-moveSpeed * delta);
+if (keys['e'] || keys[' ']) camera.translateY(moveSpeed * delta);
+} else {
+orbitControls.update();
+}
+}
+
+// UI Setup
+document.getElementById('time-slider').addEventListener('input', (e) => {
+HUB.time = parseFloat(e.target.value);
+});
+
+document.getElementById('pause-time').addEventListener('click', () => {
+HUB.paused = !HUB.paused;
+document.getElementById('pause-time').textContent = HUB.paused ? 'RESUME' : 'PAUSE';
+});
+
+document.getElementById('sim-speed').addEventListener('change', (e) => {
+HUB.speed = parseInt(e.target.value);
+});
+
+document.getElementById('toggle-audio').addEventListener('click', () => {
+HUB.audioEnabled = !HUB.audioEnabled;
+document.getElementById('toggle-audio').textContent = HUB.audioEnabled ? 'MUTE' : 'UNMUTE';
+if (HUB.audioEnabled && !audioCtx) AudioSys.init();
+});
+
+document.getElementById('cam-overview').addEventListener('click', () => {
+camera.position.set(2000, 1500, 2000);
+camera.lookAt(0, 0, 0);
+HUB.mode = 'fly';
+});
+
+document.getElementById('cam-port').addEventListener('click', () => {
+camera.position.set(1500, 200, 0);
+camera.lookAt(1500, 0, 0);
+});
+
+document.getElementById('cam-station').addEventListener('click', () => {
+camera.position.set(0, 100, 300);
+camera.lookAt(0, 0, 0);
+});
+
+document.getElementById('cam-airport').addEventListener('click', () => {
+camera.position.set(-2000, 200, 0);
+camera.lookAt(-2000, 0, 0);
+});
+
+document.getElementById('mode-walk').addEventListener('click', () => {
+HUB.mode = 'walk';
+orbitControls.enabled = true;
+camera.position.y = 1.7;
+});
+
+document.getElementById('mode-fly').addEventListener('click', () => {
+HUB.mode = 'fly';
+orbitControls.enabled = false;
+});
+
+document.getElementById('next-ship').addEventListener('click', () => {
+// Find next departing ship and skip time
+HUB.ships.forEach(ship => {
+if (ship.userData.state === 'docked') {
+ship.userData.state = 'departing';
+ship.userData.pathProgress = 0;
+AudioSys.playShipHorn('large');
+}
+});
+});
+
+// Departure Board
+function updateDepartureBoard() {
+const list = document.getElementById('departure-list');
+list.innerHTML = '';
+// Ships
+HUB.ships.forEach(ship => {
+if (ship.userData.state === 'docked') {
+const row = document.createElement('div');
+row.className = 'departure-row';
+const time = Math.floor((HUB.time + Math.random() * 120) % 1440);
+const hours = Math.floor(time/60).toString().padStart(2,'0');
+const mins = (time%60).toString().padStart(2,'0');
+row.innerHTML = `<span class="time">${hours}:${mins}</span><span class="destination">${ship.userData.name}</span><span class="platform">B${ship.userData.berth}</span>`;
+row.onclick = () => {
+camera.position.set(ship.position.x + 100, 100, ship.position.z + 100);
+camera.lookAt(ship.position);
+};
+list.appendChild(row);
+}
+});
+}
+
+// Stats
+function updateStats() {
+const info = renderer.info;
+HUB.stats.drawCalls = info.render.calls;
+HUB.stats.triangles = info.render.triangles;
+document.getElementById('stats').textContent = 
+`FPS: ${Math.round(1000/16)} | Draws: ${HUB.stats.drawCalls} | Tris: ${HUB.stats.triangles} | Ships: ${HUB.stats.cruiseShips + HUB.stats.containerShips} | Buildings: ${HUB.stats.buildings}`;
+}
+
+// Initialize
+generateWorld();
+document.getElementById('loading').style.display = 'none';
+
+// Audio start
+document.getElementById('audio-start').style.display = 'block';
+document.getElementById('audio-start').addEventListener('click', function() {
+AudioSys.init();
+this.style.display = 'none';
+});
+
+// Animation Loop
+const clock = new THREE.Clock();
+let lastTime = 0;
+
+function animate() {
+requestAnimationFrame(animate);
+const delta = clock.getDelta();
+const elapsed = clock.getElapsedTime();
+
+updateSimulation(delta);
+updateTimeOfDay();
+updateCamera(delta);
+
+// Update water
+water.material.uniforms['time'].value = elapsed;
+
+// Animate cranes
+scene.traverse(obj => {
+if (obj.userData.type === 'crane') {
+obj.children[1].rotation.y = Math.sin(elapsed * 0.5 + obj.userData.id) * 0.5;
+}
+});
+
+if (Math.floor(elapsed) !== lastTime) {
+updateDepartureBoard();
+updateStats();
+lastTime = Math.floor(elapsed);
+}
+
+composer.render();
+}
+
+// Resize
+window.addEventListener('resize', () => {
+camera.aspect = window.innerWidth / window.innerHeight;
+camera.updateProjectionMatrix();
+renderer.setSize(window.innerWidth, window.innerHeight);
+composer.setSize(window.innerWidth, window.innerHeight);
+});
+
+animate();
+
+// Expose stats
+window.HUB_STATS = HUB.stats;
+</script>
+</body>
+</html>
