@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <script type="importmap">
+      {"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+    </script>
+    <style>
+      body, html { margin: 0; padding: 0; overflow: hidden; }
+      canvas { display: block; }
+      #stats { position: absolute; top: 10px; left: 10px; color: white; background: rgba(0,0,0,0.5); padding: 5px; }
+    </style>
+  </head>
+  <body>
+    <script type="module">
+      // 1. Check WebGL2 support
+      const { WEBGL2RenderingContext } = THREE;
+      const createRenderer = () => {
+        const canvas = document.createElement('canvas');
+        const gl = canvas.getContext('webgl2');
+        if (!gl) {
+          alert('WebGL2 not supported. CPU simulation only.');
+          return null;
+        }
+        return new THREE.WebGLRenderer({ canvas: canvas, antialias: true });
+      };
+
+      // 2. Initialize renderer, scene, camera
+      const renderer = createRenderer();
+      if (!renderer) return;
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.setPixelRatio(window.devicePixelRatio);
+      renderer.autoClear = false;
+      const scene = new THREE.Scene();
+      const camera = new THREE.PerspectiveCamera(45, window.innerWidth/window.innerHeight, 1, 1000);
+      camera.position.z = 5;
+
+      // 5. Create tank geometry with glass-like shader
+      const torusGeometry = new THREE.TorusGeometry({ radius: 3, tube: 0.5, radialDivision: 12, tubularSegments: 16 });
+      const floorSphereGeometry = new THREE.SphereGeometry(0.5, 16, 16);
+      const tankShader = {
+        vertexShader: `void main() { vec4 worldPos = vec4((gl_Position.z - 3.0), (gl_Position.x + gl_Position.z)/2.0, gl_Position.z, 1.0); gl_Position = projectionMatrix * modelMatrix * vec4(worldPos.xy, 0.0, 1.0); vUv = worldPos.z; }`,
+        fragmentShader: `void main(){ float t = vUv; float fade = 0.1; vec3 color = mix(vec3(0.2,0.3,0.5), vec3(0.1,0.2,0.3), fade); gl_FragColor = vec4(color, fade); }`
+      };
+      const torusMesh = new THREE.Mesh(torusGeometry, new THREE.ShaderMaterial(tankShader));
+      const floorMesh = new THREE.Mesh(floorSphereGeometry, new THREE.MeshStandardMaterial({ color: 0.5 }));
+      scene.add(torusMesh);
+      scene.add(floorMesh);
+      camera.position.x = -0.5;
+      camera.position.y = 0.5;
+      camera.position.z = 0;
+      camera.lookAt(camera.position);
+
+      // 8. Fluid simulation using Three.js Water addon
+      import { Water } from '../addons/jsm/Water.js';
+
+      let fluid, outputVolume;
+      let gravityHeight = 8;
+      fluid = new Water({
+        magnet: new THREE.Vector3(),
+        displacementFactor: 1,
+        floor: new THREE.CubeTexture(
+          new THREE.Texture(), new THREE.Texture(), new THREE.Texture(), new THREE.Texture(), new THREE.Texture()
+        ),
+        gravityDirection: new THREE.Vector3(),
+        gravityHeight: gravityHeight,
+        fluidity: 1,
+        maxSpeed: 4,
+        voxelSize: 0.5,
+        resolution: 2048
+      });
+      outputVolume = new THREE.DataTexture();
+
+      // 9. Scenario picker UI
+      const scenarioSelector = document.createElement('select');
+      scenarioSelector.innerHTML = 'Select Scenario: DAM BREAK (default)';
+      scenarioSelector.addEventListener('change', e => {
+        resetSimulation(e.target.value);
+      });
+      scene.add(new THREE.CSS3DObject({ el: scenarioSelector, position: { align: 'CENTER', zIndex: 10 } }));
+
+      // 10. UI controls
+      const controlContainer = document.createElement('div');
+      controlContainer.setAttribute('style', 'position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); background: rgba(255,255,255,0.8); padding: 10px; font-size: 14px;');
+      const box = new THREE.CSS3DObject(controlContainer);
+      scene.add(box);
+
+      controlContainer.innerHTML = `
+        Viscosity: 
+        <input id="viscosity" type="range" min="0.05" max="5" step="0.05" value="0.5" data-field="viscosity"/>
+        Particle Count:
+        <input id="particleCount" type="range" min="20000" max="500000" step="20000" value="20000" data-field="particleCount"/>
+        Gravity Height:
+        <input id="gravityStrength" type="range" min="0" max="10" step="0.1" value="5" data-field="gravityStrength"/>
+        Time Step:
+        <input id="timeStep" type="range" min="0.001" max="0.1" step="0.001" value="0.001" data-field="timeStep"/>
+        <button data-action="reset">RESET</button>
+        <button data-action="pause">PAUSE</button>
+        <button data-action="step">STEP</button>
+        <button data-action="singleStep">SINGLE STEP</button>
+      `;
+
+      ['viscosity', 'particleCount', 'gravityStrength', 'timeStep', 'reset', 'pause', 'step', 'singleStep'].forEach(id => {
+        const el = controlContainer.getElementById(id);
+        if (el) {
+          const field = el.getAttribute('data-field');
+          el.addEventListener('input', e => {
+            const value = parseFloat(e.target.value);
+            switch (field) {
+              case 'viscosity':
+                fluid.viscosity = value;
+                break;
+              case 'particleCount':
+                fluid = new fluid.particleHandlerPBR(value);
+                break;
+              case 'gravityStrength':
+                gravityHeight = value;
+                fluid.gravityHeight = gravityHeight;
+                break;
+              case 'timeStep':
+                fluid.dt = value;
+                break;
+            }
+          });
+        }
+      });
+
+      ['reset', 'pause', 'step', 'singleStep'].forEach(action => {
+        const btn = controlContainer.querySelector(`#${action}`);
+        if (btn) {
+          btn.addEventListener(action, () => {
+            if (action === 'reset') { resetSimulation(); }
+            else if (action === 'pause') { fluid.postUpdate(); }
+            else if (action === 'step') { fluid.postUpdate(); }
+            else if (action === 'singleStep') { fluid.singleStep(); }
+          });
+        }
+      });
+
+      // 11. Stirring interaction
+      let lastMousePos = null;
+      renderer.domElement.addEventListener('mousedown', (e) => {
+        lastMousePos = new THREE.Vector2((e.clientX - window.innerWidth/2)/window.innerWidth, (e.clientY - window.innerHeight/2)/window.innerHeight);
+      });
+      renderer.domElement.addEventListener('mousemove', e => {
+        if (!lastMousePos) return;
+        const dir = new THREE.Vector3().subVectors(lastMousePos, new THREE.Vector2((e.clientX - window.innerWidth/2)/window.innerWidth, (e.clientY - window.innerHeight/2)/window.innerHeight));
+        dir.normalize();
+
+        if (fluid) {
+          fluid.particles.forEach(p => {
+            p.vx += dir.x * 0.01 * fluid.defaultForceScale;
+            p.vy += dir.y * 0.01 * fluid.defaultForceScale;
+          });
+        }
+        outputVolume.setFloat32F(value=[0,1,1], layer=0,GPU.RENDER_TARGET_OES);
+        outputVolume.writeToArray();
+        lastMousePos = new THREE.Vector2((e.clientX - window.innerWidth/2)/window.innerWidth, (e.clientY - window.innerHeight/2)/window.innerHeight);
+        lastMousePos.isFinite ? updateSimulation() : null;
+      });
+
+      renderer.domElement.addEventListener('mouseup', () => { lastMousePos = null; });
+
+      // 12. Drop object interaction
+      let drip = false;
+      document.addEventListener('keydown', e => { if (e.key === ' ') { drip = true; } });
+      document.addEventListener('keyup', e => { if (e.key === ' ') { drip = false; } });
+      if (fluid) {
+        const dropSphere = new THREE.Object3D();
+        dropSphere.scale.set(0.2, 0.2, 0.2);
+        dropSphere.rotation.x -= 0.3;
+        dropSphere.rotation.y = Math.PI;
+        dropSphere.rotation.z = 0;
+        dropSphere.position.y = -0.25;
+        dropSphere.geometry.addTo(scene);
+        drip = true;
+      }
+
+      // 13. Update volume and render
+      const renderFrame = () => {
+        if (fluid) {
+          fluid.reset();
+        }
+        renderer.render(scene, camera);
+        fluid.postUpdate();
+        requestAnimationFrame(renderFrame);
+      };
+      renderFrame();
+
+      // 14. Window resize
+      window.addEventListener('resize', () => { renderer.setSize(window.innerWidth, window.innerHeight); });
+    </script>
+  </body>
+</html>

@@ -1,0 +1,1402 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>ASCII Animation Benchmark</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Inconsolata&display=swap');
+  html, body {
+    margin: 0; padding: 0; height: 100%; width: 100%; background:#000;
+    font-family: 'Inconsolata', monospace;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  #container {
+    flex: 1 1 auto;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    background: #000;
+    color: #eee;
+    user-select: none;
+    position: relative;
+    font-size: 12px;
+    line-height: 12px;
+  }
+  #ascii {
+    white-space: pre;
+    letter-spacing: 0.12em;
+    text-shadow:
+      0 0 6px rgba(0,0,0,0.9);
+  }
+  #controls {
+    position: relative;
+    background: #111;
+    color: #ddd;
+    font-size: 14px;
+    padding: 6px 10px;
+    display: flex;
+    align-items: center;
+    height: 36px;
+    user-select: none;
+  }
+  #filmSelector {
+    margin-right: 10px;
+    padding: 3px 6px;
+    font-size: 14px;
+  }
+  button {
+    background: #222;
+    border: 1px solid #555;
+    color: #ddd;
+    padding: 4px 10px;
+    margin-left: 5px;
+    cursor: pointer;
+    font-family: 'Inconsolata', monospace;
+    font-size: 14px;
+    border-radius: 3px;
+    transition: background-color 0.2s ease;
+  }
+  button:hover, button:focus {
+    background: #555;
+    outline: none;
+  }
+  #timecode {
+    margin-left: auto;
+    font-variant-numeric: tabular-nums;
+    color: #bbb;
+    font-weight: 600;
+    font-family: 'Inconsolata', monospace;
+  }
+  ::selection {
+    background: #444;
+  }
+</style>
+</head>
+<body>
+  <div id="container">
+    <pre id="ascii" aria-label="ASCII animation output" role="img"></pre>
+  </div>
+  <div id="controls" aria-label="Animation controls">
+    <label for="filmSelector" style="user-select:none;">Animation:</label>
+    <select id="filmSelector" aria-controls="ascii" aria-live="polite">
+      <option value="0">Christmas Tree</option>
+      <option value="1">Rollercoaster</option>
+      <option value="2">Golden Hour View</option>
+    </select>
+    <button id="playPauseBtn" aria-pressed="true" aria-label="Pause animation">Pause</button>
+    <div id="timecode" aria-live="polite">00:00.0</div>
+  </div>
+
+<script>
+(() => {
+  'use strict';
+
+  // Shared constants and utilities
+  const WIDTH = 80;
+  const HEIGHT = 24;
+  const FRAME_RATE = 30; // fps
+  const FULL_DURATION = 18; // total duration for all three animations (seconds)
+  const SINGLE_DURATION = FULL_DURATION / 3; // 6 seconds each
+  const BG_BLACK = "\x1b[40m"; // Not used but reference
+  // We'll use CSS colors for color and chroma
+
+  // Clamp
+  const clamp = (v,mn,mx) => v < mn ? mn : v > mx ? mx : v;
+
+  // Pad left:
+  function padLeft(str, n, ch=' ') {
+    str = String(str);
+    while (str.length < n) str = ch+str;
+    return str;
+  }
+
+  // Format time to mm:ss.d
+  function formatTime(t) {
+    if (t < 0) t = 0;
+    let mm = Math.floor(t/60);
+    let ss = Math.floor(t%60);
+    let d = Math.floor((t*10)%10);
+    return padLeft(mm,2,'0')+':'+padLeft(ss,2,'0')+'.'+d;
+  }
+
+  // Linear interpolate
+  function lerp(a,b,t) { return a + (b - a)*t; }
+
+  // Repeat character n times
+  function repeat(char,n){
+    let res = '';
+    for(let i=0; i<n; i++) res+= char;
+    return res;
+  }
+
+  // Create empty canvas - 2D array
+  function createCanvas(w,h, ch=' ') {
+    const a = [];
+    for(let y=0; y<h; y++){
+      const row = [];
+      for(let x=0; x<w; x++) row.push(ch);
+      a.push(row);
+    }
+    return a;
+  }
+  // Flatten canvas to string
+  function canvasToString(ca) {
+    return ca.map(row => row.join('')).join('\n');
+  }
+  // Put string text on canvas at pos (x,y),
+  // no clipping, just minimum of bounds
+  function drawText(ca, x, y, text) {
+    if (y < 0 || y >= ca.length) return;
+    let row = ca[y];
+    let w = row.length;
+    for (let i=0; i < text.length; i++) {
+      let px = x + i;
+      if (px < 0) continue;
+      if (px >= w) break;
+      row[px] = text[i];
+    }
+  }
+
+  // ---------------------------
+  // The main animation functions
+  // ---------------------------
+
+  /*
+    Each animation returns an object:
+    {
+      width, height,
+      render(t): returns array of {ch,color, bgColor} or just string with embedded ANSI (here we do pure ascii + CSS color),
+      or just returns the string with color-coded spans,
+      or: provide a render(t) => string (with some coloring styling embed)
+    }
+  */
+
+  // We'll output color by wrapping spans around colored characters.
+  // The main output <pre id="ascii"> will be filled with innerHTML for color.
+  // Each frame render returns the html string - with lines separated by \n.
+
+  // General helper: colorize every char
+  function spanChar(ch, fg, bg) {
+    let style = '';
+    if(fg) style += `color:${fg};`;
+    if(bg) style += `background-color:${bg};`;
+    if(style) return `<span style="${style}">${ch}</span>`;
+    else return ch;
+  }
+
+  // -----------------------------------------------------------------------------------
+  // 1. CHRISTMAS TREE ANIMATION
+  // - A growing decorated Christmas tree in a snowy night.
+  // - Twinkling lights on branches.
+  // - Snowflakes slowly fall in background.
+  // - Star on top gently pulses.
+  // - Color palette: green, red, yellow, white on dark blue background.
+  // -----------------------------------------------------------------------------------
+
+  function christmasAnimation() {
+    const W = WIDTH;
+    const H = HEIGHT;
+
+    // We'll have a centered tree about 31 chars wide tapering up from bottom ~20 lines tall.
+    // Floor at bottom line
+    // Snow falls randomly
+
+    // Precompute the tree shape by levels
+    // Use standard Christmas tree shape:
+    // Center at cx = W/2
+
+    const cx = Math.floor(W/2);
+    const maxHeight = Math.floor(H * 0.85); // tree height ~ 20 lines
+
+    // Lights positions relative to tree pattern
+    // We'll define tree branches as lines with width increasing from top to bottom
+
+    // The _time_ parameter t will be from 0 to SINGLE_DURATION (6 seconds)
+
+    // We want the tree to grow from 0 size to full size in first 4 seconds,
+    // Then steady with twinkling lights, snow falling all along.
+
+    // Star pulses continuously
+
+    // Characters:
+    // Tree leaves: '^'
+    // Branch width expands from 1 top to max 31 bottom
+    // Decorations: 'o' for light bulb, stars '*'
+    // Star on top: a bright yellow star: ★ (no unicode, so use '*')
+
+    // Snow: '.' falling from above slowly
+
+    // Layout:
+    // Y=0 at top, Y=H-1 at bottom
+
+    // We'll simulate snow: snowflakes fall with different x positions,
+    // each with a vertical position depending on time.
+
+    // Let's say we keep ~60 snowflakes: each with x random [0,W),
+    // y position = (initial_offset - speed * t * 10) mod H, speed varies a tiny bit.
+
+    // Lights placed randomly on branches at fixed positions, twinkle with color pulsation.
+
+    // Growth factor from 0 to 1 = clamp(t/4,0,1)
+    // Branch half-width at each level: from 0 at top to max radius=15 at bottom
+
+    // Colours for lights cycling hue in red/yellow, star pulses bright yellow.
+
+    // Background: dark blue (#001028)
+    // On #001028 background, green foliage (#0A6D0A), red lights (#CD312B), yellow lights (#F6E056),
+    // star bright yellow (#FFF460)
+    // Snow drops white (#CCCCFF)
+
+    // We'll define the final output as HTML string with colored spans.
+
+    // Snowflakes pre-randomized positions and speeds
+    const SNOWFLAKES_NUM = 70;
+    const snowflakes = [];
+    for(let i=0; i<SNOWFLAKES_NUM; i++) {
+      snowflakes.push({
+        x: Math.floor(Math.random()*W),
+        y0: Math.random()*H,
+        speed: 0.4 + Math.random()*0.4,
+        phase: Math.random()*2*Math.PI,
+      });
+    }
+
+    // Lights placement: place ~120 lights on branches at random coordinates inside the tree's triangle area.
+    // Will create array of {x,y,type} where type is 'red' or 'yellow'
+    // We'll generate on init some fixed random lights positions relative to tree shape.
+
+    const LIGHTS_NUM = 130;
+    const lights = [];
+
+    for(let i=0; i<LIGHTS_NUM; i++) {
+      // choose y somewhere in tree height: 1 to maxHeight-1
+      // depending on y, branch half width = radius = floor((y/maxHeight)*15)
+      // then x chosen randomly in [cx - radius, cx + radius] inside main tree shape
+      // The tree shape is triangle so interior x range depends on y
+
+      // For nice tight shape, we'll use exact branch halfwidth per y:
+      // halfwidth = Math.floor((y/maxHeight)**0.88 * 15)
+      // slightly curved for realistic shape.
+
+      const y = Math.floor(Math.random()*(maxHeight-1)) +1;
+      let r = Math.floor(Math.pow(y/maxHeight,0.88)*15);
+      let x = cx + Math.floor((Math.random()*2 - 1) * r);
+
+      // Choose type randomly: 60% red, 40% yellow
+      const type = Math.random() < 0.6 ? "red" : "yellow";
+
+      lights.push({x,y,type});
+    }
+
+    // Star pulses at top (0, cx)
+    // Use '*' in bright yellow
+
+    // branches use '^' in green, empty space is dark blue-background space.
+
+    // We'll compose line by line:
+    // line 0: star and top empty space
+    // line y: branch line with leaves, decorations and empty space.
+
+
+    // Rendering function:
+    // input t seconds from 0 to SINGLE_DURATION
+
+    function render(t) {
+      const growth = clamp(t/4,0,1);
+      // Clear background array storing characters and colors
+      // We'll store array lines of html string (with colored spans)
+
+      // Prepare canvas with spaces first, line height H, width W
+      // We do line by line html construction.
+
+      const lines = [];
+
+      // Helper function for colored characters:
+      // Use minimal span coloring for foreground
+      // Green leaves: #0A6D0A
+      // Red lights: #CD312B
+      // Yellow lights: #F6E056
+      // Snow: #CCCCFF
+      // Star: #FFF460
+      // Background: #001028
+
+      // For lights twinkling:
+      // Light intensity vary by sin wave + random phase
+      // color pulse in brightness in 0.7 to 1.0 range
+
+      function lightColor(type, phase) {
+        const baseRed = [205, 49 ,43]; // #CD312B
+        const baseYel = [246, 224, 86]; // #F6E056
+        const intensity = 0.7 + 0.3 * Math.sin((t*8) + phase);
+        function cmp(c) {
+          return clamp(Math.round(c*intensity),0,255);
+        }
+        if(type === 'red') {
+          return `rgb(${cmp(baseRed[0])},${cmp(baseRed[1])},${cmp(baseRed[2])})`;
+        } else if(type === 'yellow') {
+          return `rgb(${cmp(baseYel[0])},${cmp(baseYel[1])},${cmp(baseYel[2])})`;
+        }
+        return "#fff";
+      }
+
+      // Pulsing star color intensity [0.6..1.0] amplitude on yellow
+      function starColor() {
+        const base = [255,244,96];
+        const intensity = 0.8 + 0.2 * Math.sin(t*12);
+        const c = base.map(c => clamp(Math.round(c*intensity),0,255));
+        return `rgb(${c[0]},${c[1]},${c[2]})`;
+      }
+      // Green leaf color, constant dark green #0A6D0A = rgb(10,109,10)
+      const leafCol = 'rgb(10,109,10)';
+      // Background dark blue #001028 - set as container background so space chars don't need coloring
+
+      // Snowflake color, white-ish blue
+      const snowCol = 'rgb(204,204,255)';
+      const snowChar = '.';
+
+      // Compose each line
+      for(let y=0; y<H; y++) {
+        let lineArr = [];
+        for(let x=0; x<W; x++) {
+          // determine character at x,y
+
+          // 1. Snowflakes have priority and are drawn on top
+          // compute snowflakes for this position (x,y) with t for vertical position
+          // We'll collect all snowflakes that fall on (x,y) +/- a little fuzzy.
+
+          // Snowflakes position:
+          // actual ypos = (y0 - speed * t * 10 + H) % H
+          // We'll display a snowflake char if snapped ypos == y and xpos = x
+
+          let snowHere = false;
+          for(let sf of snowflakes) {
+            let ypos = (sf.y0 - sf.speed * t * 10 + H*3) % H;
+            if(Math.round(ypos) === y && Math.round(sf.x) === x) {
+              snowHere = true;
+              break;
+            }
+          }
+          if(snowHere) {
+            lineArr.push(`<span style="color:${snowCol}">${snowChar}</span>`);
+            continue;
+          }
+
+          // 2. Tree branches and decorations
+
+          // Tree at line y:
+          // Determine branch half width based on growth and y:
+          // for top empty lines (before tree start) no tree.
+          if(y >= maxHeight) {
+            // ground line or lower, just dark spaces
+            lineArr.push(' ');
+            continue;
+          }
+
+          // branch halfwidth at y:
+          let r = Math.floor(Math.pow(y/maxHeight,0.88)*15 * growth);
+          let bx0 = cx - r;
+          let bx1 = cx + r;
+
+          if(x < bx0 || x > bx1) {
+            lineArr.push(' ');
+            continue;
+          }
+
+          // We are inside the tree area here
+
+          // For leaves we use '^'
+          // Decorations:
+          // if position matches light position, show decoration 'o'
+
+          // Searching if this position matches a light within 0.3 pixels tolerance (integer)
+
+          // Find light at (x,y)
+          let light = null;
+          for(let l of lights) {
+            if(l.x === x && l.y === y) {
+              light = l;
+              break;
+            }
+          }
+          if(light) {
+            let color = lightColor(light.type, light.x + light.y);
+            lineArr.push(`<span style="color:${color}">o</span>`);
+            continue;
+          }
+          // No light: leaf
+          lineArr.push(`<span style="color:${leafCol}">^</span>`);
+        }
+        lines.push(lineArr.join(''));
+      }
+
+      // Top star line: replace the very top center character with pulsing star
+      // If growth == 0 no star
+      if(growth > 0) {
+        const starLine = 0;
+        const starX = cx;
+        // Replace character with star
+        const starCol = starColor();
+        let arr = lines[starLine].split('');
+        arr.splice(starX*39 + starX, 1, `<span style="color:${starCol}">*</span>`); 
+        // This is incorrect because lines are html fragments with many spans => can't just splice.
+        // We must replace at that char index ignoring html tags.
+        // Simpler: recreate star line
+
+        // Star line all spaces except star at center
+        const lineChars = [];
+        for(let x=0; x<W; x++) {
+          if(x === starX) {
+            lineChars.push(`<span style="color:${starCol}">*</span>`);
+          } else {
+            lineChars.push(' ');
+          }
+        }
+        lines[starLine] = lineChars.join('');
+      }
+
+      // Join all lines with newline
+      return lines.join('\n');
+    }
+
+    return {
+      width: W,
+      height: H,
+      render,
+      bgColor: '#001028',
+    };
+  }
+
+  // -----------------------------------------------------------------------------------
+  // 2. ROLLERCOASTER ANIMATION
+  // - A side-view rollercoaster track with a small train of cars running through hills.
+  // - Animated carts lean on slopes.
+  // - Track supports move slightly.
+  // - Background with stylized moving clouds and sun.
+  // - Color palette: grays, white, orange, blue sky.
+  // -----------------------------------------------------------------------------------
+
+  function rollercoasterAnimation() {
+    const W = WIDTH;
+    const H = HEIGHT;
+
+    // Layout:
+    // Ground line ~ line H-4 (line 20 approx)
+    // Track: a wavy sin curve from left to right across the width.
+    // Train: 3 cars moving from left to right along the track loop.
+    // Cars lean according to slope angle of track.
+    // Supports vertically from ground to track.
+    // Sky background with clouds and sun moving.
+
+    // Colors:
+    // Track & supports: dark gray (#444444)
+    // Train cars: bright orange (#F08800)
+    // Windows/motion details in white and black
+    // Sky: bright blue (#87CEFA)
+    // Sun: pale yellow (#FFF3A8)
+    // Clouds: white (#FFFFFF) drifting slow
+
+    // Characters:
+    // Track: underscores '_' for rails, dashes '-' and slashes '\' '/' for slopes
+    // Supports: '|' vertical pipe
+    // Train cars: '[' and ']' bounding, 'O' wheels
+    // Clouds: 'o' and 'O' small
+    // Sun: 'O'
+
+    // Height scale for track:
+    // We'll define track height at x as
+    // baseY = H-5
+    // trackY(x) = baseY + floor( 4 * sin( (x*0.2) + phase ) )
+    // Train travel speed: distance per second
+
+    // Supports: vertical lines from ground line (H-1) up to trackY(x)
+
+    // Train: 3 connected rectangular cars, each 7 chars wide, 3 high
+    // Cars lean by showing the bounding brackets angled slightly if slope up or down.
+
+    // Clouds: 7 clouds drifting from right to left at different heights.
+
+    // Sun: static or slow movement near upper right
+
+    // Animation speed setup:
+    // Full loop travel time for train: 12 seconds (loops back at end)
+    // Clouds drift speed: slow
+    // Support sway: small side sway on vertical pipes rhythmic with time
+
+    // Rendering function t in [0, SINGLE_DURATION=6], but we will loop train twice in 6s to speed up
+
+    // Construct arrays of positions for clouds:
+
+    const CLOUDS = [
+      {x0: 20, y:3, size:4, speed:0.7},
+      {x0: 70, y:5, size:5, speed:0.5},
+      {x0: 50, y:4, size:3, speed:0.4},
+      {x0: 90, y:6, size:4, speed:0.6},
+      {x0: 5, y:2, size:3, speed:0.55}
+    ];
+
+    // Colors in CSS strings:
+    const skyCol = '#87CEFA';
+    const sunCol = '#FFF3A8';
+    const trackCol = '#444444';
+    const supportCol = '#666666';
+    const trainCol = '#F08800';
+    const windowCol = '#FFFFFF';
+    const wheelCol = '#222222';
+    const cloudCol = '#FFFFFF';
+
+    // Track & slope shapes (characters):
+    // slope up: '/'
+    // slope down: '\'
+    // flat: '_'
+
+    // For slope determination, discrete for adjacent track heights
+    // We precalc trackY array for all x
+
+    function render(t) {
+      // We'll create a simple char grid lines with embedded color spans
+
+      // Background: fill all with sky color space or dot ' ' with no color or skyCol
+
+      // Precompute track heights array for all X in [0,W+20] (extra padding for train overrun)
+      const baseY = H - 5;
+      const phase = 2 * Math.PI * ((t*2)/12); // train loop phase
+
+      // Let's make track a sin wave doubled frequency to look more fun
+      const freq = 0.25; // 1 wave every 4*PI chars (approx.)
+
+      const trackHeight = [];
+      for(let x = 0; x < W+25; x++) {
+        const y = baseY + Math.floor(4 * Math.sin(x*freq + phase));
+        trackHeight.push(clamp(y, baseY-4, baseY+4));
+      }
+
+      // Train position (looped on [0, trackLength)
+      const trackLength = W + 25;
+      const trainSpeed = trackLength/6; // chars per second, loop in 6 sec
+      const trainPos = (t*trainSpeed) % trackLength;
+
+      // Train cars array - spacing 8 chars apart
+      const trainCarsCount = 3;
+      const carSpacing = 8;
+      // Each car size: width=7, height=3
+      // Car shape:
+      // top line:  " /---\ "
+      // mid line:  "[|...|]"
+      // bottom:    " O   O "
+
+      // We'll reflect lean by picking slope between 3 positions on track:
+      // Slope = trackHeight[x+2] - trackHeight[x]
+      // Lean-angles:
+      // up slope ('/'): roll car forward
+      // down slope ('\'): roll car backward
+      // flat ('_'): normal
+
+      // We'll modify brackets accordingly:
+      // normal: [ and ]
+      // lean forward:  < and >
+      // lean backward: { and }
+
+      // Prepare canvas blank array
+      const canvas = createCanvas(W,H,' ');
+
+      // Draw sky background as no characters but container background color (#87CEFA)
+      // For contrast we'll place clouds and sun with color
+
+      // Draw sun in upper right corner (x ~ W-8, y=2)
+      // Sun: 'O' large circle, color pale yellow
+
+      // Draw sun: We approximate sun as:
+      // line y=1: "   O   "
+      // line y=2: "  OOO  "
+      // line y=3: "   O   "
+      // We'll put only 'O's around (xSun-3..xSun+3, y*)
+
+      const xSun = W-8;
+      const sunPattern = [
+        "   O   ",
+        "  OOO  ",
+        "   O   "
+      ];
+
+      for(let sy=0; sy<sunPattern.length; sy++) {
+        let y = 1 + sy;
+        if(y<0 || y >= H) continue;
+        let line = sunPattern[sy];
+        for(let sx=0; sx<line.length; sx++) {
+          let cx = xSun - 3 + sx;
+          if(cx < 0 || cx >= W) continue;
+          let ch = line[sx];
+          if(ch === 'O') {
+            canvas[y][cx] = `<span style="color:${sunCol}">O</span>`;
+          }
+        }
+      }
+
+      // Draw clouds at their positions drifting leftwards at speed
+      // cloud's x = (x0 - speed*t*10) mod (W+20) - 20 (to allow negative start)
+      function drawCloud(xc,yc,size) {
+        // Simple cloud shape:
+        // " ooOoo "
+        // place chars centered at (xc,yc)
+
+        const cloudShape = [
+          " ooOoo ",
+          "oO O  o"
+        ];
+
+        for(let dy=0; dy < cloudShape.length; dy++){
+          let y = yc + dy;
+          if(y<0 || y>=H) continue;
+          let line = cloudShape[dy];
+          for(let dx=0; dx<line.length; dx++){
+            let cx = Math.floor(xc - (line.length/2) + dx);
+            if(cx < 0 || cx >= W) continue;
+            let ch = line[dx];
+            if(ch !== ' ') {
+              canvas[y][cx] = `<span style="color:${cloudCol}">${ch}</span>`;
+            }
+          }
+        }
+      }
+
+      for(let cloud of CLOUDS) {
+        let cx = (cloud.x0 - cloud.speed*t*10) % (W+40);
+        if(cx < -20) cx += W+40;
+        drawCloud(cx, cloud.y, cloud.size);
+      }
+
+      // Draw track:
+
+      // Track characters:
+      // For x from 0 to W-1, guess slope to next char to decide character:
+      // slope positive => '/'
+      // slope negative => '\'
+      // slope zero => '_'
+
+      for(let x=0; x<W; x++) {
+        const y = trackHeight[x];
+        if(y < 0 || y >= H) continue;
+        let c = '_';
+        if(x+1 < trackHeight.length) {
+          const diff = trackHeight[x+1] - y;
+          if(diff > 0) c = '/';
+          else if(diff < 0) c = '\\';
+          else c = '_';
+        }
+        canvas[y][x] = `<span style="color:${trackCol}">${c}</span>`;
+
+        // Draw supports: vertical '|', from trackY to ground Y=H-1,
+        // sway: small horizontal offset with sin wave on phase + x
+
+        const base_x = x;
+        const sway = Math.floor(Math.sin(t*15 + x*0.5)*0.8); // sway in columns -1,0,1
+
+        for(let sy=trackHeight[x]+1; sy < H; sy++) {
+          let nx = base_x + sway;
+          if(nx < 0 || nx >= W) continue;
+          // Draw support if canvas[sy][nx] is space
+          if(canvas[sy][nx] === ' ') {
+            canvas[sy][nx] = `<span style="color:${supportCol}">|</span>`;
+          }
+        }
+      }
+
+      // Draw train cars
+      // For each car i, position = (trainPos + i*carSpacing) mod trackLength
+
+      // Car drawing function at float xPos with lean angle defined by slope (up/down/flat)
+      // Draw 7x3 chars starting from left xPos (floor)
+      // vertically at trackHeight[xPos]
+
+      // Because trackHeight covers [0..trackLength], and trainPos floats,
+      // we'll floor xPos and interpolate Y for smooth vertical alignment
+
+      function drawCar(xf) {
+        const xInt = Math.floor(xf);
+        if(xInt < -10 || xInt > W + 7) return; // skip invisible cars
+
+        // clamp for index range in trackHeight
+        const idx0 = Math.min(trackHeight.length-1, Math.max(0, xInt));
+        const idx2 = Math.min(trackHeight.length-1, Math.max(0, xInt+2));
+
+        const y0 = trackHeight[idx0];
+        const y2 = trackHeight[idx2];
+
+        const slope = y2 - y0;
+        // Decide leaning brackets:
+        // slope > 0 --> leaning forward --> brackets "<" and ">"
+        // slope < 0 --> leaning backward --> brackets "{" and "}"
+        // slope == 0 --> normal "[" and "]"
+
+        let leftBracket = '[';
+        let rightBracket = ']';
+
+        if(slope > 0) {
+          leftBracket = '<';
+          rightBracket = '>';
+        } else if(slope < 0) {
+          leftBracket = '{';
+          rightBracket = '}';
+        }
+
+        // car top line y = y0 -2
+        // mid line y = y0 -1
+        // bottom line y = y0
+
+        for(let dy=0; dy<3; dy++) {
+          const y = y0 - 2 + dy;
+          if(y < 0 || y >= H) continue;
+
+          // We'll build the 7 chars for each line, then place at (xInt,y)
+          // car ascii shape:
+
+          // line0: " /---\ "
+          // line1: "[|...|]"
+          // line2: " O   O "
+
+          let lineStr = '';
+          if(dy === 0) {
+            lineStr = ' /---\\ ';
+          } else if(dy === 1) {
+            lineStr = leftBracket + '|' + '...' + '|' + rightBracket;
+            // makes "[|...|]"
+          } else if(dy === 2) {
+            lineStr = ' O   O ';
+          }
+
+          // Color:
+          // brackets and rails - orange
+          // dots - window white
+          // wheels - black
+
+          // Build colored line html string
+
+          let coloredLine = '';
+          for(let i=0; i<lineStr.length; i++) {
+            const ch = lineStr[i];
+            let fg = null;
+            if(ch === leftBracket || ch === rightBracket || ch === '-' || ch === '/' || ch === '\\' || ch === '|') {
+              fg = trainCol;
+            }
+            else if(ch === '.') {
+              fg = windowCol;
+            }
+            else if(ch === 'O') {
+              fg = wheelCol;
+            }
+            else if(ch === ' '){
+              // space no color
+              coloredLine += ' ';
+              continue;
+            } else {
+              fg = trainCol;
+            }
+            coloredLine += `<span style="color:${fg}">${ch}</span>`;
+          }
+
+          // Draw on canvas at xInt,y from 0..6
+          for(let i=0; i<7; i++) {
+            const cx = xInt + i;
+            if(cx < 0 || cx >= W) continue;
+            // Extract char-span at i but coloredLine is html string
+            // We can just place the entire string piece per line and shift x
+            // So instead we'll place char by char with color
+
+            // Instead, simpler: canvas[y] replace positions cx..cx+6 with coloredLine (need correct positions)
+            // But canvas[y][cx] is only one char span or space
+
+            // We'll place the entire line starting at xInt rather than char by char
+          }
+
+          // We must place the entire coloredLine string starting at xInt (chars) in line y
+          // Replace canvas[y] from xInt to xInt+6 with coloredLine
+
+          // First remove existing chars inside range on canvas row (replace with '' temporarily)
+          for(let i=0; i<7; i++) {
+            const cx = xInt + i;
+            if(cx >= 0 && cx < W) {
+              canvas[y][cx] = '';
+            }
+          }
+          // Place entire coloredLine string at xInt by inserting into blank positions
+
+          // We'll join canvas[y] to string, splice, and re-split for next lines
+          // But grid size fixed - better join canvas[y] to string at end
+          // Actually canvas[y][cx] are strings or empty string now, so:
+          // We'll insert coloredLine html string in canvas[y][xInt] and remove chars after.
+
+          // We'll insert coloredLine html string at canvas[y][xInt] and mark next 6 with dummy '' so they won't print.
+          // When flattening, map each canvas[y][cx] replacing multiple empty '' to nothing. Only print the first
+
+          // Set canvas[y][xInt] = coloredLine
+          // Clear canvas[y][xInt+1..xInt+6] = ''
+
+          canvas[y][xInt] = coloredLine;
+          for(let i=1; i<7; i++) {
+            if(xInt + i >=0 && xInt + i < W) {
+              canvas[y][xInt + i] = '';
+            }
+          }
+        }
+      }
+
+      // Draw all train cars
+      for(let i=0; i<trainCarsCount; i++) {
+        let pos = (trainPos + i*carSpacing) % (trackLength);
+        drawCar(pos);
+      }
+
+      // Finally flatten canvas lines to string with no overlap from emptied ''
+      const htmlLines = canvas.map(row => {
+        let out = '';
+        for(let c of row) {
+          if(c!== '') out += c;
+          else out += ' ';
+        }
+        return out;
+      });
+
+      return htmlLines.join('\n');
+    }
+
+    return {
+      width: W,
+      height: H,
+      render,
+      bgColor: skyCol,
+    };
+  }
+
+  // -----------------------------------------------------------------------------------
+  // 3. GOLDEN HOUR VIEW
+  // - A tranquil landscape of trees, a lake reflecting the golden sun, gentle breeze.
+  // - Trees softly sway.
+  // - Sun low on horizon with radiant glow.
+  // - Water shimmers with moving ripples.
+  // - Color palette: warm oranges, browns, yellow, dark green, water blue.
+  // -----------------------------------------------------------------------------------
+
+  function goldenHourAnimation() {
+    const W = WIDTH;
+    const H = HEIGHT;
+
+    // Layout:
+    // Horizon line at Y=H*0.6 ~ 14
+    // Sun low on right side near horizon (x ~ W*0.75, y ~ horizon-4)
+    // Trees on left and right sides near horizon
+    // Lake line just below horizon y> horizon
+    // Sun's reflection elongated on water
+    // Ripples on water horizontal waves with moving chars '≈', '~', '-'
+    // Trees sway gently side to side by shifting leaf chars every frame
+    // Background gradient orange to dark dark blue-black sky top
+
+    // Characters:
+    // Trees made of 'Y' for leaves and '|' for trunk
+    // Sun 'O' and radiating rays '*'
+    // Water ripples '~', '-', '≈' horizontally repeated
+    // Ground: '_' dark brown dashes
+
+    // Colors:
+    // Background gradient replaced by container background #2B1500 dark warm brown.
+    // Sky: gradient high top dark blue (#000020) to warm orange low (#FFAC33)
+    // Sun: bright yellow (#FFD93B)
+    // Trees: dark green (#0B3D00)
+    // Trunks: brown (#552B00)
+    // Water: blue (#1C3B5C) with pale golden reflection bits (#FFD95B)
+
+    // We do not do a real gradient in ascii but color lines with interpolated colors.
+
+    // The sun reflection moves with little wave movements.
+
+    // We'll build line by line with color-coded spans.
+
+    // To simplify, whole background is dark brown (#2B1500).
+    // We'll color sky lines with interpolated color.
+
+    // Sway animated with t for horizontal leaf sway left-right shift in parity lines
+
+    // Horizon line approx y=14, water below it from y=15..H-1
+
+    // Trees shape: simple 3 trees left & 3 trees right with sway.
+
+    // Sun rays pulsate with rotating '*'
+
+    // Water ripples wave horizontally with moving patterns cycling every ~2s
+
+
+    // Precompute color interpolation helper
+
+    function lerpColorRGB(c0,c1,t){
+      return c0.map((v,i) => Math.round(v + (c1[i]-v)*t));
+    }
+    function rgbToCss(c) {
+      return `rgb(${c[0]},${c[1]},${c[2]})`;
+    }
+
+    const skyTop = [0,0,32];       // dark navy
+    const skyBottom = [255,172,51]; // warm orange
+
+    const sunCol = [255,217,59];
+    const sunGlowCol = [255,235,123];
+
+    const treeLeafCol = [11,61,0];
+    const treeTrunkCol = [85,43,0];
+
+    const waterCol = [28,59,92];
+    const waterHighlight = [255,217,91];
+
+    const groundCol = [43,21,0];
+
+    // Sun position:
+    const sunX = Math.floor(W * 0.75);
+    const sunY = Math.floor(H * 0.55);
+
+    // Horizon Y:
+    const horizon = Math.floor(H * 0.6);
+
+    // Trees positions arrays (x,y base)
+    const treesLeft = [
+      {x: 12, y: horizon-2},
+      {x: 20, y: horizon-1},
+      {x: 28, y: horizon-3},
+    ];
+    const treesRight = [
+      {x: W-20, y: horizon-2},
+      {x: W-13, y: horizon-1},
+      {x: W-7,  y: horizon-3}
+    ];
+
+    // Tree drawing function drawTree(ca, x, y, swayOffset)
+    // tree shape 5 lines tall:
+    // Line -4: "  Y  "
+    // Line -3: " YYY "
+    // Line -2: "Y Y Y"
+    // Line -1: "  |  "
+    // Line  0: "  |  "
+
+    // swayOffset moves leaf characters left or right by 1 char cyclically
+
+    // Water wave patterns:
+    // We'll cycle through ['~', '-', '≈'] in horizontal bands with phase offsets
+
+    const waterRipplePatterns = ['~','-','≈'];
+
+    // Sun rays: rotate 8 rays '*', each 45deg steps around sun, appearing as chars in 8 directions 
+    // Coordinates relative to sun:
+    // (-1,-1), (0,-1), (1,-1), (1,0), (1,1), (0,1), (-1,1), (-1,0)
+    // We'll highlight one ray at a time cycling with t
+
+    // Sun glow radius = 2 chars
+
+    function render(t) {
+      let ca = createCanvas(W,H,' ');
+
+      // 1. Draw sky lines with interpolated color
+
+      const skyLines = [];
+      for(let y=0; y<horizon; y++){
+        const tt = y / (horizon-1);
+        const c = lerpColorRGB(skyTop, skyBottom, tt);
+        skyLines.push(rgbToCss(c));
+      }
+
+      // 2. Fill top horizon lines space with ' ' colored with sky lines color
+
+      // We'll just draw space chars colored with the color so background behind remains visible (dark brown),
+      // But. We do it anyway for vivid effect.
+
+      // 3. Draw sun circle and glow
+
+      // Simplified sun layout:
+      // We draw the sun as a center 'O' with color sunCol,
+      // and glow around with '*' chars with sunGlowCol that fade opacity by distance.
+
+      // Draw sun center
+      if(sunY >= 0 && sunY < H  && sunX >= 0 && sunX < W) {
+        ca[sunY][sunX] = `<span style="color:${rgbToCss(sunCol)};font-weight:bold">O</span>`;
+      }
+
+      // Draw sun glow ring radius 1 and 2 with '*', opacity fade (simulate with color brightness)
+      const glowCoords = [
+        [-1,-1], [0,-1], [1,-1],
+        [-1,0], /*center*/ [1,0],
+        [-1,1], [0,1], [1,1],
+      ];
+
+      // Sun rays, highlight cycling
+
+      const rayIndex = Math.floor((t*5)) % 8;
+
+      // Draw glow ring and rays
+      for(let i=0; i<glowCoords.length; i++){
+        const dx = glowCoords[i][0];
+        const dy = glowCoords[i][1];
+        const x = sunX + dx;
+        const y = sunY + dy;
+        if(x<0 || x>=W || y<0 || y>=H) continue;
+
+        // glow color base
+        let baseColor = sunGlowCol;
+
+        // ray or glow?
+        if(i === rayIndex) {
+          // highlighted ray with sunCol bright '*'
+          ca[y][x] = `<span style="color:${rgbToCss(sunCol)}">*</span>`;
+        } else {
+          // glow with lighter star '*'
+          ca[y][x] = `<span style="color:${rgbToCss(baseColor)}">*</span>`;
+        }
+      }
+
+      // Additional dim glow ring radius 2:
+      const glowBigCoords = [];
+      for(let dx = -2; dx<=2; dx++){
+        for(let dy = -2; dy <=2; dy++) {
+          if(Math.abs(dx) === 2 || Math.abs(dy) === 2) glowBigCoords.push([dx,dy]);
+        }
+      }
+      for(let i=0; i<glowBigCoords.length; i++){
+        const dx = glowBigCoords[i][0];
+        const dy = glowBigCoords[i][1];
+        const x = sunX + dx;
+        const y = sunY + dy;
+        if(x<0 || x>=W || y<0 || y>=H) continue;
+        const c = lerpColorRGB(sunGlowCol, [255,255,255], 0.3);
+        ca[y][x] = `<span style="color:${rgbToCss(c)}">*</span>`;
+      }
+
+      // 4. Draw trees
+
+      // swayOffset cycles between -1 and 1 every 2 seconds with sine
+
+      const swayRaw = Math.sin(t*3);
+      const swayOffset = swayRaw > 0.5 ? 1 : swayRaw < -0.5 ? -1 : 0;
+
+      // Tree draw function
+
+      function drawTree(x,y,sway) {
+        // it draws at base (y), tree 5 lines tall to y-4
+
+        const treeShape = [
+          "  Y  ",
+          " YYY ",
+          "Y Y Y",
+          "  |  ",
+          "  |  "
+        ];
+
+        for(let dy=0; dy<treeShape.length; dy++) {
+          const line = treeShape[dy];
+          const yline = y - (treeShape.length - 1) + dy;
+          if(yline < 0 || yline >= H) continue;
+
+          let outChars = [];
+          for(let i=0; i < line.length; i++) {
+            let ch = line[i];
+            if(ch === ' ') outChars.push(' ');
+            else if(ch === 'Y') {
+              // leaves color dark green
+              outChars.push(`<span style="color:${rgbToCss(treeLeafCol)}">${ch}</span>`);
+            } else if(ch === '|') {
+              outChars.push(`<span style="color:${rgbToCss(treeTrunkCol)}">${ch}</span>`);
+            } else {
+              outChars.push(ch);
+            }
+          }
+          // Apply sway offset to leaves lines, only on lines 0,1,2:
+          if(dy <= 2 && sway !== 0){
+            // Shift leaves by sway (only content, keep spaces)
+            const lineStr = outChars.join('');
+            if(sway > 0) {
+              // shift right by inserting a space at front and dropping last char in leaves part
+              // find first non-space and last non-space index
+              // better: shift characters ignoring spaces just by array rotate after first space
+
+              let arr = outChars;
+              // Keep leading spaces intact, shift non-spaces right by one
+              // We build a result array
+              let res = [];
+              for(let i=0; i<arr.length; i++) res.push(' ');
+
+              // Find indices of leaves chars (non space)
+              let leafIndices = [];
+              for(let i=0; i<arr.length; i++) {
+                if(arr[i] !== ' ') leafIndices.push(i);
+              }
+              // Shift by +1 inside leafIndices range (if possible)
+              for(let i=leafIndices.length-1; i>=0; i--) {
+                const idx = leafIndices[i];
+                const tgt = idx+1 <= leafIndices[leafIndices.length-1] ? idx+1 : idx;
+                res[tgt] = arr[idx];
+              }
+              // Fill rest with spaces
+              outChars = res;
+            }
+            else if(sway < 0) {
+              // shift left by 1 inside leaves chars zone
+              let res = [];
+              for(let i=0; i<arr.length; i++) res.push(' ');
+              let leafIndices = [];
+              for(let i=0; i<arr.length; i++) {
+                if(arr[i] !== ' ') leafIndices.push(i);
+              }
+              for(let i=0; i<leafIndices.length; i++) {
+                const idx = leafIndices[i];
+                const tgt = idx-1 >= leafIndices[0] ? idx-1 : idx;
+                res[tgt] = arr[idx];
+              }
+              outChars = res;
+            }
+          }
+          // Write to canvas starting at x-2 (tree is 5 chars wide, center tree at x)
+          for(let i=0; i<outChars.length; i++){
+            const cx = x - 2 + i;
+            if(cx < 0 || cx >= W) continue;
+            ca[yline][cx] = outChars[i];
+          }
+        }
+      }
+
+      for(let tr of treesLeft){
+        drawTree(tr.x, tr.y, swayOffset);
+      }
+      for(let tr of treesRight){
+        drawTree(tr.x, tr.y, -swayOffset);
+      }
+
+      // 5. Draw ground line as underscores with brown color at y = horizon
+
+      const groundSpan = `<span style="color:${rgbToCss(groundCol)}">${'_'.repeat(W)}</span>`;
+      for(let x=0; x<W; x++) {
+        ca[horizon][x] = `<span style="color:${rgbToCss(groundCol)}">_</span>`;
+      }
+
+      // 6. Draw water from y = horizon+1 to bottom with ripple pattern cycling
+
+      // ripples horizontal pattern rotating every 2s
+
+      const ripplePhase = Math.floor(t*2) % waterRipplePatterns.length;
+
+      for(let y=horizon+1; y<H; y++) {
+        for(let x=0; x<W; x++) {
+          // decide ripple char cycling with x,y phase offset for wave effect
+          const charIndex = (x + y + ripplePhase) % waterRipplePatterns.length;
+          let ch = waterRipplePatterns[charIndex];
+          // Color highlight in vertical reflection area of sun
+
+          // Reflection horizontal range +/- 6 around sunX, vertical from sunY..H-1 linearly fades out
+
+          const reflXDist = Math.abs(x - sunX);
+          const reflYDist = y - sunY;
+
+          if(reflXDist <= 6 && reflYDist >= 1 && y >= horizon+1){
+            // brightness scaled by (6 - reflXDist)/6 * (1 - reflYDist/(H - sunY)) approx
+            const bx = (6 - reflXDist) / 6;
+            const by = (1 - (reflYDist / (H - sunY)));
+            let brightness = clamp(bx*by,0,1);
+
+            // Interpolate color water to highlight color by brightness
+            const c = lerpColorRGB(waterCol, waterHighlight, brightness);
+            ca[y][x] = `<span style="color:${rgbToCss(c)}">${ch}</span>`;
+          } else {
+            ca[y][x] = `<span style="color:${rgbToCss(waterCol)}">${ch}</span>`;
+          }
+        }
+      }
+
+      // 7. Fill sky lines with spaces colored (subtle)
+
+      for(let y=0; y<horizon; y++) {
+        const skycolor = skyLines[y];
+        for(let x=0; x<W; x++) {
+          if(ca[y][x] === ' ') {
+            ca[y][x] = `<span style="color:${skycolor}"> </span>`;
+          }
+        }
+      }
+
+      // 8. For ground line horizon, fill any untouched spaces with ground color
+
+      for(let x=0; x<W; x++) {
+        if(ca[horizon][x] === ' ') {
+          ca[horizon][x] = `<span style="color:${rgbToCss(groundCol)}">_</span>`;
+        }
+      }
+      // 9. Any remaining spaces below horizon fill with water color spaces
+
+      for(let y=horizon+1; y<H; y++) {
+        for(let x=0; x<W; x++) {
+          if(ca[y][x] === ' ') {
+            ca[y][x] = `<span style="color:${rgbToCss(waterCol)}"> </span>`;
+          }
+        }
+      }
+
+      // 10. Join to string
+      return ca.map(row => row.join('')).join('\n');
+    }
+
+    return {
+      width: W,
+      height: H,
+      render,
+      bgColor: '#2B1500',
+    };
+  }
+
+  // -------------------------------
+  // MAIN FILM MANAGEMENT
+  // -------------------------------
+
+  const films = [
+    christmasAnimation(),
+    rollercoasterAnimation(),
+    goldenHourAnimation(),
+  ];
+
+  const SINGLE_DURATION = FULL_DURATION / films.length;
+  const WIDTH_ = WIDTH;
+  const HEIGHT_ = HEIGHT;
+
+  // HTML elements
+  const $ascii = document.getElementById('ascii');
+  const $filmSelector = document.getElementById('filmSelector');
+  const $playPauseBtn = document.getElementById('playPauseBtn');
+  const $timecode = document.getElementById('timecode');
+  const $container = document.getElementById('container');
+
+  // State
+  let currentFilmIndex = 0;
+  let playing = true;
+  let startTime = 0;
+  let animationFrameId = null;
+  let pausedTime = 0;
+
+  // Logic for selecting film and displaying correct frames
+
+  // Set container font size to fit viewport for crisp monospace display 80x24 cells fixed
+  function fitFontSize() {
+    // Width and height of container
+    const w = window.innerWidth;
+    const h = window.innerHeight - 36; // subtract controls height
+    // Compute max font size to fit W chars by H lines approximately
+    // use font size in px, line height same as font size
+    // measure character width roughly 0.6 * font size for "Inconsolata"
+    // but monospace is 1:1 ratio for width + letter spacing 0.12em (ca 12%)
+
+    // We'll approximate each char ~ font-size * 0.72 in width (letter spacing included)
+
+    const fontSizeW = w / (WIDTH * 0.72);
+    const fontSizeH = h / HEIGHT;
+    let size = Math.floor(Math.min(fontSizeW, fontSizeH));
+    size = clamp(size, 8, 22);
+    $ascii.style.fontSize = size + 'px';
+    $ascii.style.lineHeight = size + 'px';
+  }
+
+  window.addEventListener('resize', fitFontSize);
+  fitFontSize();
+
+  // Draw function at global time (seconds)
+  function draw(tGlobal) {
+    // Duration cycle repeat
+    if(tGlobal > FULL_DURATION) tGlobal = tGlobal % FULL_DURATION;
+    if(tGlobal < 0) tGlobal = 0;
+
+    // Determine film by tGlobal
+    const filmIndex = Math.floor(tGlobal / SINGLE_DURATION);
+    const localT = tGlobal - filmIndex * SINGLE_DURATION;
+
+    if(filmIndex !== currentFilmIndex){
+      currentFilmIndex = filmIndex;
+      // Update bg color and clear
+      $container.style.backgroundColor = films[currentFilmIndex].bgColor || '#000000';
+    }
+
+    // Render frame
+    const htmlFrame = films[currentFilmIndex].render(localT);
+    $ascii.innerHTML = htmlFrame;
+
+    // Update timecode
+    $timecode.textContent = formatTime(tGlobal);
+  }
+
+  // Timer loop
+  let lastTimestamp = 0;
+  let elapsedSinceStart = 0;
+
+  function loop(timestamp) {
+    if(!lastTimestamp) lastTimestamp = timestamp;
+    const dt = (timestamp - lastTimestamp)/1000;
+    lastTimestamp = timestamp;
+    if(playing) {
+      elapsedSinceStart += dt;
+      draw(elapsedSinceStart);
+    }
+    animationFrameId = window.requestAnimationFrame(loop);
+  }
+
+  // Exposed API on window.FILM
+
+  window.FILM = {
+    duration: FULL_DURATION,
+    time: 0,
+    play() {
+      if(playing) return;
+      playing = true;
+      startTime = performance.now() - this.time*1000;
+      lastTimestamp = 0;
+      animationFrameId = window.requestAnimationFrame(loop);
+      $playPauseBtn.textContent = "Pause";
+      $playPauseBtn.setAttribute('aria-pressed', 'true');
+      $playPauseBtn.setAttribute('aria-label', 'Pause animation');
+    },
+    pause() {
+      if(!playing) return;
+      playing = false;
+      this.time = elapsedSinceStart;
+      $playPauseBtn.textContent = "Play";
+      $playPauseBtn.setAttribute('aria-pressed', 'false');
+      $playPauseBtn.setAttribute('aria-label', 'Play animation');
+    },
+    seek(seconds) {
+      seconds = clamp(seconds, 0, FULL_DURATION);
+      this.time = seconds;
+      elapsedSinceStart = seconds;
+      draw(seconds);
+      if(!playing) lastTimestamp = 0; // so loop will not auto increase
+    },
+  };
+
+  // Initial draw
+  window.FILM.seek(0);
+
+  // Start playing
+  window.FILM.play();
+
+  // Button event handlers
+  $playPauseBtn.addEventListener('click', () => {
+    if (playing) {
+      window.FILM.pause();
+    } else {
+      window.FILM.play();
+    }
+  });
+
+  $filmSelector.addEventListener('change', (e) => {
+    const idx = +e.target.value;
+    if(idx < 0 || idx >= films.length) return;
+    currentFilmIndex = idx;
+    // jump to start of selected film in global timeline
+    const t = SINGLE_DURATION * idx;
+    window.FILM.seek(t);
+  });
+
+
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,770 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Cyberpunk Night Drive</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body { width: 100%; height: 100%; overflow: hidden; background: #000; font-family: monospace; }
+#canvas-container { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
+canvas { display: block; max-width: 100%; max-height: 100%; }
+#ui {
+  position: absolute; bottom: 40px; left: 50%; transform: translateX(-50%);
+  background: rgba(0,0,0,0.7); backdrop-filter: blur(10px);
+  padding: 12px 24px; border-radius: 24px; border: 1px solid rgba(255,255,255,0.1);
+  display: flex; align-items: center; gap: 16px; opacity: 0; transition: opacity 0.3s;
+  pointer-events: none; color: #fff; font-size: 12px;
+}
+#ui.active { opacity: 1; pointer-events: all; }
+button { background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.2); color: #fff; padding: 6px 12px; border-radius: 4px; cursor: pointer; font-family: monospace; }
+button:hover { background: rgba(255,255,255,0.2); }
+input[type="range"] { -webkit-appearance: none; width: 200px; height: 4px; background: rgba(255,255,255,0.2); border-radius: 2px; outline: none; }
+input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; width: 12px; height: 12px; background: #fff; border-radius: 50%; cursor: pointer; }
+#time-display { min-width: 80px; text-align: center; }
+#sound-btn { font-size: 16px; }
+#replay-btn { display: none; }
+</style>
+</head>
+<body>
+<div id="canvas-container"><canvas id="gl"></canvas></div>
+<div id="ui">
+  <button id="play-btn">PAUSE</button>
+  <input type="range" id="timeline" min="0" max="30" step="0.033" value="0">
+  <span id="time-display">00:00</span>
+  <button id="sound-btn">🔇</button>
+  <button id="replay-btn">REPLAY</button>
+</div>
+
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+import { EffectComposer } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/RenderPass.js';
+import { ShaderPass } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/ShaderPass.js';
+import { UnrealBloomPass } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/UnrealBloomPass.js';
+
+// Seeded Random Generator
+class RNG {
+  constructor(seed = 12345) { this.seed = seed; }
+  float() { this.seed = (this.seed * 9301 + 49297) % 233280; return this.seed / 233280; }
+  range(min, max) { return min + this.float() * (max - min); }
+  int(min, max) { return Math.floor(this.range(min, max + 1)); }
+}
+
+// Simplex Noise (simplified)
+class Noise {
+  constructor(rng) {
+    this.p = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) this.p[i] = i;
+    for (let i = 255; i > 0; i--) {
+      const j = Math.floor(rng.float() * (i + 1));
+      [this.p[i], this.p[j]] = [this.p[j], this.p[i]];
+    }
+    this.perm = new Uint8Array(512);
+    for (let i = 0; i < 512; i++) this.perm[i] = this.p[i & 255];
+  }
+  fade(t) { return t * t * t * (t * (t * 6 - 15) + 10); }
+  lerp(t, a, b) { return a + t * (b - a); }
+  grad(hash, x, y, z) {
+    const h = hash & 15;
+    const u = h < 8 ? x : y;
+    const v = h < 4 ? y : h === 12 || h === 14 ? x : z;
+    return ((h & 1) === 0 ? u : -u) + ((h & 2) === 0 ? v : -v);
+  }
+  noise(x, y, z) {
+    const X = Math.floor(x) & 255;
+    const Y = Math.floor(y) & 255;
+    const Z = Math.floor(z) & 255;
+    x -= Math.floor(x);
+    y -= Math.floor(y);
+    z -= Math.floor(z);
+    const u = this.fade(x);
+    const v = this.fade(y);
+    const w = this.fade(z);
+    const A = this.perm[X] + Y, AA = this.perm[A] + Z, AB = this.perm[A + 1] + Z;
+    const B = this.perm[X + 1] + Y, BA = this.perm[B] + Z, BB = this.perm[B + 1] + Z;
+    return this.lerp(w, this.lerp(v, this.lerp(u, this.grad(this.perm[AA], x, y, z),
+      this.grad(this.perm[BA], x - 1, y, z)),
+      this.lerp(u, this.grad(this.perm[AB], x, y - 1, z),
+      this.grad(this.perm[BB], x - 1, y - 1, z))),
+      this.lerp(v, this.lerp(u, this.grad(this.perm[AA + 1], x, y, z - 1),
+      this.grad(this.perm[BA + 1], x - 1, y, z - 1)),
+      this.lerp(u, this.grad(this.perm[AB + 1], x, y - 1, z - 1),
+      this.grad(this.perm[BB + 1], x - 1, y - 1, z - 1))));
+  }
+}
+
+// Audio Synthesis
+class AudioSys {
+  constructor() {
+    this.ctx = null; this.muted = true; this.sources = [];
+  }
+  init() {
+    if (this.ctx) return;
+    this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+    this.master = this.ctx.createGain(); this.master.gain.value = 0.4;
+    this.master.connect(this.ctx.destination);
+    this.setupRain(); this.setupThunder(); this.setupMusic();
+  }
+  setupRain() {
+    const bufferSize = 2 * this.ctx.sampleRate;
+    const buffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
+    const output = buffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) output[i] = Math.random() * 2 - 1;
+    this.rainNode = this.ctx.createBufferSource();
+    this.rainNode.buffer = buffer; this.rainNode.loop = true;
+    const filter = this.ctx.createBiquadFilter(); filter.type = 'lowpass'; filter.frequency.value = 800;
+    this.rainGain = this.ctx.createGain(); this.rainGain.gain.value = 0;
+    this.rainNode.connect(filter); filter.connect(this.rainGain); this.rainGain.connect(this.master);
+    this.rainNode.start();
+  }
+  setupThunder() {
+    this.thunderGain = this.ctx.createGain(); this.thunderGain.gain.value = 0;
+    const filter = this.ctx.createBiquadFilter(); filter.type = 'lowpass'; filter.frequency.value = 200;
+    // Thunder noise generated on demand
+  }
+  setupMusic() {
+    // Simple ambient drone
+    const osc = this.ctx.createOscillator(); osc.type = 'sine'; osc.frequency.value = 110;
+    const osc2 = this.ctx.createOscillator(); osc2.type = 'triangle'; osc2.frequency.value = 112.5;
+    const gain = this.ctx.createGain(); gain.gain.value = 0.05;
+    osc.connect(gain); osc2.connect(gain); gain.connect(this.master);
+    osc.start(); osc2.start();
+    this.musicGain = gain;
+  }
+  thunder(time) {
+    if (!this.ctx || this.muted) return;
+    if (time > 0 && Math.floor(time * 10) % 100 === 0) { // Occasional thunder
+      const t = this.ctx.createBufferSource();
+      const buffer = this.ctx.createBuffer(1, this.ctx.sampleRate * 2, this.ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < data.length; i++) data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (this.ctx.sampleRate * 0.5));
+      t.buffer = buffer;
+      const g = this.ctx.createGain(); g.gain.value = 0.3;
+      t.connect(g); g.connect(this.master);
+      t.start();
+    }
+  }
+  update(time, speed) {
+    if (!this.ctx || this.muted) return;
+    this.rainGain.gain.value = 0.1 + (speed / 10) * 0.2;
+    this.musicGain.gain.value = 0.03;
+    if (time > 8 && time < 8.5) this.thunder(time);
+    if (time > 15 && time < 15.6) this.thunder(time);
+    if (time > 22 && time < 22.4) this.thunder(time);
+  }
+  toggle() {
+    if (!this.ctx) this.init();
+    this.muted = !this.muted;
+    this.master.gain.value = this.muted ? 0 : 0.4;
+    return !this.muted;
+  }
+}
+
+// Main Film Class
+class Film {
+  constructor() {
+    this.duration = 30;
+    this.time = 0;
+    this.playing = true;
+    this.rng = new RNG(42);
+    this.noise = new Noise(this.rng);
+    this.audio = new AudioSys();
+    
+    this.shots = [
+      { start: 0, end: 3, name: "Windshield" },
+      { start: 3, end: 8, name: "Noodle Bar" },
+      { start: 8, end: 12, name: "Prosthetic Repair" },
+      { start: 12, end: 16, name: "Laundrette" },
+      { start: 16, end: 20, name: "Pharmacy" },
+      { start: 20, end: 23, name: "Record Shop" },
+      { start: 23, end: 26, name: "Red Light Stop" },
+      { start: 26, end: 30, name: "Departing" }
+    ];
+    
+    this.setupRenderer();
+    this.setupScene();
+    this.setupPostProcess();
+    this.setupEvents();
+    this.seek(0);
+    this.animate();
+  }
+  
+  setupRenderer() {
+    this.canvas = document.getElementById('gl');
+    this.renderer = new THREE.WebGLRenderer({ canvas: this.canvas, antialias: true, powerPreference: "high-performance" });
+    this.renderer.setSize(1920, 1080);
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.0;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    
+    this.scene = new THREE.Scene();
+    this.scene.fog = new THREE.FogExp2(0x050510, 0.02);
+    
+    this.camera = new THREE.PerspectiveCamera(50, 16/9, 0.1, 1000);
+    this.camera.position.set(0.6, 1.2, 0); // Passenger seat
+  }
+  
+  setupScene() {
+    // Car interior
+    this.setupCarInterior();
+    // Street and buildings
+    this.setupCity();
+    // Rain system
+    this.setupRain();
+    // Lightning
+    this.lightningLight = new THREE.DirectionalLight(0xccffff, 0);
+    this.lightningLight.position.set(10, 50, 10);
+    this.scene.add(this.lightningLight);
+  }
+  
+  setupCarInterior() {
+    const interior = new THREE.Group();
+    
+    // Door frame (right side)
+    const frameGeo = new THREE.BoxGeometry(0.1, 1.5, 2);
+    const frameMat = new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.8 });
+    const doorFrame = new THREE.Mesh(frameGeo, frameMat);
+    doorFrame.position.set(1.2, 1.2, 0);
+    interior.add(doorFrame);
+    
+    // Window sill
+    const sill = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.1, 2), frameMat);
+    sill.position.set(1.15, 0.8, 0);
+    interior.add(sill);
+    
+    // Dashboard (soft glow)
+    const dashGeo = new THREE.BoxGeometry(1.5, 0.4, 1);
+    const dashMat = new THREE.MeshStandardMaterial({ color: 0x0a0a0a, roughness: 0.9 });
+    const dash = new THREE.Mesh(dashGeo, dashMat);
+    dash.position.set(0, 0.6, 0.8);
+    interior.add(dash);
+    
+    // Dashboard lights (warm)
+    const dashLight = new THREE.PointLight(0xff6600, 0.5, 3);
+    dashLight.position.set(0.3, 0.8, 0.5);
+    interior.add(dashLight);
+    
+    // Side mirror
+    const mirrorGeo = new THREE.BoxGeometry(0.3, 0.2, 0.05);
+    const mirrorMat = new THREE.MeshStandardMaterial({ color: 0x222222, metalness: 0.8, roughness: 0.2 });
+    const mirror = new THREE.Mesh(mirrorGeo, mirrorMat);
+    mirror.position.set(1.4, 1.3, -0.8);
+    interior.add(mirror);
+    
+    this.scene.add(interior);
+    this.carInterior = interior;
+  }
+  
+  setupCity() {
+    this.cityGroup = new THREE.Group();
+    this.scene.add(this.cityGroup);
+    
+    // Road
+    const roadGeo = new THREE.PlaneGeometry(20, 200);
+    const roadMat = new THREE.MeshStandardMaterial({ 
+      color: 0x111111, roughness: 0.1, metalness: 0.1,
+      clearcoat: 1.0, clearcoatRoughness: 0.1
+    });
+    const road = new THREE.Mesh(roadGeo, roadMat);
+    road.rotation.x = -Math.PI / 2;
+    road.position.y = 0;
+    this.cityGroup.add(road);
+    
+    // Sidewalk
+    const walkGeo = new THREE.PlaneGeometry(4, 200);
+    const walkMat = new THREE.MeshStandardMaterial({ color: 0x222222, roughness: 0.8 });
+    const walk = new THREE.Mesh(walkGeo, walkMat);
+    walk.rotation.x = -Math.PI / 2;
+    walk.position.set(6, 0.1, 0);
+    this.cityGroup.add(walk);
+    
+    // Shops array
+    this.shops = [];
+    const shopTypes = [
+      { name: "Noodle Bar", color: 0xffaa00, sign: "NOODLES" },
+      { name: "Prosthetics", color: 0xaaddff, sign: "LIMBS & CO" },
+      { name: "Laundrette", color: 0xffffee, sign: "24H CLEAN" },
+      { name: "Pharmacy", color: 0xccffcc, sign: "DRUGS" },
+      { name: "Records", color: 0xffdd88, sign: "VINYL" },
+      { name: "Electronics", color: 0xff6666, sign: "CHIPS" }
+    ];
+    
+    for (let i = 0; i < shopTypes.length; i++) {
+      const z = 20 + i * 18;
+      const shop = this.createShop(shopTypes[i], z);
+      this.cityGroup.add(shop);
+      this.shops.push(shop);
+    }
+    
+    // Distant buildings (simplified)
+    for (let i = 0; i < 20; i++) {
+      const h = 10 + this.rng.range(5, 30);
+      const building = new THREE.Mesh(
+        new THREE.BoxGeometry(4, h, 4),
+        new THREE.MeshStandardMaterial({ color: 0x050505 })
+      );
+      building.position.set(8 + this.rng.range(-2, 2), h/2, this.rng.range(-20, 100));
+      this.cityGroup.add(building);
+    }
+  }
+  
+  createShop(type, z) {
+    const shop = new THREE.Group();
+    shop.position.set(6, 0, z);
+    
+    // Shop structure (3m deep room)
+    const depth = 4;
+    const width = 6;
+    const height = 3.5;
+    
+    // Floor
+    const floor = new THREE.Mesh(
+      new THREE.PlaneGeometry(width, depth),
+      new THREE.MeshStandardMaterial({ color: 0x333333 })
+    );
+    floor.rotation.x = -Math.PI/2;
+    floor.position.z = -depth/2;
+    shop.add(floor);
+    
+    // Back wall with shelves/items
+    const wallCanvas = this.createShopInteriorTexture(type);
+    const wall = new THREE.Mesh(
+      new THREE.PlaneGeometry(width, height),
+      new THREE.MeshStandardMaterial({ map: wallCanvas, emissive: type.color, emissiveIntensity: 0.2 })
+    );
+    wall.position.set(0, height/2, -depth);
+    shop.add(wall);
+    
+    // Ceiling with light
+    const light = new THREE.PointLight(type.color, 2, 8);
+    light.position.set(0, height - 0.2, -depth/2);
+    shop.add(light);
+    
+    // Counter/Person
+    const counter = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 0.5), new THREE.MeshStandardMaterial({ color: 0x444444 }));
+    counter.position.set(0, 0.5, -1);
+    shop.add(counter);
+    
+    // Person (simple geometry)
+    const person = new THREE.Group();
+    const body = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 1.2), new THREE.MeshStandardMaterial({ color: 0x223344 }));
+    body.position.y = 0.6;
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.15), new THREE.MeshStandardMaterial({ color: 0xffccaa }));
+    head.position.y = 1.35;
+    person.add(body, head);
+    person.position.set(0.5, 0, -2);
+    // Animation offset
+    person.userData = { animOffset: this.rng.float() * 10 };
+    shop.add(person);
+    shop.userData.person = person;
+    
+    // Window glass
+    const glass = new THREE.Mesh(
+      new THREE.PlaneGeometry(5, 2.5),
+      new THREE.MeshPhysicalMaterial({ 
+        transmission: 0.9, thickness: 0.1, roughness: 0, 
+        clearcoat: 1, transparent: true, opacity: 0.3
+      })
+    );
+    glass.position.set(0, 1.5, 0.1);
+    shop.add(glass);
+    
+    // Sign
+    const signCanvas = document.createElement('canvas');
+    signCanvas.width = 256; signCanvas.height = 64;
+    const ctx = signCanvas.getContext('2d');
+    ctx.fillStyle = '#000'; ctx.fillRect(0,0,256,64);
+    ctx.fillStyle = '#' + new THREE.Color(type.color).getHexString();
+    ctx.font = 'bold 30px monospace'; ctx.textAlign = 'center';
+    ctx.fillText(type.sign, 128, 42);
+    const signTex = new THREE.CanvasTexture(signCanvas);
+    const sign = new THREE.Mesh(
+      new THREE.PlaneGeometry(3, 0.8),
+      new THREE.MeshBasicMaterial({ map: signTex })
+    );
+    sign.position.set(0, 3, 0.2);
+    shop.add(sign);
+    shop.userData.neon = sign;
+    
+    // Awning
+    const awning = new THREE.Mesh(
+      new THREE.BoxGeometry(5, 0.1, 1.5),
+      new THREE.MeshStandardMaterial({ color: 0x111111 })
+    );
+    awning.position.set(0, 3.5, 0.5);
+    shop.add(awning);
+    
+    // Rain splash particles under awning
+    // (Simplified as visual effect)
+    
+    return shop;
+  }
+  
+  createShopInteriorTexture(type) {
+    const canvas = document.createElement('canvas');
+    canvas.width = 512; canvas.height = 512;
+    const ctx = canvas.getContext('2d');
+    
+    // Base
+    ctx.fillStyle = '#' + new THREE.Color(type.color).clone().multiplyScalar(0.3).getHexString();
+    ctx.fillRect(0,0,512,512);
+    
+    // Shelves/items
+    ctx.fillStyle = '#222';
+    for (let i = 0; i < 5; i++) {
+      ctx.fillRect(50, 100 + i * 80, 412, 60);
+      // Items on shelf
+      ctx.fillStyle = '#' + Math.floor(Math.random()*16777215).toString(16);
+      for (let j = 0; j < 8; j++) {
+        ctx.fillRect(60 + j * 50, 110 + i * 80, 30, 40);
+      }
+      ctx.fillStyle = '#222';
+    }
+    
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
+  
+  setupRain() {
+    // External rain particles
+    const count = 2000;
+    const positions = new Float32Array(count * 3);
+    const velocities = [];
+    
+    for (let i = 0; i < count; i++) {
+      positions[i*3] = this.rng.range(-20, 20);
+      positions[i*3+1] = this.rng.range(0, 20);
+      positions[i*3+2] = this.rng.range(-20, 100);
+      velocities.push({ x: 0, y: -this.rng.range(5, 10), z: 0 });
+    }
+    
+    this.rainGeo = new THREE.BufferGeometry();
+    this.rainGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    this.rainMaterial = new THREE.PointsMaterial({
+      color: 0xaaaaaa, size: 0.05, transparent: true, opacity: 0.6
+    });
+    this.rainSystem = new THREE.Points(this.rainGeo, this.rainMaterial);
+    this.scene.add(this.rainSystem);
+    
+    // Window drops data for shader
+    this.dropCount = 64;
+    this.drops = [];
+    for (let i = 0; i < this.dropCount; i++) {
+      this.drops.push({
+        x: this.rng.range(-0.8, 0.8),
+        y: this.rng.range(-0.4, 0.4),
+        r: this.rng.range(0.01, 0.03),
+        phase: this.rng.range(0, 10),
+        speed: this.rng.range(0.1, 0.3)
+      });
+    }
+  }
+  
+  setupPostProcess() {
+    this.composer = new EffectComposer(this.renderer);
+    
+    const renderPass = new RenderPass(this.scene, this.camera);
+    this.composer.addPass(renderPass);
+    
+    // Rain on glass pass
+    const rainShader = {
+      uniforms: {
+        tDiffuse: { value: null },
+        time: { value: 0 },
+        carSpeed: { value: 0 },
+        drops: { value: this.drops }
+      },
+      vertexShader: `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform sampler2D tDiffuse;
+        uniform float time;
+        uniform float carSpeed;
+        varying vec2 vUv;
+        
+        // Simplified drop function
+        float drop(vec2 uv, vec2 pos, float r) {
+          vec2 d = uv - pos;
+          float dist = length(d);
+          if (dist < r) {
+            float h = sqrt(r*r - dist*dist);
+            return h / r * 0.02;
+          }
+          return 0.0;
+        }
+        
+        void main() {
+          vec2 uv = vUv;
+          
+          // Animate drops sliding down
+          float slide = mod(time * 0.1, 1.0);
+          vec2 offset = vec2(0.0);
+          
+          // Wind effect from car speed
+          offset.x -= carSpeed * 0.01;
+          
+          // Multi-drop distortion (simplified to global pattern for performance)
+          float wave = sin(uv.y * 20.0 + time) * 0.002;
+          wave += sin(uv.x * 30.0 - time * 2.0) * 0.001 * carSpeed;
+          
+          vec2 finalUv = uv + vec2(wave) + offset;
+          
+          vec4 color = texture2D(tDiffuse, finalUv);
+          
+          // Vignette (car interior edge blur)
+          float vignette = 1.0 - smoothstep(0.6, 1.2, length(uv - 0.5) * 2.0);
+          color.rgb *= vignette;
+          
+          // Droplet highlights
+          for (int i = 0; i < 8; i++) {
+            float fi = float(i);
+            vec2 dPos = vec2(
+              0.3 + sin(time * 0.5 + fi) * 0.4,
+              mod(time * 0.05 * (fi + 1.0) + fi * 0.2, 1.0)
+            );
+            float d = distance(uv, dPos);
+            if (d < 0.03) {
+              color.rgb += vec3(0.1) * smoothstep(0.03, 0.0, d);
+            }
+          }
+          
+          gl_FragColor = color;
+        }
+      `
+    };
+    
+    this.rainPass = new ShaderPass(rainShader);
+    this.composer.addPass(this.rainPass);
+    
+    // Bloom for neon
+    const bloomPass = new UnrealBloomPass(new THREE.Vector2(1920, 1080), 1.5, 0.4, 0.85);
+    bloomPass.threshold = 0.8;
+    bloomPass.strength = 0.6;
+    bloomPass.radius = 0.5;
+    this.composer.addPass(bloomPass);
+    
+    // Grain
+    const grainShader = {
+      uniforms: {
+        tDiffuse: { value: null },
+        time: { value: 0 }
+      },
+      vertexShader: `varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+      fragmentShader: `
+        uniform sampler2D tDiffuse;
+        uniform float time;
+        varying vec2 vUv;
+        float rand(vec2 co){ return fract(sin(dot(co.xy ,vec2(12.9898,78.233))) * 43758.5453); }
+        void main(){
+          vec4 color = texture2D(tDiffuse, vUv);
+          float noise = (rand(vUv + time) - 0.5) * 0.05;
+          gl_FragColor = vec4(color.rgb + noise, 1.0);
+        }
+      `
+    };
+    this.grainPass = new ShaderPass(grainShader);
+    this.composer.addPass(this.grainPass);
+  }
+  
+  getCarState(t) {
+    // Speed profile (m/s)
+    let speed = 0;
+    let z = 0;
+    
+    if (t < 3) {
+      speed = (t / 3) * 7;
+    } else if (t < 23) {
+      speed = 7;
+    } else if (t < 24) {
+      speed = 7 * (24 - t);
+    } else if (t < 26) {
+      speed = 0;
+    } else if (t < 27) {
+      speed = 7 * (t - 26);
+    } else {
+      speed = 7;
+    }
+    
+    // Integrate for position (car moves in +Z)
+    // Simplified: z = speed * time segments
+    if (t <= 3) z = 0.5 * (7/3) * t * t;
+    else if (t <= 23) z = 10.5 + 7 * (t - 3);
+    else if (t <= 24) z = 150 + 7 * (t - 23) - 0.5 * 7 * (t - 23) * (t - 23);
+    else if (t <= 26) z = 153.5;
+    else if (t <= 27) z = 153.5 + 0.5 * 7 * (t - 26) * (t - 26);
+    else z = 153.5 + 3.5 + 7 * (t - 27);
+    
+    return { speed, z };
+  }
+  
+  seek(t) {
+    this.time = Math.max(0, Math.min(this.duration, t));
+    this.render(this.time);
+  }
+  
+  render(t) {
+    const state = this.getCarState(t);
+    
+    // Camera animation
+    // Look direction: mostly right (side window)
+    let targetZ = state.z + 10;
+    let targetX = 10;
+    let targetY = 1.5;
+    
+    // Gaze tracking: look at current shop
+    const currentShopIndex = Math.floor((state.z - 20) / 18);
+    if (currentShopIndex >= 0 && currentShopIndex < this.shops.length) {
+      const shop = this.shops[currentShopIndex];
+      if (shop) {
+        targetZ = shop.position.z;
+        targetX = shop.position.x - 2; // Look into window
+      }
+    }
+    
+    // Stopped at light (shop 4 is at z=20+4*18=92, wait no: 0->20, 1->38, 2->56, 3->74, 4->92)
+    // We stop around z=90 (shop 4/5 area)
+    if (t > 23 && t < 26) {
+      const stopShop = this.shops[4]; // Records
+      if (stopShop) {
+        targetZ = stopShop.position.z;
+        targetX = stopShop.position.x - 3;
+        targetY = 1.4 + Math.sin(t * 2) * 0.02; // Breathing
+      }
+    }
+    
+    // Smooth camera look
+    const lookTarget = new THREE.Vector3(targetX, targetY, targetZ);
+    this.camera.lookAt(lookTarget);
+    
+    // Car body tremor
+    this.camera.position.y = 1.2 + Math.sin(t * 20) * 0.002 * state.speed;
+    
+    // Update city position (inverse of car)
+    this.cityGroup.position.z = -state.z;
+    
+    // Animate people
+    this.shops.forEach(shop => {
+      if (shop.userData.person) {
+        const p = shop.userData.person;
+        p.rotation.y = Math.sin(t + p.userData.animOffset) * 0.1;
+        p.position.y = Math.sin(t * 2 + p.userData.animOffset) * 0.02;
+      }
+    });
+    
+    // Rain animation
+    const positions = this.rainGeo.attributes.position.array;
+    for (let i = 0; i < positions.length / 3; i++) {
+      let y = positions[i*3+1] - 0.5 * (20/30); // Fall speed
+      if (y < 0) y = 20;
+      positions[i*3+1] = y;
+      // Wind from car speed
+      positions[i*3+2] += state.speed * 0.1; 
+      if (positions[i*3+2] > state.z + 50) positions[i*3+2] = state.z - 20;
+    }
+    this.rainGeo.attributes.position.needsUpdate = true;
+    
+    // Lightning
+    let lightningIntensity = 0;
+    if ((t > 8 && t < 8.2) || (t > 15 && t < 15.3) || (t > 22 && t < 22.15)) {
+      lightningIntensity = 2.0 * Math.exp(-(t % 1) * 10);
+    }
+    this.lightningLight.intensity = lightningIntensity;
+    
+    // Update uniforms
+    this.rainPass.uniforms.time.value = t;
+    this.rainPass.uniforms.carSpeed.value = state.speed;
+    this.grainPass.uniforms.time.value = t;
+    
+    this.composer.render();
+    
+    // Audio
+    this.audio.update(t, state.speed);
+  }
+  
+  setupEvents() {
+    let lastMove = 0;
+    const ui = document.getElementById('ui');
+    
+    document.addEventListener('mousemove', () => {
+      ui.classList.add('active');
+      lastMove = Date.now();
+      setTimeout(() => {
+        if (Date.now() - lastMove > 2000) ui.classList.remove('active');
+      }, 2000);
+    });
+    
+    document.getElementById('play-btn').onclick = () => this.toggle();
+    document.getElementById('timeline').oninput = (e) => {
+      this.seek(parseFloat(e.target.value));
+      this.updateUI();
+    };
+    document.getElementById('sound-btn').onclick = () => {
+      const on = this.audio.toggle();
+      document.getElementById('sound-btn').textContent = on ? '🔊' : '🔇';
+    };
+    document.getElementById('replay-btn').onclick = () => {
+      this.seek(0);
+      this.play();
+      document.getElementById('replay-btn').style.display = 'none';
+    };
+    
+    document.addEventListener('keydown', (e) => {
+      if (e.code === 'Space') this.toggle();
+    });
+    
+    window.addEventListener('resize', () => {
+      this.renderer.setSize(window.innerWidth, window.innerHeight);
+      this.composer.setSize(window.innerWidth, window.innerHeight);
+    });
+  }
+  
+  toggle() {
+    this.playing = !this.playing;
+    document.getElementById('play-btn').textContent = this.playing ? 'PAUSE' : 'PLAY';
+    if (this.playing) this.animate();
+  }
+  
+  play() { this.playing = true; document.getElementById('play-btn').textContent = 'PAUSE'; this.animate(); }
+  pause() { this.playing = false; document.getElementById('play-btn').textContent = 'PLAY'; }
+  
+  updateUI() {
+    const mins = Math.floor(this.time / 60);
+    const secs = Math.floor(this.time % 60);
+    const ms = Math.floor((this.time % 1) * 100);
+    document.getElementById('time-display').textContent = 
+      `${mins.toString().padStart(2,'0')}:${secs.toString().padStart(2,'0')}`;
+    document.getElementById('timeline').value = this.time;
+  }
+  
+  animate() {
+    if (!this.playing) return;
+    
+    this.time += 0.033; // ~30fps
+    if (this.time >= this.duration) {
+      this.time = this.duration;
+      this.playing = false;
+      document.getElementById('replay-btn').style.display = 'inline-block';
+      document.getElementById('play-btn').textContent = 'PLAY';
+    }
+    
+    this.render(this.time);
+    this.updateUI();
+    
+    requestAnimationFrame(() => this.animate());
+  }
+}
+
+// Expose API
+window.FILM = new Film();
+</script>
+</body>
+</html>

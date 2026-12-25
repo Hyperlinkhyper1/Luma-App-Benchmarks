@@ -1,0 +1,1085 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>X-77 Specter - Sixth Generation Fighter Benchmark</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { overflow: hidden; background: #000; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; }
+#canvas-container { width: 100vw; height: 100vh; position: absolute; top: 0; left: 0; z-index: 1; }
+#hud { position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 10; pointer-events: none; }
+#hud canvas { width: 100%; height: 100%; }
+#ui { position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 20; pointer-events: none; }
+.panel { position: absolute; background: rgba(0,20,0,0.7); color: #0f0; border: 1px solid #0f0; padding: 10px; font-size: 12px; pointer-events: auto; }
+#controls { bottom: 10px; left: 10px; max-width: 300px; }
+#status { top: 10px; left: 10px; }
+#mode-panel { top: 10px; right: 10px; text-align: right; }
+#message { position: absolute; top: 30%; left: 50%; transform: translate(-50%, -50%); font-size: 24px; color: #0f0; text-shadow: 0 0 10px #0f0; opacity: 0; transition: opacity 0.5s; pointer-events: none; }
+.touch-control { position: absolute; bottom: 20px; width: 120px; height: 120px; background: rgba(0,255,0,0.1); border: 2px solid rgba(0,255,0,0.3); border-radius: 50%; display: none; pointer-events: auto; }
+#stick { left: 20px; }
+#throttle { right: 20px; width: 60px; height: 200px; border-radius: 10px; }
+.thumb { position: absolute; width: 40px; height: 40px; background: rgba(0,255,0,0.5); border-radius: 50%; left: 50%; top: 50%; transform: translate(-50%, -50%); pointer-events: none; }
+#throttle .thumb { width: 50px; height: 30px; }
+button { background: #0f0; color: #000; border: none; padding: 5px 10px; margin: 2px; cursor: pointer; font-weight: bold; }
+button:hover { background: #fff; }
+#loading { position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: #000; color: #0f0; display: flex; align-items: center; justify-content: center; z-index: 100; font-size: 24px; }
+@media (pointer: coarse) {
+  .touch-control { display: block; }
+  #controls { display: none; }
+}
+</style>
+</head>
+<body>
+<div id="loading">INITIALIZING X-77 SPECTER...</div>
+<div id="canvas-container"></div>
+<div id="hud"><canvas id="hud-canvas"></canvas></div>
+<div id="ui">
+  <div id="status" class="panel">
+    <div>IAS: <span id="ias">0</span> kts</div>
+    <div>ALT: <span id="alt">0</span> ft</div>
+    <div>HDG: <span id="hdg">0</span>°</div>
+    <div>G: <span id="gforce">1.0</span></div>
+  </div>
+  <div id="mode-panel" class="panel">
+    <div>MODE: <span id="mode">FREE FLIGHT</span></div>
+    <div>SCORE: <span id="score">0</span></div>
+    <div>TARGETS: <span id="targets">0</span>/4</div>
+    <button onclick="game.setMode('free')">Free Flight</button>
+    <button onclick="game.setMode('training')">Training</button>
+    <button onclick="game.reset()">Reset</button>
+    <button onclick="game.togglePause()">Pause</button>
+    <button onclick="aircraft.toggleCamera()">Toggle Cam</button>
+  </div>
+  <div id="controls" class="panel">
+    <b>X-77 SPECTER CONTROLS</b><br>
+    Throttle: W/S or UP/DOWN<br>
+    Pitch: Mouse Y (or Touch)<br>
+    Roll: Mouse X (or Touch)<br>
+    Yaw: A/D<br>
+    Gear: G<br>
+    Brake: B<br>
+    Tag Laser: SPACE (hold)<br>
+    Data Spike: F<br>
+    <br>
+    <label><input type="checkbox" id="airborne-start"> Airborne Start</label>
+  </div>
+  <div id="message"></div>
+  <div id="stick" class="touch-control"><div class="thumb"></div></div>
+  <div id="throttle" class="touch-control"><div class="thumb"></div></div>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+
+// ===== UTILITIES =====
+const DEG2RAD = Math.PI/180;
+const RAD2DEG = 180/Math.PI;
+const KTS2MPS = 0.514444;
+const MPS2KTS = 1.94384;
+const FT2M = 0.3048;
+const M2FT = 3.28084;
+function clamp(v, min, max) { return Math.max(min, Math.min(max, v)); }
+function lerp(a, b, t) { return a + (b-a)*t; }
+
+// ===== INPUT HANDLER =====
+class Input {
+  constructor() {
+    this.throttle = 0; // 0-1
+    this.pitch = 0; // -1 to 1
+    this.roll = 0;
+    this.yaw = 0;
+    this.gearToggle = false;
+    this.brake = false;
+    this.laser = false;
+    this.spike = false;
+    this.keys = {};
+    
+    window.addEventListener('keydown', e => {
+      this.keys[e.code] = true;
+      if(e.code === 'KeyG') this.gearToggle = true;
+      if(e.code === 'KeyB') this.brake = true;
+      if(e.code === 'Space') this.laser = true;
+      if(e.code === 'KeyF') this.spike = true;
+      if(e.code === 'KeyC') aircraft?.toggleCamera();
+    });
+    window.addEventListener('keyup', e => {
+      this.keys[e.code] = false;
+      if(e.code === 'KeyB') this.brake = false;
+      if(e.code === 'Space') this.laser = false;
+    });
+    
+    // Mouse
+    this.mouseX = 0;
+    this.mouseY = 0;
+    document.addEventListener('mousemove', e => {
+      this.mouseX = (e.clientX / window.innerWidth) * 2 - 1;
+      this.mouseY = -(e.clientY / window.innerHeight) * 2 + 1;
+      if(!game.paused) {
+        this.pitch = clamp(this.mouseY * 1.5, -1, 1);
+        this.roll = clamp(this.mouseX * 1.5, -1, 1);
+      }
+    });
+    
+    // Touch
+    this.setupTouch();
+  }
+  
+  setupTouch() {
+    const stick = document.getElementById('stick');
+    const throttle = document.getElementById('throttle');
+    let stickTouch = null, throttleTouch = null;
+    
+    stick.addEventListener('touchstart', e => {
+      e.preventDefault();
+      stickTouch = e.changedTouches[0].identifier;
+      this.updateStick(e.changedTouches[0], stick);
+    });
+    stick.addEventListener('touchmove', e => {
+      e.preventDefault();
+      for(let t of e.changedTouches) {
+        if(t.identifier === stickTouch) this.updateStick(t, stick);
+      }
+    });
+    stick.addEventListener('touchend', e => {
+      e.preventDefault();
+      for(let t of e.changedTouches) {
+        if(t.identifier === stickTouch) {
+          stickTouch = null;
+          this.pitch = 0; this.roll = 0;
+          stick.querySelector('.thumb').style.transform = `translate(-50%, -50%)`;
+        }
+      }
+    });
+    
+    throttle.addEventListener('touchstart', e => {
+      e.preventDefault();
+      throttleTouch = e.changedTouches[0].identifier;
+      this.updateThrottle(e.changedTouches[0], throttle);
+    });
+    throttle.addEventListener('touchmove', e => {
+      e.preventDefault();
+      for(let t of e.changedTouches) {
+        if(t.identifier === throttleTouch) this.updateThrottle(t, throttle);
+      }
+    });
+    throttle.addEventListener('touchend', e => {
+      e.preventDefault();
+      for(let t of e.changedTouches) {
+        if(t.identifier === throttleTouch) throttleTouch = null;
+      }
+    });
+  }
+  
+  updateStick(touch, elem) {
+    const rect = elem.getBoundingClientRect();
+    const x = (touch.clientX - rect.left - rect.width/2) / (rect.width/2);
+    const y = -(touch.clientY - rect.top - rect.height/2) / (rect.height/2);
+    this.roll = clamp(x, -1, 1);
+    this.pitch = clamp(y, -1, 1);
+    const thumb = elem.querySelector('.thumb');
+    thumb.style.left = (50 + clamp(x, -1, 1) * 40) + '%';
+    thumb.style.top = (50 - clamp(y, -1, 1) * 40) + '%';
+  }
+  
+  updateThrottle(touch, elem) {
+    const rect = elem.getBoundingClientRect();
+    const y = 1 - (touch.clientY - rect.top) / rect.height;
+    this.throttle = clamp(y, 0, 1);
+    const thumb = elem.querySelector('.thumb');
+    thumb.style.top = (100 - this.throttle * 100) + '%';
+  }
+  
+  update() {
+    // Keyboard fallback
+    if(!this.usingTouch) {
+      if(this.keys['KeyW'] || this.keys['ArrowUp']) this.throttle = clamp(this.throttle + 0.02, 0, 1);
+      if(this.keys['KeyS'] || this.keys['ArrowDown']) this.throttle = clamp(this.throttle - 0.02, 0, 1);
+      this.yaw = 0;
+      if(this.keys['KeyA'] || this.keys['ArrowLeft']) this.yaw = -1;
+      if(this.keys['KeyD'] || this.keys['ArrowRight']) this.yaw = 1;
+    }
+  }
+  
+  get usingTouch() { return 'ontouchstart' in window; }
+}
+
+// ===== FLIGHT MODEL =====
+class FlightModel {
+  constructor() {
+    // X-77 Specter specs (fictional)
+    this.mass = 22000; // kg
+    this.maxThrust = 160000; // N total (2x80kN with afterburner)
+    this.wingArea = 75; // m^2
+    this.wingSpan = 13.5; // m
+    this.CD0 = 0.015;
+    this.e = 0.85; // Oswald efficiency
+    this.CLalpha = 4.5; // per radian
+    this.alphaMax = 16 * DEG2RAD;
+    this.alphaCrit = 12 * DEG2RAD;
+    this.tau = 0.1; // engine spool rate
+    this.g = 9.81;
+  }
+  
+  compute(aircraft, dt) {
+    const v = aircraft.velocity;
+    const speed = v.length();
+    const airDensity = 1.225; // Sea level standard day
+    
+    // Body axes
+    const forward = new THREE.Vector3(0,0,1).applyQuaternion(aircraft.quaternion);
+    const right = new THREE.Vector3(1,0,0).applyQuaternion(aircraft.quaternion);
+    const up = new THREE.Vector3(0,1,0).applyQuaternion(aircraft.quaternion);
+    
+    // Air-relative velocity
+    const vBody = v.clone().applyQuaternion(aircraft.quaternion.clone().invert());
+    const alpha = Math.atan2(-vBody.y, vBody.z); // angle of attack
+    const beta = Math.asin(clamp(vBody.x / (speed + 0.1), -1, 1)); // sideslip
+    
+    // Dynamic pressure
+    const q = 0.5 * airDensity * speed * speed;
+    
+    // Lift coefficient with stall
+    let CL = this.CLalpha * alpha;
+    if(alpha > this.alphaCrit) CL = this.CLalpha * this.alphaCrit * (1 - (alpha - this.alphaCrit)/(this.alphaMax - this.alphaCrit)*0.8);
+    if(alpha < -this.alphaCrit) CL = -this.CLalpha * this.alphaCrit;
+    
+    // Drag
+    const AR = this.wingSpan * this.wingSpan / this.wingArea;
+    const CDi = CL * CL / (Math.PI * AR * this.e);
+    const CD = this.CD0 + CDi;
+    
+    // Forces in body frame
+    const lift = 0.5 * airDensity * speed * speed * this.wingArea * CL;
+    const drag = 0.5 * airDensity * speed * speed * this.wingArea * CD;
+    
+    // Thrust vectoring (2D nozzles, pitch/yaw mix)
+    const tvPitch = aircraft.controls.pitch * 0.3; // max 17 deg
+    const tvYaw = aircraft.controls.yaw * 0.3;
+    const thrustMag = aircraft.currentThrust;
+    const thrustVec = new THREE.Vector3(
+      Math.sin(tvYaw),
+      Math.sin(tvPitch),
+      Math.cos(tvPitch) * Math.cos(tvYaw)
+    ).multiplyScalar(thrustMag);
+    
+    // Transform thrust to world
+    const thrustWorld = thrustVec.clone().applyQuaternion(aircraft.quaternion);
+    
+    // Aerodynamic forces to world
+    // Lift is perpendicular to velocity and span
+    const liftDir = new THREE.Vector3().crossVectors(v, right).normalize();
+    if(liftDir.dot(up) < 0) liftDir.negate();
+    const liftForce = liftDir.multiplyScalar(lift);
+    const dragForce = v.clone().normalize().multiplyScalar(-drag);
+    
+    // Gravity
+    const gravity = new THREE.Vector3(0, -this.mass * this.g, 0);
+    
+    // Total force
+    const totalForce = new THREE.Vector3().addVectors(thrustWorld, liftForce).add(dragForce).add(gravity);
+    
+    // Moments (simplified)
+    // Pitch moment from alpha + elevator
+    const pitchMoment = (alpha * -20000) + (aircraft.controls.pitch * q * 2);
+    // Roll moment from ailerons
+    const rollMoment = aircraft.controls.roll * q * 1.5;
+    // Yaw moment from rudder + beta damping
+    const yawMoment = (aircraft.controls.yaw * q * 1.2) + (beta * -10000);
+    
+    // Damping
+    const damping = -0.1;
+    pitchMoment += aircraft.angularVelocity.x * damping * speed;
+    rollMoment += aircraft.angularVelocity.z * damping * speed;
+    yawMoment += aircraft.angularVelocity.y * damping * speed;
+    
+    const moment = new THREE.Vector3(pitchMoment, yawMoment, rollMoment);
+    
+    return { force: totalForce, moment: moment };
+  }
+}
+
+// ===== AIRCRAFT =====
+class Aircraft {
+  constructor(scene) {
+    this.scene = scene;
+    this.mesh = new THREE.Group();
+    this.buildModel();
+    scene.add(this.mesh);
+    
+    // Physics state
+    this.position = new THREE.Vector3(0, 5, 0);
+    this.velocity = new THREE.Vector3();
+    this.quaternion = new THREE.Quaternion();
+    this.angularVelocity = new THREE.Vector3();
+    this.controls = { throttle: 0, pitch: 0, roll: 0, yaw: 0 };
+    this.currentThrust = 0;
+    this.fuel = 100;
+    
+    // Gear
+    this.gearState = 'down'; // down, up, transitioning
+    this.gearPos = 1; // 0 = up, 1 = down
+    
+    // Camera
+    this.cameraMode = 'chase'; // chase, cockpit
+    this.chaseCam = new THREE.PerspectiveCamera(60, window.innerWidth/window.innerHeight, 0.1, 20000);
+    this.cockpitCam = new THREE.PerspectiveCamera(75, window.innerWidth/window.innerHeight, 0.1, 20000);
+    
+    this.flightModel = new FlightModel();
+    
+    // Surfaces for animation
+    this.surfaces = {
+      leftAileron: null, rightAileron: null,
+      leftElevator: null, rightElevator: null,
+      rudder: null,
+      gearNose: null, gearLeft: null, gearRight: null,
+      nozzles: []
+    };
+  }
+  
+  buildModel() {
+    // Materials
+    const skinMat = new THREE.MeshStandardMaterial({ 
+      color: 0x334455, roughness: 0.4, metalness: 0.6 
+    });
+    const cockpitMat = new THREE.MeshPhysicalMaterial({
+      color: 0x88ccff, metalness: 0.1, roughness: 0.0, transmission: 0.6, transparent: true
+    });
+    const gearMat = new THREE.MeshStandardMaterial({ color: 0x888888, metalness: 0.8, roughness: 0.2 });
+    const nozzleMat = new THREE.MeshStandardMaterial({ color: 0x111111, emissive: 0xff4400, emissiveIntensity: 0 });
+    
+    // Fuselage (blended delta)
+    const fuselageGeo = new THREE.CylinderGeometry(0.8, 1.2, 12, 8);
+    fuselageGeo.rotateX(Math.PI/2);
+    const fuselage = new THREE.Mesh(fuselageGeo, skinMat);
+    fuselage.scale.set(1, 0.8, 1);
+    this.mesh.add(fuselage);
+    
+    // Nose
+    const noseGeo = new THREE.ConeGeometry(0.6, 6, 8);
+    noseGeo.rotateX(Math.PI/2);
+    const nose = new THREE.Mesh(noseGeo, skinMat);
+    nose.position.z = 9;
+    this.mesh.add(nose);
+    
+    // DSI Inlets (diverterless supersonic)
+    const inletGeo = new THREE.BoxGeometry(1.2, 0.8, 1.5);
+    for(let side of [-1, 1]) {
+      const inlet = new THREE.Mesh(inletGeo, skinMat);
+      inlet.position.set(side * 0.8, -0.2, 2);
+      inlet.rotation.z = side * -0.2;
+      // Bump
+      const bumpGeo = new THREE.SphereGeometry(0.6, 16, 16, 0, Math.PI);
+      const bump = new THREE.Mesh(bumpGeo, skinMat);
+      bump.position.set(side * 0.4, 0, 0.5);
+      bump.rotation.z = side * 0.5;
+      inlet.add(bump);
+      this.mesh.add(inlet);
+    }
+    
+    // Wings (Lambda/delta)
+    const wingShape = new THREE.Shape();
+    wingShape.moveTo(0, 0);
+    wingShape.lineTo(3, -4);
+    wingShape.lineTo(5, -7);
+    wingShape.lineTo(2, -7.5);
+    wingShape.lineTo(0, -5);
+    wingShape.lineTo(0, 0);
+    
+    const wingGeo = new THREE.ExtrudeGeometry(wingShape, { depth: 0.3, bevelEnabled: false });
+    wingGeo.rotateX(-Math.PI/2);
+    for(let side of [-1, 1]) {
+      const wing = new THREE.Mesh(wingGeo, skinMat);
+      wing.scale.set(side, 1, 1);
+      wing.position.set(side * 0.5, -0.2, -1);
+      this.mesh.add(wing);
+      
+      // Aileron
+      const aileronGeo = new THREE.BoxGeometry(1.8, 0.2, 0.8);
+      const aileron = new THREE.Mesh(aileronGeo, skinMat);
+      aileron.position.set(side * 2.5, 0, -6.5);
+      aileron.geometry.translate(0, 0, 0.4);
+      wing.add(aileron);
+      this.surfaces[side > 0 ? 'rightAileron' : 'leftAileron'] = aileron;
+    }
+    
+    // V-Tails (canted outward 30 deg)
+    for(let side of [-1, 1]) {
+      const tailGroup = new THREE.Group();
+      tailGroup.position.set(side * 1.2, 0.5, -5);
+      tailGroup.rotation.z = side * -0.5; // cant out
+      tailGroup.rotation.x = -0.2;
+      
+      const tailGeo = new THREE.BoxGeometry(0.3, 2.5, 2);
+      tailGeo.translate(0, 1, -1);
+      const tail = new THREE.Mesh(tailGeo, skinMat);
+      tailGroup.add(tail);
+      
+      // Elevon (trailing edge)
+      const elevonGeo = new THREE.BoxGeometry(0.25, 0.8, 1.5);
+      elevonGeo.translate(0, 0, 0.75);
+      const elevon = new THREE.Mesh(elevonGeo, skinMat);
+      elevon.position.set(0, 2, -2);
+      tailGroup.add(elevon);
+      this.surfaces[side > 0 ? 'rightElevator' : 'leftElevator'] = elevon;
+      
+      this.mesh.add(tailGroup);
+    }
+    
+    // Engines/Nozzles
+    for(let side of [-1, 1]) {
+      const engineGeo = new THREE.CylinderGeometry(0.6, 0.5, 3, 8);
+      engineGeo.rotateX(Math.PI/2);
+      const engine = new THREE.Mesh(engineGeo, skinMat);
+      engine.position.set(side * 0.9, -0.3, -6);
+      this.mesh.add(engine);
+      
+      const nozzleGeo = new THREE.CylinderGeometry(0.5, 0.4, 0.8, 8);
+      nozzleGeo.rotateX(Math.PI/2);
+      const nozzle = new THREE.Mesh(nozzleGeo, nozzleMat.clone());
+      nozzle.position.set(side * 0.9, -0.3, -7.8);
+      this.mesh.add(nozzle);
+      this.surfaces.nozzles.push(nozzle);
+    }
+    
+    // Canopy/Cockpit
+    const canopyGeo = new THREE.SphereGeometry(1.2, 16, 16, 0, Math.PI * 2, 0, Math.PI * 0.35);
+    canopyGeo.rotateX(-Math.PI/2);
+    const canopy = new THREE.Mesh(canopyGeo, cockpitMat);
+    canopy.position.set(0, 0.6, 3);
+    this.mesh.add(canopy);
+    
+    // Internal cockpit (for FP view)
+    this.cockpitInterior = new THREE.Group();
+    const dashGeo = new THREE.BoxGeometry(1.5, 0.5, 1);
+    const dash = new THREE.Mesh(dashGeo, new THREE.MeshStandardMaterial({color:0x222222}));
+    dash.position.set(0, -0.5, 0.5);
+    this.cockpitInterior.add(dash);
+    const hudFrame = new THREE.RingGeometry(0.1, 0.12, 32);
+    const hud = new THREE.Mesh(hudFrame, new THREE.MeshBasicMaterial({color:0x00ff00}));
+    hud.position.set(0, 0, 2);
+    hud.scale.set(2, 2, 1);
+    this.cockpitInterior.add(hud);
+    this.cockpitInterior.position.set(0, 0.2, 3.5);
+    this.mesh.add(this.cockpitInterior);
+    
+    // Landing Gear
+    this.buildGear(gearMat);
+    
+    // Shadow
+    this.mesh.traverse(o => {
+      if(o.isMesh) {
+        o.castShadow = true;
+        o.receiveShadow = true;
+      }
+    });
+  }
+  
+  buildGear(mat) {
+    // Nose gear
+    const noseStrut = new THREE.Group();
+    const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.1, 1.5), mat);
+    leg.rotateZ(Math.PI/2);
+    const wheel = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, 0.2), new THREE.MeshStandardMaterial({color:0x111111}));
+    wheel.rotateX(Math.PI/2);
+    wheel.position.y = -0.7;
+    noseStrut.add(leg, wheel);
+    noseStrut.position.set(0, -1.2, 4);
+    this.mesh.add(noseStrut);
+    this.surfaces.gearNose = noseStrut;
+    
+    // Main gear
+    for(let side of [-1, 1]) {
+      const mainStrut = new THREE.Group();
+      const legM = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, 2), mat);
+      legM.rotateZ(Math.PI/2);
+      legM.rotation.z += side * 0.2;
+      const wheelM = new THREE.Mesh(new THREE.CylinderGeometry(0.4, 0.4, 0.3), new THREE.MeshStandardMaterial({color:0x111111}));
+      wheelM.rotateX(Math.PI/2);
+      wheelM.position.set(side * 0.2, -1, 0);
+      mainStrut.add(legM, wheelM);
+      mainStrut.position.set(side * 1.2, -1, -1);
+      this.mesh.add(mainStrut);
+      this.surfaces[side > 0 ? 'gearRight' : 'gearLeft'] = mainStrut;
+    }
+  }
+  
+  toggleCamera() {
+    this.cameraMode = this.cameraMode === 'chase' ? 'cockpit' : 'chase';
+    document.getElementById('message').textContent = this.cameraMode.toUpperCase() + ' CAMERA';
+    document.getElementById('message').style.opacity = 1;
+    setTimeout(() => document.getElementById('message').style.opacity = 0, 1500);
+  }
+  
+  toggleGear() {
+    if(this.gearState === 'down') this.gearState = 'up';
+    else if(this.gearState === 'up') this.gearState = 'down';
+  }
+  
+  update(dt, input) {
+    // Controls
+    this.controls.pitch = input.pitch;
+    this.controls.roll = input.roll;
+    this.controls.yaw = input.yaw;
+    if(input.gearToggle) { this.toggleGear(); input.gearToggle = false; }
+    
+    // Throttle spool
+    const targetThrust = input.throttle * this.flightModel.maxThrust;
+    this.currentThrust = lerp(this.currentThrust, targetThrust, 0.05);
+    
+    // Gear animation
+    const gearSpeed = dt * 0.5;
+    if(this.gearState === 'up' && this.gearPos > 0) this.gearPos = clamp(this.gearPos - gearSpeed, 0, 1);
+    if(this.gearState === 'down' && this.gearPos < 1) this.gearPos = clamp(this.gearPos + gearSpeed, 0, 1);
+    
+    // Animate gear
+    const gearRot = (1 - this.gearPos) * Math.PI / 2;
+    if(this.surfaces.gearNose) {
+      this.surfaces.gearNose.rotation.x = gearRot;
+      this.surfaces.gearNose.position.y = -1.2 + (1-this.gearPos)*1.2;
+    }
+    ['gearLeft', 'gearRight'].forEach((g, i) => {
+      const m = this.surfaces[g];
+      if(m) {
+        m.rotation.x = gearRot * 0.8;
+        m.position.y = -1 + (1-this.gearPos)*1.0;
+        m.position.z = -1 + (1-this.gearPos)*0.5;
+      }
+    });
+    
+    // Control surfaces
+    const roll = this.controls.roll;
+    const pitch = this.controls.pitch;
+    const yaw = this.controls.yaw;
+    
+    this.surfaces.leftAileron?.rotation.set(0, 0, -roll * 0.5);
+    this.surfaces.rightAileron?.rotation.set(0, 0, roll * 0.5);
+    this.surfaces.leftElevator?.rotation.set(-(pitch - yaw) * 0.6, 0, 0);
+    this.surfaces.rightElevator?.rotation.set(-(pitch + yaw) * 0.6, 0, 0);
+    
+    // Nozzle glow
+    const heat = input.throttle;
+    this.surfaces.nozzles.forEach(n => {
+      n.material.emissiveIntensity = heat * 2;
+      n.material.emissive.setHSL(0.05 + heat*0.05, 1, 0.5);
+    });
+    
+    // Physics
+    const physics = this.flightModel.compute(this, dt);
+    
+    // Ground collision (simple)
+    const alt = this.position.y;
+    const onGround = alt <= 2.5 && this.gearPos > 0.5;
+    
+    if(onGround) {
+      // Wheel contact
+      this.position.y = 2.5;
+      if(this.velocity.y < 0) this.velocity.y = 0;
+      
+      // Friction
+      const vFwd = this.velocity.clone().dot(new THREE.Vector3(0,0,1).applyQuaternion(this.quaternion));
+      const vRight = this.velocity.clone().dot(new THREE.Vector3(1,0,0).applyQuaternion(this.quaternion));
+      this.velocity.add(new THREE.Vector3(0,0,-vFwd * 0.01).applyQuaternion(this.quaternion));
+      this.velocity.add(new THREE.Vector3(-vRight * 0.1, 0,0).applyQuaternion(this.quaternion));
+      
+      // Brakes
+      if(input.brake) {
+        this.velocity.multiplyScalar(0.95);
+      }
+      
+      // Ground rotation damping
+      this.angularVelocity.multiplyScalar(0.8);
+    }
+    
+    if(!game.paused) {
+      // Integrate
+      const acc = physics.force.divideScalar(this.flightModel.mass);
+      this.velocity.add(acc.multiplyScalar(dt));
+      this.position.add(this.velocity.clone().multiplyScalar(dt));
+      
+      const invInertia = new THREE.Vector3(1/15000, 1/20000, 1/8000);
+      const angAcc = physics moment.multiply(invInertia); // Simplified
+      this.angularVelocity.add(angAcc.multiplyScalar(dt));
+      this.angularVelocity.multiplyScalar(0.98); // damping
+      
+      const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(
+        this.angularVelocity.x * dt,
+        this.angularVelocity.y * dt,
+        this.angularVelocity.z * dt
+      ));
+      this.quaternion.multiply(q).normalize();
+    }
+    
+    // Update mesh
+    this.mesh.position.copy(this.position);
+    this.mesh.quaternion.copy(this.quaternion);
+    
+    // Camera
+    if(this.cameraMode === 'chase') {
+      const chaseOffset = new THREE.Vector3(0, 3, -12).applyQuaternion(this.quaternion);
+      const targetPos = this.position.clone().add(chaseOffset);
+      this.chaseCam.position.lerp(targetPos, 0.1);
+      this.chaseCam.lookAt(this.position);
+      game.setActiveCamera(this.chaseCam);
+    } else {
+      const cockpitOffset = new THREE.Vector3(0, 0.3, 3.5).applyQuaternion(this.quaternion);
+      this.cockpitCam.position.copy(this.position).add(cockpitOffset);
+      this.cockpitCam.quaternion.copy(this.quaternion);
+      game.setActiveCamera(this.cockpitCam);
+    }
+  }
+}
+
+// ===== DRONE =====
+class Drone {
+  constructor(scene, pos) {
+    this.scene = scene;
+    this.mesh = new THREE.Group();
+    
+    // Flying wing shape
+    const geo = new THREE.ConeGeometry(0.5, 2, 4);
+    geo.rotateX(Math.PI/2);
+    const body = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({color:0xff0000}));
+    this.mesh.add(body);
+    
+    const wing = new THREE.Mesh(new THREE.BoxGeometry(3, 0.1, 1), new THREE.MeshStandardMaterial({color:0xcc0000}));
+    this.mesh.add(wing);
+    
+    this.mesh.position.copy(pos);
+    this.mesh.castShadow = true;
+    scene.add(this.mesh);
+    
+    this.velocity = new THREE.Vector3(0, 0, 50);
+    this.hp = 100;
+    this.tagged = false;
+    this.id = Math.random().toString(36).substr(2,5);
+  }
+  
+  update(dt, playerPos) {
+    // Simple AI: orbit center
+    const time = Date.now() * 0.001;
+    const radius = 2000;
+    const x = Math.cos(time * 0.2) * radius;
+    const z = Math.sin(time * 0.2) * radius;
+    const y = 1000 + Math.sin(time * 0.3) * 200;
+    
+    this.mesh.position.set(x, y, z);
+    this.mesh.lookAt(x + Math.cos(time*0.2 + 0.1)*radius, y, z + Math.sin(time*0.2 + 0.1)*radius);
+    
+    // Visual feedback if tagged
+    if(this.tagged) {
+      this.mesh.children[0].material.emissive.setHex(0x00ff00);
+      this.mesh.children[0].material.emissiveIntensity = 0.5;
+    } else {
+      this.mesh.children[0].material.emissive.setHex(0x000000);
+    }
+  }
+}
+
+// ===== WORLD =====
+class World {
+  constructor(scene) {
+    this.scene = scene;
+    
+    // Runway
+    const runwayCanvas = document.createElement('canvas');
+    runwayCanvas.width = 512;
+    runwayCanvas.height = 4096;
+    const ctx = runwayCanvas.getContext('2d');
+    ctx.fillStyle = '#2a2a2a';
+    ctx.fillRect(0,0,512,4096);
+    // Threshold
+    ctx.fillStyle = '#fff';
+    for(let i=0; i<10; i++) ctx.fillRect(50 + i*40, 100, 20, 100);
+    // Centerline
+    for(let i=0; i<50; i++) ctx.fillRect(250, 300 + i*80, 12, 40);
+    // Numbers
+    ctx.font = 'bold 200px Arial';
+    ctx.fillText('09', 150, 400);
+    ctx.save();
+    ctx.translate(256, 3800);
+    ctx.rotate(Math.PI);
+    ctx.fillText('27', -100, 0);
+    ctx.restore();
+    
+    const tex = new THREE.CanvasTexture(runwayCanvas);
+    tex.anisotropy = 16;
+    
+    const runway = new THREE.Mesh(
+      new THREE.PlaneGeometry(80, 4000),
+      new THREE.MeshStandardMaterial({ map: tex, roughness: 0.9 })
+    );
+    runway.rotation.x = -Math.PI/2;
+    runway.receiveShadow = true;
+    scene.add(runway);
+    
+    // Terrain
+    const terrainGeo = new THREE.PlaneGeometry(20000, 20000, 64, 64);
+    const pos = terrainGeo.attributes.position;
+    for(let i=0; i<pos.count; i++) {
+      const x = pos.getX(i), y = pos.getY(i);
+      const z = Math.sin(x*0.001)*50 + Math.cos(y*0.001)*50 + Math.random()*5;
+      pos.setZ(i, z);
+    }
+    terrainGeo.computeVertexNormals();
+    const terrain = new THREE.Mesh(
+      terrainGeo,
+      new THREE.MeshStandardMaterial({ color: 0x335533, roughness: 1 })
+    );
+    terrain.rotation.x = -Math.PI/2;
+    terrain.position.y = -2;
+    scene.add(terrain);
+    
+    // Lighting
+    const sun = new THREE.DirectionalLight(0xffffff, 2);
+    sun.position.set(100, 200, 100);
+    sun.castShadow = true;
+    sun.shadow.mapSize.width = 2048;
+    sun.shadow.mapSize.height = 2048;
+    sun.shadow.camera.near = 0.5;
+    sun.shadow.camera.far = 5000;
+    sun.shadow.camera.left = -2000;
+    sun.shadow.camera.right = 2000;
+    sun.shadow.camera.top = 2000;
+    sun.shadow.camera.bottom = -2000;
+    scene.add(sun);
+    
+    const ambient = new THREE.AmbientLight(0x404040);
+    scene.add(ambient);
+    
+    // Fog
+    scene.fog = new THREE.Fog(0x88ccff, 1000, 15000);
+    scene.background = new THREE.Color(0x88ccff);
+    
+    this.drones = [];
+  }
+  
+  spawnDrones(count) {
+    this.drones.forEach(d => this.scene.remove(d.mesh));
+    this.drones = [];
+    for(let i=0; i<count; i++) {
+      const angle = (i/count) * Math.PI * 2;
+      const dist = 3000;
+      const pos = new THREE.Vector3(Math.cos(angle)*dist, 1500, Math.sin(angle)*dist);
+      this.drones.push(new Drone(this.scene, pos));
+    }
+    return this.drones;
+  }
+}
+
+// ===== HUD =====
+class HUD {
+  constructor() {
+    this.canvas = document.getElementById('hud-canvas');
+    this.ctx = this.canvas.getContext('2d');
+    this.resize();
+    window.addEventListener('resize', () => this.resize());
+  }
+  
+  resize() {
+    this.canvas.width = window.innerWidth;
+    this.canvas.height = window.innerHeight;
+  }
+  
+  draw(aircraft, targets) {
+    const ctx = this.ctx;
+    const w = this.canvas.width;
+    const h = this.canvas.height;
+    ctx.clearRect(0, 0, w, h);
+    
+    // Settings
+    ctx.strokeStyle = '#0f0';
+    ctx.fillStyle = '#0f0';
+    ctx.lineWidth = 2;
+    ctx.font = '14px monospace';
+    
+    // Center cross
+    ctx.beginPath();
+    ctx.moveTo(w/2 - 20, h/2); ctx.lineTo(w/2 - 5, h/2);
+    ctx.moveTo(w/2 + 5, h/2); ctx.lineTo(w/2 + 20, h/2);
+    ctx.moveTo(w/2, h/2 - 20); ctx.lineTo(w/2, h/2 - 5);
+    ctx.moveTo(w/2, h/2 + 5); ctx.lineTo(w/2, h/2 + 20);
+    ctx.stroke();
+    
+    // Pitch ladder
+    const pitch = Math.asin(aircraft.quaternion.clone().invert().y) * RAD2DEG * 2; // approx
+    for(let p = -90; p <= 90; p += 10) {
+      if(Math.abs(p - pitch) < 30) {
+        const y = h/2 + (p - pitch) * 5;
+        ctx.beginPath();
+        ctx.moveTo(w/2 - 40, y); ctx.lineTo(w/2 - 10, y);
+        ctx.moveTo(w/2 + 10, y); ctx.lineTo(w/2 + 40, y);
+        ctx.fillText(p.toFixed(0), w/2 + 45, y);
+        ctx.stroke();
+      }
+    }
+    
+    // Target boxes
+    targets.forEach(t => {
+      const pos = t.mesh.position.clone();
+      pos.project(game.activeCamera);
+      if(pos.z < 1) {
+        const x = (pos.x + 1) * w/2;
+        const y = (-pos.y + 1) * h/2;
+        if(t.tagged) {
+          ctx.strokeStyle = '#00ff00';
+          ctx.fillStyle = '#00ff00';
+          ctx.fillText('TAGGED', x + 20, y);
+        } else {
+          ctx.strokeStyle = '#ff0000';
+        }
+        ctx.strokeRect(x - 20, y - 20, 40, 40);
+        ctx.strokeStyle = '#0f0'; // reset
+      }
+    });
+    
+    // Gear indicator
+    ctx.fillText('GEAR: ' + aircraft.gearState.toUpperCase(), 20, h - 100);
+    if(aircraft.gearPos < 0.9 && aircraft.gearPos > 0.1) ctx.fillText('MOVING...', 20, h - 80);
+  }
+}
+
+// ===== PROJECTILES =====
+class SpikeProjectile {
+  constructor(pos, vel, scene) {
+    this.mesh = new THREE.Mesh(
+      new THREE.SphereGeometry(0.5),
+      new THREE.MeshBasicMaterial({color: 0x00ffff})
+    );
+    this.mesh.position.copy(pos);
+    scene.add(this.mesh);
+    this.velocity = vel;
+    this.life = 5; // seconds
+    this.scene = scene;
+  }
+  
+  update(dt) {
+    this.mesh.position.add(this.velocity.clone().multiplyScalar(dt));
+    this.life -= dt;
+    if(this.life <= 0) {
+      this.scene.remove(this.mesh);
+      return false;
+    }
+    return true;
+  }
+  
+  checkHit(target) {
+    return this.mesh.position.distanceTo(target.mesh.position) < 20;
+  }
+}
+
+// ===== MAIN GAME =====
+class Game {
+  constructor() {
+    this.scene = new THREE.Scene();
+    this.renderer = new THREE.WebGLRenderer({ antialias: true });
+    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    this.renderer.shadowMap.enabled = true;
+    document.getElementById('canvas-container').appendChild(this.renderer.domElement);
+    
+    this.world = new World(this.scene);
+    this.aircraft = new Aircraft(this.scene);
+    this.input = new Input();
+    this.hud = new HUD();
+    
+    this.mode = 'free'; // free, training
+    this.score = 0;
+    this.targets = [];
+    this.projectiles = [];
+    this.paused = false;
+    
+    this.activeCamera = this.aircraft.chaseCam;
+    
+    this.laserActive = false;
+    this.laserTarget = null;
+    this.laserTime = 0;
+    this.spikeCooldown = 0;
+    
+    // Start position
+    this.reset();
+    
+    document.getElementById('loading').style.display = 'none';
+    
+    this.animate = this.animate.bind(this);
+    requestAnimationFrame(this.animate);
+  }
+  
+  setActiveCamera(cam) {
+    this.activeCamera = cam;
+  }
+  
+  setMode(mode) {
+    this.mode = mode;
+    document.getElementById('mode').textContent = mode.toUpperCase();
+    if(mode === 'training') {
+      this.targets = this.world.spawnDrones(4);
+      this.showMessage('TRAINING: TAG ALL DRONES');
+    } else {
+      this.targets.forEach(t => this.scene.remove(t.mesh));
+      this.targets = [];
+    }
+    this.score = 0;
+    this.updateScore();
+  }
+  
+  reset() {
+    this.aircraft.position.set(0, 5, 0);
+    this.aircraft.velocity.set(0, 0, 0);
+    this.aircraft.quaternion.set(0, 0, 0, 1);
+    this.aircraft.angularVelocity.set(0, 0, 0);
+    this.aircraft.gearState = 'down';
+    this.aircraft.gearPos = 1;
+    this.aircraft.currentThrust = 0;
+    
+    if(document.getElementById('airborne-start').checked) {
+      this.aircraft.position.set(0, 1000, -5000);
+      this.aircraft.velocity.set(0, 0, 200);
+      this.aircraft.gearState = 'up';
+      this.aircraft.gearPos = 0;
+      this.aircraft.controls.throttle = 0.8;
+      this.input.throttle = 0.8;
+    }
+  }
+  
+  togglePause() {
+    this.paused = !this.paused;
+    this.showMessage(this.paused ? 'PAUSED' : 'RESUMED');
+  }
+  
+  showMessage(text) {
+    const el = document.getElementById('message');
+    el.textContent = text;
+    el.style.opacity = 1;
+    setTimeout(() => el.style.opacity = 0, 2000);
+  }
+  
+  updateScore() {
+    document.getElementById('score').textContent = this.score;
+    document.getElementById('targets').textContent = this.targets.filter(t => t.tagged).length;
+  }
+  
+  updateCombat(dt) {
+    // Laser tagging
+    if(this.input.laser && this.mode === 'training') {
+      // Raycast from aircraft forward
+      const forward = new THREE.Vector3(0,0,1).applyQuaternion(this.aircraft.quaternion);
+      const ray = new THREE.Ray(this.aircraft.position, forward);
+      
+      let closest = null;
+      let minDst = 2000; // max laser range
+      
+      this.targets.forEach(t => {
+        if(t.tagged) return;
+        const toTarget = t.mesh.position.clone().sub(this.aircraft.position);
+        const dst = toTarget.length();
+        if(dst < minDst) {
+          // Check angle
+          toTarget.normalize();
+          const angle = forward.angleTo(toTarget);
+          if(angle < 0.1) { // ~6 degrees
+            closest = t;
+            minDst = dst;
+          }
+        }
+      });
+      
+      if(closest) {
+        this.laserTime += dt;
+        // Draw laser line
+        const pts = [this.aircraft.position.clone(), closest.mesh.position.clone()];
+        // Visual only - could add line geometry
+        if(this.laserTime > 2.0) {
+          closest.tagged = true;
+          this.score += 100;
+          this.showMessage('LASER TAG!');
+          this.laserTime = 0;
+          this.updateScore();
+        }
+      } else {
+        this.laserTime = 0;
+      }
+    } else {
+      this.laserTime = 0;
+    }
+    
+    // Data Spike
+    this.spikeCooldown = Math.max(0, this.spikeCooldown - dt);
+    if(this.input.spike && this.spikeCooldown <= 0 && this.mode === 'training') {
+      this.spikeCooldown = 3;
+      const forward = new THREE.Vector3(0,0,1).applyQuaternion(this.aircraft.quaternion);
+      const vel = this.aircraft.velocity.clone().add(forward.multiplyScalar(600));
+      const proj = new SpikeProjectile(this.aircraft.position.clone(), vel, this.scene);
+      this.projectiles.push(proj);
+      this.showMessage('DATA SPIKE');
+    }
+    
+    // Update projectiles
+    this.projectiles = this.projectiles.filter(p => {
+      const alive = p.update(dt);
+      if(!alive) return false;
+      
+      // Check hits
+      this.targets.forEach(t => {
+        if(!t.tagged && p.checkHit(t)) {
+          t.tagged = true;
+          this.score += 50;
+          this.showMessage('SPIKE HIT!');
+          this.updateScore();
+        }
+      });
+      return alive;
+    });
+  }
+  
+  animate() {
+    requestAnimationFrame(this.animate);
+    
+    const dt = 1/60;
+    
+    this.input.update();
+    
+    if(!this.paused) {
+      this.aircraft.update(dt, this.input);
+      this.world.drones.forEach(d => d.update(dt, this.aircraft.position));
+      this.updateCombat(dt);
+    }
+    
+    // Update HUD data
+    const speed = this.aircraft.velocity.length() * MPS2KTS;
+    const alt = this.aircraft.position.y * M2FT;
+    const hdg = (Math.atan2(this.aircraft.velocity.x, this.aircraft.velocity.z) * RAD2DEG + 360) % 360;
+    document.getElementById('ias').textContent = speed.toFixed(0);
+    document.getElementById('alt').textContent = alt.toFixed(0);
+    document.getElementById('hdg').textContent = hdg.toFixed(0);
+    
+    const g = this.aircraft.velocity.clone().sub(this.aircraft.lastVelocity || this.aircraft.velocity).length() / dt / 9.81 + 1;
+    document.getElementById('gforce').textContent = g.toFixed(1);
+    this.aircraft.lastVelocity = this.aircraft.velocity.clone();
+    
+    this.hud.draw(this.aircraft, this.targets);
+    this.renderer.render(this.scene, this.activeCamera);
+  }
+}
+
+const game = new Game();
+window.game = game; // expose for UI
+window.aircraft = game.aircraft;
+
+// Prevent arrow key scrolling
+window.addEventListener('keydown', (e) => {
+  if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].indexOf(e.key) > -1) {
+    e.preventDefault();
+  }
+});
+</script>
+</body>
+</html>
