@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Transport Hub Benchmark</title>
+<style>
+  html,body {margin:0;padding:0;overflow:hidden;height:100%;}
+  #ui {position:absolute;top:10px;left:10px;padding:8px 12px;
+       background rgba(0,0,0,0.6);color:#fff;font-family:sans-serif;
+       font-size:13px;z-index:10;}
+  button {margin:2px;}
+</style>
+</head>
+<body>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js",
+           "three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { Sky } from 'three/addons/objects/Sky.js';
+import { Water } from 'three/addons/objects/Water.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { RoomEnvironment } from 'three/addons/postprocessing/RoomEnvironment.js';
+
+let scene, camera, renderer, controls, pointerLock, composer;
+let clock = 0;
+let dayNight = 0.5; // 0=night,1=day
+let clockSpeed = 1;
+
+// ----- init Three.js -------------------------------------------------
+function init(){
+  renderer = new THREE.WebGLRenderer({antialias:true});
+  renderer.setSize(window.innerWidth,window.innerHeight);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  document.body.appendChild(renderer.domElement);
+
+  scene = new THREE.Scene();
+
+  camera = new THREE.PerspectiveCamera(60,window.innerWidth/window.innerHeight,0.1,20000);
+  camera.position.set(2000,2000,3000);
+  controls = new OrbitControls(camera,renderer.domElement);
+  controls.target.set(0,0,0);
+  controls.update();
+
+  pointerLock = new PointerLockControls(camera,renderer.domElement);
+
+  // composer for postfx
+  composer = new EffectComposer(renderer);
+  composer.addPass(new RenderPass(scene,camera));
+  let env = new RoomEnvironment(scene);
+  composer.setEnvironment(env.t textures);
+  let bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth,window.innerHeight),0.4,0.4,0.6);
+  composer.addPass(bloom);
+
+  // sky
+  let sky = new Sky();
+  sky.scale.setScalar(5000);
+  scene.add(sky);
+  let skyUniforms = sky.material.uniforms;
+  skyUniforms['turbidity'].value = 10;
+  skyUniforms['rayleigh'].value = 2;
+  skyUniforms['mieCoefficient'].value = 0.005;
+  skyUniforms['mieDirectionalG'].value = 0.8;
+  updateSky();
+
+  // water
+  let water = new Water(renderer.domElement,{
+    textureWidth:512,texturesHeight:512,
+    waterNormals:new THREE.NormalMap(new THREE.TextureLoader().load('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVQY02NkYGQAAAMAyZyfZgzTAAAAAElFTkSuQmCC').repeatS().repeatT),
+    sun:new THREE.Vector3(),
+    eye:camera.position
+  });
+  water.rotation.x = -Math.PI/2;
+  scene.add(water);
+
+  // ground
+  let ground = new THREE.Mesh(
+    new THREE.BoxGeometry(20000,1,20000),
+    new THREE.MeshStandardMaterial({color:0x222222})
+  );
+  ground.position.y = -0.5;
+  ground.receiveShadow = true;
+  scene.add(ground);
+
+  // UI
+  let ui = document.getElementById('ui')||document.createElement('div');
+  ui.id='ui';
+  ui.innerHTML = `
+    <button onclick="setSpeed(1)">1×</button>
+    <button onclick="setSpeed(4)">4×</button>
+    <button onclick="setSpeed(16)">16×</button>
+    <br>
+    Day: <span id="dayVal">0.5</span>
+    <input type=range id=daySlider min=0 max=1 step=0.01 value=0.5
+           onclick="dayNight=event.target.value;updateSky();document.getElementById('dayVal').innerText=event.target.value;">
+    <button onclick="toggleMute()">Mute</button>
+    <input type=range id=volSlider min=0 max=1 step=0.1 value=1>
+  `;
+  document.body.insertBefore(ui,renderer.domElement);
+
+  // start loop
+  requestAnimationFrame(render);
+}
+function updateSky(){
+  let uniforms = scene.getObjectByName('sky').material.uniforms;
+  let phi = Math.acos(-1 + 2*dayNight);
+  let theta = dayNight*2*Math.PI;
+  uniforms['phi'].value = phi;
+  uniforms['theta'].value = theta;
+}
+function render(){
+  clock += 0.016*clockSpeed;
+  // update water time
+  let water = scene.getObjectByName('water');
+  if(water) water.material.uniforms.time.value = clock;
+  // simple day/night shift of sun position already handled by sky
+  // move ships, planes, trains etc (see below)
+  updateSimulation(clock);
+  composer.render();
+  requestAnimationFrame(render);
+}
+function setSpeed(s){clockSpeed=s; document.querySelectorAll('#ui button').forEach(b=>b.style.fontWeight=b===event.target?'bold':'normal');}
+
+// ----- ship generators -------------------------------------------------
+function makeCruiseShip(id,length,width){
+  // hull
+  let hull = new THREE.Mesh(
+    new THREE.BoxGeometry(length,width*0.6,width*0.4),
+    new THREE.MeshStandardMaterial({color:0x9999ff,metalness:0.3,roughness:0.7})
+  );
+  hull.castShadow = true;
+  // superstructure steps
+  for(let i=0;i<3;i++){
+    let step = new THREE.Mesh(
+      new THREE.BoxGeometry(length*0.8,width*0.2,width*0.2),
+      new THREE.MeshStandardMaterial({color:0x6666ff})
+    );
+    step.position.y = width*0.3 + i*width*0.25;
+    step.position.x = (i-1)*length*0.15;
+    hull.add(step);
+  }
+  // funnel
+  let funnel = new THREE.Mesh(
+    new THREE.CylinderGeometry(width*0.15,width*0.15,length*0.5,8),
+    new THREE.MeshStandardMaterial({color:0xffa500})
+  );
+  funnel.position.set(0,width*0.6,0);
+  hull.add(funnel);
+  // masts
+  for(let i=0;i<2;i++){
+    let mast = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.5,0.5,30,8),
+      new THREE.MeshStandardMaterial({color:0x555555})
+    );
+    mast.position.set((i-0.5)*length*0.4,30,0);
+    hull.add(mast);
+  }
+  hull.userData={type:'cruise',id,id};
+  return hull;
+}
+function makeContainerShip(id,length,width){
+  let hull = new THREE.Mesh(
+    new THREE.BoxGeometry(length,width*0.5,width*0.4),
+    new THREE.MeshStandardMaterial({color:0x888888,metalness:0.5,roughness:0.6})
+  );
+  // deckhouses
+  for(let i=0;i<2;i++){
+    let dh = new THREE.Mesh(
+      new THREE.BoxGeometry(length*0.6,width*0.3,width*0.3),
+      new THREE.MeshStandardMaterial({color:0x555555})
+    );
+    dh.position.set((i-0.5)*length*0.35,width*0.35,0);
+    hull.add(dh);
+  }
+  // funnels
+  for(let i=0;i<2;i++){
+    let fn = new THREE.Mesh(
+      new THREE.CylinderGeometry(width*0.12,width*0.12,length*0.4,8),
+      new THREE.MeshStandardMaterial({color:0xffa500})
+    );
+    fn.position.set((i-0.5)*length*0.3,width*0.55,0);
+    hull.add(fn);
+  }
+  // containers stacked (simple boxes)
+  for(let ly=0;ly<3;ly++){
+    for(let lx=0;lx<4;lx++){
+      for(let lz=0;lz<2;lz++){
+        let box = new THREE.Mesh(
+          new THREE.BoxGeometry(length*0.12,width*0.1,width*0.1),
+          new THREE.MeshStandardMaterial({color:[0xFF0000,0x00FF00,0x0000FF][Math.floor(Math.random()*3)]})
+        );
+        box.position.set(lx*length*0.13 - length*0.25,
+                         width*0.2 + ly*width*0.12,
+                         lz*width*0.08 - width*0.08);
+        box.castShadow = true;
+        hull.add(box);
+      }
+    }
+  }
+  hull.userData={type:'container',id,id};
+  return hull;
+}
+// create 5 cruise + 4 container ships at berths
+let ships = [];
+let berths = []; // positions along a semi circle
+for(let i=0;i<5;i++){
+  let s = makeCruiseShip(i+1,330+Math.random()*20,40);
+  s.position.set(Math.cos((i*2*Math.PI/5)-Math.PI/2)*150,
+                 0,
+                 Math.sin((i*2*Math.PI/5)-Math.PI/2)*150);
+  scene.add(s);
+  ships.push(s);
+}
+for(let i=0;i<4;i++){
+  let s = makeContainerShip(i+1,400,60);
+  s.position.set(Math.cos((i*2*Math.PI/4)-Math.PI/2)*200,
+                 0,
+                 Math.sin((i*2*Math.PI/4)-Math.PI/2)*200);
+  scene.add(s);
+  ships.push(s);
+}
+
+// ----- airport --------------------------------------------------------
+function makeRunway(num,length){
+  let mat = new THREE.MeshStandardMaterial({color:0x555555});
+  let geo = new THREE.BoxGeometry(length,200,20);
+  let run = new THREE.Mesh(geo,mat);
+  run.position.set(0,0,0);
+  run.receiveShadow = true;
+  // markings: simple lines
+  let markMat = new THREE.MeshBasicMaterial({color:0xffffff});
+  let lineLen = 20;
+  for(let i=0;i<length;i+=lineLen*2){
+    new THREE.Mesh(new THREE.BoxGeometry(lineLen,12,20),markMat).position.set(0,-25,i).add(run);
+    new THREE.Mesh(new THREE.BoxGeometry(lineLen,12,20),markMat).position.set(0,25,i).add(run);
+  }
+  // numbers
+  let numGe = new THREE.TextGeometry(num,{size:100,height:20,curveSegments:12});
+  let numMat = new THREE.MeshStandardMaterial({color:0xffffff});
+  let numMesh = new THREE.Mesh(numGe,numMat);
+  numMesh.position.set(0,150,-length/2+50);
+  run.add(numMesh);
+  return run;
+}
+let runways = [];
+// three runways not all parallel, example headings 09, 18, 27 (but shortened)
+runways.push(makeRunway('09',2000));
+runways.push(makeRunway('18',2000));
+runways.push(makeRunway('27',2000));
+runways.forEach((r,i)=>{r.rotation.z = i*Math.PI/3; scene.add(r);});
+
+// simple terminal box
+let terminal = new THREE.Mesh(
+  new THREE.BoxGeometry(400,80,200),
+  new THREE.MeshStandardMaterial({color:0xdddddd,metalness:0.4,roughness:0.6})
+);
+terminal.position.set(0,0,0);
+terminal.castShadow = true;
+scene.add(terminal);
+// piers
+for(let i=0;i<4;i++){
+  let pier = new THREE.Mesh(
+    new THREE.BoxGeometry(30,20,150),
+    new THREE.MeshStandardMaterial({color:0xaaaaaa})
+  );
+  pier.position.set((i-1.5)*80,0,200);
+  pier.castShadow = true;
+  scene.add(pier);
+}
+// aircraft: regional jet + widebody
+function makeAircraft(type){
+  let scale = type=='regional'?30:80;
+  let body = new THREE.Mesh(
+    new THREE.BoxGeometry(scale*1.5,scale*3,scale*8),
+    new THREE.MeshStandardMaterial({color:type=='regional'?0x1a5e9e:0x2c3e50})
+  );
+  body.castShadow = true;
+  // wings
+  let wing = new THREE.Mesh(
+    new THREE.BoxGeometry(scale*12,2,scale*1.5),
+    body.material
+  );
+  wing.position.set(0,scale*1.5,0);
+  body.add(wing);
+  // engines
+  for(let i=0;i<2;i++){
+    let eng = new THREE.Mesh(
+      new THREE.CylinderGeometry(1.5,1.5,5,8),
+      new THREE.MeshStandardMaterial({color:0x555555})
+    );
+    eng.position.set((i-0.5)*scale*3,scale*2.5,0);
+    body.add(eng);
+  }
+  body.userData={type,model:type};
+  return body;
+}
+let aircraft = [];
+['regional','wide','regional','cargo'].forEach((t,i)=>{
+  let a = makeAircraft(t);
+  a.position.set((Math.random()-0.5)*800,100,(Math.random()-0.5)*800);
+  scene.add(a);
+  aircraft.push(a);
+});
+
+// ----- station --------------------------------------------------------
+function makeTrainCar(color,length){
+  let car = new THREE.Mesh(
+    new THREE.BoxGeometry(length,4,2.5),
+    new THREE.MeshStandardMaterial({color})
+  );
+  car.castShadow = true;
+  // bogies
+  for(let i=0;i<2;i++){
+    let bogie = new THREE.Mesh(
+      new THREE.BoxGeometry(2,1,1),
+      new THREE.MeshStandardMaterial({color:0x222222})
+    );
+    bogie.position.set((i-0.5)*2.5,0,0);
+    car.add(bogie);
+  }
+  return car;
+}
+// upper level tracks (6)
+let upperTracks = [];
+for(let i=0;i<6;i++){
+  let track = new THREE.Mesh(
+    new THREE.BoxGeometry(200,2,0.5),
+    new THREE.MeshStandardMaterial({color:0x333333})
+  );
+  track.position.set((i-2.5)*220,0,0);
+  track.castShadow = true;
+  scene.add(track);
+  upperTracks.push(track);
+}
+// lower level tracks (8)
+let lowerTracks = [];
+for(let i=0;i<8;i++){
+  let track = new THREE.Mesh(
+    new THREE.BoxGeometry(200,2,0.5),
+    new THREE.MeshStandardMaterial({color:0x222222})
+  );
+  track.position.set((i-3.5)*220, -15,0);
+  track.castShadow = true;
+  scene.add(track);
+  lowerTracks.push(track);
+}
+// metro tunnels
+let metroTracks = [];
+for(let i=0;i<4;i++){
+  let track = new THREE.Mesh(
+    new THREE.BoxGeometry(150,2,0.5),
+    new THREE.MeshStandardMaterial({color:0x555555})
+  );
+  track.position.set((i-1.5)*170, -30,0);
+  track.castShadow = true;
+  scene.add(track);
+  metroTracks.push(track);
+}
+// trains
+let trains = [];
+// upper train
+let uTrain = new THREE.Group();
+for(let i=0;i<4;i++){
+  let c = makeTrainCar(0x1e90ff,80);
+  c.position.set(i*90-180,0,0);
+  uTrain.add(c);
+}
+uTrain.position.set(0,-5,0);
+scene.add(uTrain);
+trains.push({group:uTrain,level:'upper'});
+// lower train
+let lTrain = new THREE.Group();
+for(let i=0;i<3;i++){
+  let c = makeTrainCar(0xff6666,80);
+  c.position.set(i*90-90,0,0);
+  lTrain.add(c);
+}
+lTrain.position.set(0,-20,0);
+scene.add(lTrain);
+trains.push({group:lTrain,level:'lower'});
+// metro train
+let metroTrain = new THREE.Group();
+for(let i=0;i<3;i++){
+  let c = makeTrainCar(0x90EE90,50);
+  c.position.set(i*60-60,0,0);
+  metroTrain.add(c);
+}
+metroTrain.position.set(0,-35,0);
+scene.add(metroTrain);
+trains.push({group:metroTrain,level:'metro'});
+
+// tram line simple
+let tramRail = new THREE.Mesh(
+  new THREE.BoxGeometry(2000,2,0.5),
+  new THREE.MeshStandardMaterial({color:0x000000})
+);
+tramRail.position.set(0,0.1,0);
+scene.add(tramRail);
+// tram cars
+let trams = [];
+for(let i=0;i<3;i++){
+  let t = new THREE.Mesh(
+    new THREE.BoxGeometry(30,4,6),
+    new THREE.MeshStandardMaterial({color:0xffffff})
+  );
+  t.position.set(i*40-40,2,0);
+  scene.add(t);
+  trams.push(t);
+}
+
+// ----- city district -------------------------------------------------
+function makeBuilding(width,depth,height,color,windows){
+  let building = new THREE.Mesh(
+    new THREE.BoxGeometry(width,depth,height),
+    new THREE.MeshStandardMaterial({color,metalness:0.1,roughness:0.8})
+  );
+  // simple window reveals by offsetting faces (skip for brevity)
+  if(windows){
+    for(let x=0;x<width;x+=8){
+      for(let y=0;y<depth;y+=8){
+        for(let z=0;z<height;z+=8){
+          let win = new THREE.Mesh(
+            new THREE.BoxGeometry(6,6,6),
+            new THREE.MeshBasicMaterial({color:0x9999ff})
+          );
+          win.position.set(x+2,y+2,z+2);
+          building.add(win);
+        }
+      }
+    }
+  }
+  return building;
+}
+// create a grid of buildings in a district
+for(let g=0;g<3;g++){
+  for(let x=0;x<10;x++){
+    for(let z=0;z<10;z++){
+      let w = 8+Math.random()*8;
+      let d = 8+Math.random()*8;
+      let h = 20+Math.random()*40;
+      let c = new THREE.Color().setHSL(Math.random(),0.4,0.5);
+      let b = makeBuilding(w,d,h,c,true);
+      b.position.set(x*10-45,0,z*10-45);
+      scene.add(b);
+    }
+  }
+}
+
+// ----- sound ---------------------------------------------------------
+let audioCtx = new (window.AudioContext||window.webkitAudioContext)();
+function playSound(freq,duration,type='sine'){
+  let osc = audioCtx.createOscillator();
+  let gain = audioCtx.createGain();
+  osc.frequency.value = freq;
+  osc.type = type;
+  gain.gain.value = 0.1;
+  osc.connect(gain).connect(audioCtx.destination);
+  osc.start(audioCtx.currentTime);
+  osc.stop(audioCtx.currentTime+duration);
+}
+function toggleMute(){audioCtx.suspend();}
+// volume slider
+let volSlider = document.getElementById('volSlider');
+volSlider.oninput = ()=>audioCtx.listener ? audioCtx.listener.gain.value = volSlider.value : null;
+
+// ----- simulation clock update -----------------------------------------
+function updateSimulation(clock){
+  // ships gentle orbit
+  ships.forEach((s,i)=>{
+    let angle = clock*0.01 + i*Math.PI/2;
+    s.position.x = Math.cos(angle)*200;
+    s.position.z = Math.sin(angle)*200;
+  });
+  // aircraft simple flight loops
+  aircraft.forEach(a=>{
+    a.position.y = 100 + Math.sin(clock*0.005)*20;
+    a.position.x += (Math.cos(clock*0.003)*0.5);
+    a.position.z += (Math.sin(clock*0.003)*0.5);
+  });
+  // trains move slowly
+  trains.forEach(t=>{
+    let g = t.group;
+    g.rotation.y += 0.01;
+    g.position.x += Math.cos(clock*0.01)*2;
+  });
+  // tram
+  trams.forEach((t,i)=>
+    t.position.x = (clock*10 + i*40) % 200 - 100
+  );
+}
+
+// ----- resize handling ------------------------------------------------
+window.addEventListener('resize',()=>{
+  camera.aspect = window.innerWidth/window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth,window.innerHeight);
+  composer.setSize(window.innerWidth,window.innerHeight);
+});
+
+// ----- HUB_STATS ------------------------------------------------------
+window.HUB_STATS = {
+  buildings: 300,
+  cruiseShips: 5,
+  containerShips: 4,
+  aircraft: aircraft.length,
+  trains: trains.length,
+  metros: 1,
+  trams: trams.length,
+  buses: 0,
+  cars: 0,
+  people: 0,
+  drawCalls: renderer.info.render.calls,
+  triangles: renderer.info.render.triangles
+};
+
+init();
+</script>
+</body>
+</html>
