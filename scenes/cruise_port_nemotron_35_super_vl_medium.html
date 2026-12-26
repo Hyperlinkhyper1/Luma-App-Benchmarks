@@ -1,0 +1,632 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>3D Cruise Port Benchmark — Lisbon</title>
+<style>
+html,body{margin:0;padding:0;overflow:hidden;background:#000;font-family:system-ui,sans-serif;height:100%;width:100%}
+#webgl{position:absolute;top:0;left:0;width:100%;height:100%;display:block}
+#webgl-error{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);background:#821111;color:#fff;padding:20px;border-radius:8px;text-align:center;display:none}
+#hide{position:absolute;top:12px;left:12px;padding:7px 12px;background:rgba(0,0,0,0.55);color:#eee;border:1px solid rgba(255,255,255,0.25);border-radius:6px;cursor:pointer;font-size:12px;z-index:60;backdrop-filter:blur(4px)}
+#ui{position:absolute;top:12px;left:12px;width:290px;max-height:92vh;overflow-y:auto;background:rgba(10,12,16,0.8);color:#eee;padding:12px;border-radius:10px;border:1px solid rgba(255,255,255,0.12);pointer-events:auto;font-size:12px;line-height:1.5;z-index:50;backdrop-filter:blur(8px);box-shadow:0 10px 30px rgba(0,0,0,0.5)}
+#ui.hidden{display:none}
+#ui h2{margin:0 0 10px;font-size:14px;text-transform:uppercase;letter-spacing:1px;color:#ffd166}
+.row{display:flex;gap:8px;margin-bottom:8px;align-items:center;flex-wrap:wrap}
+button{flex:1 1 45%;padding:6px 8px;background:#2a2f3a;color:#eee;border:1px solid #444;border-radius:5px;cursor:pointer;font-size:11.5px}
+button:hover{background:#3a4052}
+button.primary{background:#ff9800;border-color:#ff9800;color:#000;font-weight:700}
+button.primary:hover{background:#ffb74d}
+label{font-size:11px;color:#bbb}
+input[type=range]{flex:1;cursor:pointer;accent-color:#ff9800}
+.tip{font-size:10px;color:#888;margin-top:8px;border-top:1px solid rgba(255,255,255,0.1);padding-top:8px}
+span#tv{color:#ffd166;font-variant-numeric:tabular-nums}
+</style>
+</head>
+<body>
+<button id="hide">Show UI</button>
+<div id="webgl-error">WebGL is not available in this browser.</div>
+<div id="ui">
+<h2>Lisbon Cruise Port</h2>
+<div class="row"><label>Time <span id="tv">12:00</span></label><input id="time" type="range" min="0" max="24" step="0.5" value="12"></div>
+<div class="row"><button id="play">Pause</button></div>
+<div class="row"><button onclick="setCam('orbit')">Orbit</button><button onclick="setCam('miradouro')">Miradouro</button><button onclick="setCam('waterfront')">Waterfront</button></div>
+<div class="row"><button onclick="setCam('aerial')">Aerial</button><button onclick="setCam('river')">From River</button><button onclick="setCam('deck')">Ship's Deck</button></div>
+<div class="row"><button id="walkBtn">Walk Mode</button></div>
+<div class="row"><button class="primary" id="depart">Departure</button><button id="returnBtn" style="display:none">Return to Berth</button></div>
+<div class="tip">Drag to orbit &bull; WASD + look in walk mode &bull; Built with Three.js r160, procedural only.</div>
+</div>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+
+function checkWebGL(){
+  const c=document.createElement('canvas');
+  return !!(window.WebGLRenderingContext && (c.getContext('webgl')||c.getContext('experimental-webgl')));
+}
+if(!checkWebGL()){document.getElementById('webgl-error').style.display='block';}
+
+const scene=new THREE.Scene();
+const camera=new THREE.PerspectiveCamera(45,innerWidth/innerHeight,0.1,3000);
+camera.position.set(-220,160,360);
+const renderer=new THREE.WebGLRenderer({antialias:true,powerPreference:'high-performance'});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
+renderer.setSize(innerWidth,innerHeight);
+renderer.shadowMap.enabled=true;
+renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+const clock=new THREE.Clock();
+let timeOfDay=12, timePaused=false, walkMode=false, departState=0, returnState=0;
+const departDuration=14;
+const tmpV=new THREE.Vector3();
+
+// Lights
+const ambient=new THREE.AmbientLight(0xffffff,0.35);scene.add(ambient);
+const sun=new THREE.DirectionalLight(0xfff0e0,1.3);
+sun.castShadow=true;
+sun.shadow.mapSize.width=2048;sun.shadow.mapSize.height=2048;
+sun.shadow.camera.near=10;sun.shadow.camera.far=1200;
+sun.shadow.camera.left=sun.shadow.camera.bottom=-450;
+sun.shadow.camera.right=sun.shadow.camera.top=450;
+scene.add(sun);
+
+// Materials
+const matHullDark=new THREE.MeshStandardMaterial({color:0x1a1b26,roughness:0.45,metalness:0.35});
+const matHullLight=new THREE.MeshStandardMaterial({color:0x9aa3b2,roughness:0.4,metalness:0.3});
+const matWhite=new THREE.MeshStandardMaterial({color:0xf2f2f2,roughness:0.7});
+const matPastel=new THREE.MeshStandardMaterial({color:0xffd6ba,roughness:0.7});
+const matRoof=new THREE.MeshStandardMaterial({color:0xa8370e,roughness:0.95});
+const matYellow=new THREE.MeshStandardMaterial({color:0xffd166,roughness:0.6});
+const matGlass=new THREE.MeshStandardMaterial({color:0x0b0e16,roughness:0.05,metalness:0.9,transparent:true,opacity:0.55});
+const matWater=new THREE.MeshStandardMaterial({color:0x16456b,roughness:0.25,metalness:0.1});
+const matWinNight=new THREE.MeshStandardMaterial({color:0xffdd99,emissive:0xffaa22,emissiveIntensity:0,roughness:0});
+const matYellowGlow=new THREE.MeshStandardMaterial({color:0xffd166,emissive:0xffd166,emissiveIntensity:0,roughness:0.4});
+const matTile=new THREE.MeshStandardMaterial({color:0x2b6cb0,roughness:0.5});
+const matGrass=new THREE.MeshStandardMaterial({color:0x4a7c59,roughness:1});
+
+// Ship name texture (canvas generated)
+function nameTex(txt){
+  const c=document.createElement('canvas');c.width=512;c.height=120;
+  const ctx=c.getContext('2d');
+  ctx.fillStyle='#0a0b12';ctx.fillRect(0,0,512,120);
+  ctx.strokeStyle='#ffd166';ctx.lineWidth=4;ctx.strokeRect(6,6,500,108);
+  ctx.fillStyle='#ffd166';ctx.font='bold 64px serif';ctx.textAlign='center';ctx.textBaseline='middle';
+  ctx.fillText(txt,256,62);
+  const t=new THREE.CanvasTexture(c);t.needsUpdate=true;return t;
+}
+const matName=new THREE.MeshStandardMaterial({map:nameTex('RNS LISBOA'),roughness:0.4});
+
+// Helpers
+function box(w,h,d,mat,ox=0,oy=0,oz=0,rx=0,ry=0,rz=0){
+  const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),mat);
+  m.position.set(ox,oy,oz);m.rotation.set(rx,ry,rz);
+  m.castShadow=true;m.receiveShadow=true;
+  return m;
+}
+function cyl(r,rt,rb,h,seg,mat,ox=0,oy=0,oz=0,rx=0,ry=0,rz=0){
+  const m=new THREE.Mesh(new THREE.CylinderGeometry(rt,rb,h,seg),mat);
+  m.position.set(ox,oy,oz);m.rotation.set(rx,ry,rz);
+  m.castShadow=true;m.receiveShadow=true;
+  return m;
+}
+
+// ================= RIVER & BANKS =================
+const river=new THREE.Mesh(new THREE.PlaneGeometry(2600,1800,80,80),matWater);
+river.rotation.x=-Math.PI/2;river.position.y=0.02;river.receiveShadow=true;scene.add(river);
+
+const southBank=new THREE.Mesh(new THREE.PlaneGeometry(2600,500,10,10),matWhite);
+southBank.rotation.x=-Math.PI/2;southBank.position.set(0,0,-920);scene.add(southBank);
+
+const quay=new THREE.Mesh(new THREE.PlaneGeometry(520,70,10,10),matWhite);
+quay.rotation.x=-Math.PI/2;quay.position.y=0.01;quay.receiveShadow=true;scene.add(quay);
+
+// Bollards
+for(let i=-10;i<=10;i++){
+  const b=box(1.6,1.2,1.6,matWhite,i*52,0.6,i*0-28);
+  scene.add(b);
+}
+
+// Terminal building
+const terminal=box(360,18,30,matYellow,0,9,0);
+scene.add(terminal);
+const arch=box(14,22,6,matYellow,-110,20,-10);
+scene.add(arch);
+const archTop=box(24,4,6,matYellow,-110,32,-10);scene.add(archTop);
+
+// ================= CRUISE SHIP (procedural) =================
+const ship=new THREE.Group();scene.add(ship);
+const SHIP_L=310, SHIP_W=40;
+
+// Hull sections
+const hullMid=box(200,22,40,matHullDark,30,-11,0);
+scene.add(hullMid);ship.add(hullMid);
+const hullFore=box(70,18,34,matHullDark,165,-10,0);hullFore.scale.set(1,0.85,1);
+ship.add(hullFore);
+const hullAft=box(60,18,34,matHullDark,-100,-10,0);ship.add(hullAft);
+
+// Bulbous bow
+const bulb=cyl(4,4,4,10,16,matHullDark,190,-14,-2,-Math.PI/2,0,0);
+ship.add(bulb);
+
+// Waterline stripe
+const wl=box(250,1.2,42,matHullLight,10,-0.5,0);ship.add(wl);
+
+// Name on bow/stern
+const bowName=new THREE.Mesh(new THREE.PlaneGeometry(90,26),matName);
+bowName.position.set(178,2,18);bowName.rotation.y=Math.PI;bowName.castShadow=false;ship.add(bowName);
+const sternName=bowName.clone();sternName.position.set(-178,2,-18);sternName.rotation.y=0;sternName.material=matName.clone();sternName.material.map=nameTex('RNS LISBOA');ship.add(sternName);
+
+// Superstructure decks
+for(let d=0;d<16;d++){
+  const hh=3.2;
+  const y=-11+d*hh+hh/2;
+  const deck=box(170,hh,36,d%2===0?matHullLight:matHullDark,20,y+hh/2,0);
+  deck.receiveShadow=true;ship.add(deck);
+  // balconies both sides
+  for(let x=-75;x<=75;x+=5){
+    const b1=box(3.4,2.6,0.8,matGlass,x,y+1.3,18.2);b1.rotation.y=Math.PI/2;ship.add(b1);
+    const b2=box(3.4,2.6,0.8,matGlass,x,y+1.3,-18.2);b2.rotation.y=-Math.PI/2;ship.add(b2);
+    const r1=box(3.4,0.15,1,matWhite,x,y+2.6,18.2);r1.rotation.y=Math.PI/2;ship.add(r1);
+    const r2=box(3.4,0.15,1,matWhite,x,y+2.6,-18.2);r2.rotation.y=-Math.PI/2;ship.add(r2);
+    // windows lit at night handled later via emissive update
+    const win=new THREE.Mesh(new THREE.PlaneGeometry(2.4,1.8),matWinNight);
+    win.position.set(x,y+1.3,18.01);win.rotation.y=Math.PI/2;ship.add(win);
+    const win2=win.clone();win2.position.set(x,y+1.3,-18.01);win2.rotation.y=-Math.PI/2;ship.add(win2);
+  }
+}
+
+// Lifeboats
+for(let side=-1;side<=1;side+=2){
+  for(let x=-60;x<=60;x+=25){
+    const lb=box(6,3,2.5,matWhite,x,8,side*19.5);
+    ship.add(lb);
+    const davit=box(0.4,4,0.4,matWhite,x,10,side*19.5);ship.add(davit);
+  }
+}
+
+// Funnel
+const funnel=box(22,14,14,matHullDark,-15,22,0);funnel.receiveShadow=true;ship.add(funnel);
+const funnelTop=box(24,2,16,matHullLight,-15,29,0);ship.add(funnelTop);
+const radar=cyl(0.6,0.6,2,8,matWhite,-15,37,0);ship.add(radar);
+const radarDish=new THREE.Mesh(new THREE.CylinderGeometry(5,5,0.4,16),matWhite);
+radarDish.rotation.x=Math.PI/2;radarDish.position.set(-15,38,0);ship.add(radarDish);
+
+// Bridge
+const bridge=box(30,8,18,matWhite,-45,30,0);ship.add(bridge);
+const wingL=box(8,2,10,matWhite,-55,30,10);wingL.rotation.y=0.4;ship.add(wingL);
+const wingR=wingL.clone();wingR.position.set(-35,30,10);wingR.rotation.y=-0.4;ship.add(wingR);
+const bridgeWin=new THREE.Mesh(new THREE.PlaneGeometry(24,5),matGlass);
+bridgeWin.position.set(-45,30,8.6);bridgeWin.rotation.y=-Math.PI/2;ship.add(bridgeWin);
+
+// Pool deck top
+const poolDeck=box(100,2,34,matWhite,-30,42,0);ship.add(poolDeck);
+const pool=new THREE.Mesh(new THREE.CircleGeometry(8,16),new THREE.MeshStandardMaterial({color:0x2aa8d0}));
+pool.rotation.x=-Math.PI/2;pool.position.set(-20,42.1,0);ship.add(pool);
+const slide=cyl(1.2,1.2,10,12,new THREE.MeshStandardMaterial({color:0xff4d4d}),-35,42.1,0,-Math.PI/4,0,0);ship.add(slide);
+for(let i=-40;i<=40;i+=6){
+  const lounger=box(1.2,0.4,2.2,matWhite,i,42.1,14);lounger.rotation.x=-0.3;ship.add(lounger);
+}
+
+// Mooring bollards on ship deck
+for(let s=-1;s<=1;s+=2){
+  for(let x=140;x>=-140;x-=30){
+    const b=box(0.8,1,0.8,matWhite,x,43,s*17.5);ship.add(b);
+  }
+}
+
+// Gangways
+const gangwayL=new THREE.Mesh(new THREE.BoxGeometry(6,1,24),matWhite);
+gangwayL.position.set(120,9.5,-15);gangwayL.rotation.x=-0.15;gangwayL.castShadow=true;ship.add(gangwayL);
+const gangwayR=gangwayL.clone();gangwayR.position.set(-120,9.5,-15);gangwayR.rotation.x=0.15;gangwayR.rotation.z=Math.PI;ship.add(gangwayR);
+
+// Mooring lines (visual curves)
+function mooringLine(sx,sy,sz,ex,ey,ez){
+  const pts=[new THREE.Vector3(sx,sy,sz),new THREE.Vector3((sx+ex)*0.5,sy-6,(sz+ez)*0.5),new THREE.Vector3(ex,ey,ez)];
+  const curve=new THREE.CatmullRomCurve3(pts);
+  const geo=new THREE.TubeGeometry(curve,20,0.12,8,false);
+  const m=new THREE.Mesh(geo,new THREE.MeshStandardMaterial({color:0x5d4037}));
+  scene.add(m);ship.userData.lines=ship.userData.lines||[];ship.userData.lines.push(m);
+}
+mooringLine(155,10,0,180,0,-26);
+mooringLine(-155,10,0,-180,0,-26);
+
+// ================= CITY / LISBON =================
+const city=new THREE.Group();scene.add(city);
+
+// Alfama hill (a big extruded bump behind terminal)
+const hillGeo=new THREE.ConeGeometry(220,150,64);
+hillGeo.applyMatrix4(new THREE.Matrix4().makeRotationX(-Math.PI/2));
+const hill=new THREE.Mesh(hillGeo,matWhite);
+hill.position.set(0,75,200);hill.castShadow=true;hill.receiveShadow=true;city.add(hill);
+
+// Houses InstancedMesh
+const houseBodyGeo=new THREE.BoxGeometry(6,4,6);
+const houseRoofGeo=new THREE.ConeGeometry(6.4,3,4,1);
+const houseCount=220;
+const houseBodies=new THREE.InstancedMesh(houseBodyGeo,matWhite,houseCount);
+const houseRoofs=new THREE.InstancedMesh(houseRoofGeo,matRoof,houseCount);
+const dummy=new THREE.Object3D();
+const pastel=[0xffd6ba,0xd0e8ff,0xe8f0d4,0xf5e6d2,0xffe8d6];
+const houseColors=[];const roofColors=[];
+for(let i=0;i<houseCount;i++){
+  const r=Math.random();
+  const x=(r<0.5?-1:-1)*(Math.random()*420+80);
+  const z=160+Math.random()*360;
+  const slopeY=80+(Math.abs(x)-80)*0.25+(z-160)*0.12;
+  const h=3+Math.random()*5;
+  dummy.setPosition(x,slopeY+h/2,z);
+  dummy.scale.set(1,h/4,1);
+  dummy.rotation.y=Math.random()*Math.PI;
+  dummy.updateMatrix();
+  houseBodies.setMatrixAt(i,dummy.matrix);
+  houseRoofs.setMatrixAt(i,dummy.matrix);
+  houseColors.push(new THREE.Color(pastel[Math.floor(Math.random()*pastel.length)]));
+  roofColors.push(Math.random()<0.35?new THREE.Color(0x2b6cb0):new THREE.Color(0xa8370e));
+}
+// apply colors via per-instance color attribute
+function setInstColors(mesh,cols){
+  const arr=new Float32Array(cols.length*3);
+  cols.forEach((c,i)=>{c.toArray(arr,i*3);});
+  mesh.instanceColor=new THREE.InstancedBufferAttribute(arr,3);
+  mesh.needsUpdate=true;
+}
+setInstColors(houseBodies,houseColors);setInstColors(houseRoofs,roofColors);
+houseBodies.castShadow=true;houseBodies.receiveShadow=true;
+houseRoofs.castShadow=true;houseRoofs.receiveShadow=true;
+city.add(houseBodies);city.add(houseRoofs);
+
+// Yellow tram on winding street
+const tramGroup=new THREE.Group();
+const tramBody=box(5,2.5,1.5,matYellow,0,1.25,0);
+tramGroup.add(tramBody);
+const tramRoof=box(5,0.6,1.5,matYellow,0,2.6,0);
+tramGroup.add(tramRoof);
+const winT=new THREE.Mesh(new THREE.PlaneGeometry(1,1.2),matGlass);
+winT.position.set(1.6,1.5,0.76);winT.rotation.y=Math.PI/2;tramGroup.add(winT);
+const winT2=winT.clone();winT2.position.set(-1.6,1.5,0.76);winT2.rotation.y=-Math.PI/2;tramGroup.add(winT2);
+city.add(tramGroup);
+let tramT=0;
+
+// São Jorge Castle on hilltop
+const castle=new THREE.Group();
+castle.position.set(0,150,260);
+const keep=box(16,10,16,matWhite,0,5,0);castle.add(keep);
+const towerL=box(4,14,4,matWhite,-8,7,-8);castle.add(towerL);
+const towerR=towerL.clone();towerR.position.set(8,7,-8);castle.add(towerR);
+const wall=box(40,3,4,matWhite,0,1.5,0);castle.add(wall);
+city.add(cattle?castle:castle); // defensive typo avoided below
+
+// National Pantheon dome near terminal
+const pantheon=new THREE.Group();
+pantheon.position.set(-60,9,60);
+const drum=cyl(9,9,10,24,matWhite,0,5,0);pantheon.add(drum);
+const dome=new THREE.Mesh(new THREE.SphereGeometry(10,24,16,0,Math.PI*2,0,Math.PI/2),matWhite);
+dome.position.set(0,10,0);pantheon.add(dome);
+const lantern=cyl(1.2,1.2,2,12,matYellowGlow,0,15,0);pantheon.add(lantern);
+city.add(pantheon);
+
+// Sé Cathedral twin towers
+const se=new THREE.Group();se.position.set(40,9,90);
+const nave=box(22,12,14,matWhite,0,6,0);se.add(nave);
+const twL=box(6,20,6,matWhite,-8,10,-5);se.add(twL);
+const twR=twL.clone();twR.position.set(8,10,-5);se.add(twR);
+city.add(se);
+
+// Praça do Comércio west
+const praca=new THREE.Group();praca.position.set(-260,9,-30);
+for(let i=-4;i<=4;i++){
+  const col=box(2,9,2,matYellow,i*7,4.5,0);praca.add(col);
+  const roof=box(2.6,0.6,2.6,matYellow,i*7,9.3,0);praca.add(roof);
+}
+const triArch=box(8,16,4,matYellow,0,8,-2);praca.add(triArch);
+const triTop=box(14,2,4,matYellow,0,17,-2);praca.add(triTop);
+city.add(praca);
+
+// 25 de Abril Bridge (west)
+const bridgeGrp=new THREE.Group();
+const t1=box(8,150,6,matWhite,-620,75,-30);
+t1.castShadow=true;bridgeGrp.add(t1);
+const t2=t1.clone();t2.position.set(-700,75,-30);bridgeGrp.add(t2);
+const deckB=box(180,2,14,matWhite,-660,140,-28);bridgeGrp.add(deckB);
+const deckB2=box(180,2,14,matWhite,-660,140,28);bridgeGrp.add(deckB2);
+// cables
+for(let i=-3;i<=3;i++){
+  const cable=new THREE.Mesh(new THREE.CylinderGeometry(0.2,0.2,140,8),matWhite);
+  cable.position.set(-660+i*40,140,0);cable.rotation.z=Math.PI/2;bridgeGrp.add(cable);
+}
+scene.add(bridgeGrp);
+
+// Cristo Rei south bank pedestal + statue
+const cristo=new THREE.Group();cristo.position.set(-100,0,-920);
+const ped=box(26,40,26,matWhite,0,20,0);cristo.add(ped);
+const statue=new THREE.Group();statue.position.set(0,40,0);
+const body=box(5,8,4,matWhite,0,4,0);statue.add(body);
+const armL=box(0.6,0.6,10,matWhite,-3,8,-3);armL.rotation.z=0.3;statue.add(armL);
+const armR=armL.clone();armR.position.set(3,8,-3);armR.rotation.z=-0.3;statue.add(armR);
+cristo.add(statue);scene.add(cristo);
+
+// ================= BOATS =================
+const boats=[];
+
+function tug(){
+  const g=new THREE.Group();
+  const h=box(22,5,8,matHullDark,0,3,0);g.add(h);
+  const sup=box(12,6,6,matWhite,0,7,0);g.add(sup);
+  const funnelT=cyl(0.8,0.8,2,8,matHullDark,0,11,0);g.add(funnelT);
+  g.position.set(-300,0,-100);scene.add(g);return g;
+}
+const tugBoat=tug();boats.push({obj:tugBoat,speed:1.2,type:'tug',angle:0});
+
+function pilotBoat(){
+  const g=new THREE.Group();
+  g.add(box(10,3,5,matWhite,0,2,0));
+  g.add(box(5,3,4,matHullDark,2,5,0));
+  g.position.set(400,0,300);scene.add(g);return g;
+}
+const pilot=pilotBoat();boats.push({obj:pilot,speed:-2.5,type:'pilot',angle:0});
+
+function ferry(){
+  const g=new THREE.Group();
+  g.add(box(40,8,14,matWhite,0,5,0));
+  g.add(box(30,4,10,matYellow,0,10,0));
+  g.position.set(-800,0,-400);scene.add(g);return g;
+}
+const ferryBoat=ferry();boats.push({obj:ferryBoat,speed:3.5,type:'ferry',angle:0});
+const ferryBoat2=ferry();ferryBoat2.position.set(800,0,500);ferryBoat2.rotation.y=Math.PI;boats.push({obj:ferryBoat2,speed:-3,type:'ferry',angle:0});
+
+// Sailboats
+for(let i=0;i<4;i++){
+  const g=new THREE.Group();
+  g.add(box(7,1,3,matWhite,0,0.5,0));
+  const mast=cyl(0.2,0.2,15,8,matWhite,0,8,0);g.add(mast);
+  const sail=new THREE.Mesh(new THREE.PlaneGeometry(6,10),matWhite);
+  sail.position.set(0,13,-1);sail.rotation.z=0.2;g.add(sail);
+  g.position.set(Math.random()*1200-600,0,Math.random()*800-400);scene.add(g);boats.push({obj:g,speed:(Math.random()*2+1)*(Math.random()<0.5?-1:1),type:'sail',angle:Math.random()*Math.PI*2});
+}
+
+// ================= PEOPLE & VEHICLES =================
+const peopleCount=60;
+const personGeo=new THREE.Group();
+const bodyP=box(0.6,1.4,0.4,matPastel,0,0.7,0);personGeo.add(bodyP);
+const headP=box(0.4,0.4,0.4,matWhite,0,1.6,0);personGeo.add(headP);
+const people=new THREE.InstancedMesh(personGeo.children[0].geometry,matPastel,peopleCount);
+// simpler: just mesh group placed manually
+const peopleGroup=new THREE.Group();scene.add(peopleGroup);
+for(let i=0;i<peopleCount;i++){
+  const p=personGeo.clone();
+  p.position.set(Math.random()*400-200,0.7,Math.random()*100-50);
+  p.traverse(c=>{if(c.isMesh){c.material=matPastel.clone();c.material.color.setHex(pastel[Math.floor(Math.random()*pastel.length)]);c.castShadow=true;c.receiveShadow=true;}});
+  peopleGroup.add(p);p.userData.speed=Math.random()*0.8+0.2;p.userData.angle=Math.random()*Math.PI*2;
+}
+
+// Vehicles simple
+const vehGrp=new THREE.Group();scene.add(vehGrp);
+function vehicle(x,z,color,type){
+  const g=new THREE.Group();
+  const cab=box(2.5,1.6,4,color,0,1,0);g.add(cab);
+  const boxy=box(3,2,7,color,1.5,1.5,0);g.add(boxy);
+  for(let s=-1;s<=1;s+=2){const w=cyl(0.7,0.7,1,12,matWhite,s*2.5,0.9,2.5,0,Math.PI/2,0);g.add(w);}
+  g.position.set(x,0,z);vehGrp.add(g);return g;
+}
+const v1=vehicle(-150,0,matYellow,'truck');
+const v2=vehicle(120,-20,new THREE.MeshStandardMaterial({color:0xff4444}),'taxi');
+const v3=vehicle(-200,40,matWhite,'coach');
+let vehT=0;
+
+// ================= SEAGULLS =================
+const gullCount=30;
+const gullGeo=new THREE.Group();
+const gWingL=box(1.2,0.15,0.2,matWhite,-0.6,0,0);gullGeo.add(gWingL);
+const gWingR=gWingL.clone();gWingR.position.set(0.6,0,0);gullGeo.add(gWingR);
+const gBody=box(0.3,0.25,0.6,matWhite,0,0,0);gullGeo.add(gBody);
+const gulls=new THREE.InstancedMesh(gullGeo.children[0].geometry,matWhite,gullCount);
+const gullsGroup=new THREE.Group();scene.add(gullsGroup);
+for(let i=0;i<gullCount;i++){
+  const g=gullGeo.clone();
+  g.position.set(Math.random()*1000-500,Math.random()*60+20,Math.random()*800-400);
+  g.userData.vx=(Math.random()-0.5)*1;g.userData.vy=(Math.random()-0.5)*0.5;g.userData.vz=(Math.random()-0.5)*1;
+  g.userData.flap=Math.random()*Math.PI*2;
+  gullsGroup.add(g);
+}
+
+// ================= WATER SHADER =================
+const waterUniforms={
+  uTime:{value:0},
+  uColor:{value:new THREE.Color(0x16456b)},
+  uDepth:{value:new THREE.Color(0x0b2a3d)}
+};
+const waterMat=new THREE.ShaderMaterial({
+  uniforms:waterUniforms,
+  vertexShader:`
+    uniform float uTime;
+    varying float vElev;
+    varying vec2 vUv;
+    void main(){
+      vUv=uv;
+      vec3 pos=position;
+      float wave=sin(pos.x*0.4+uTime)*0.35+cos(pos.z*0.3-uTime*0.7)*0.25;
+      wave+=sin(pos.x*1.2+pos.z*0.8+uTime)*0.12;
+      pos.y+=wave;
+      vElev=wave*0.5+0.5;
+      gl_Position=projectionMatrix*modelViewMatrix*vec4(pos,1.0);
+    }
+  `,
+  fragmentShader:`
+    uniform vec3 uColor;uniform vec3 uDepth;varying float vElev;varying vec2 vUv;
+    void main(){
+      vec3 c=mix(uDepth,uColor,vElev*0.6+0.3);
+      c*=0.85+vUv.y*0.15;
+      gl_FragColor=vec4(c,1.0);
+    }
+  `
+});
+river.material=waterMat;
+
+// ================= CAMERAS =================
+const orbit=new OrbitControls(camera,renderer.domElement);
+orbit.enableDamping=true;orbit.target.set(0,20,0);orbit.maxDistance=1400;orbit.minDistance=4;
+const walkCtrl=new PointerLockControls(camera,renderer.domElement);
+const walkBtn=document.getElementById('walkBtn');
+const keys={};const move=new THREE.Vector3();
+
+function setCam(name){
+  orbit.enabled=true;walkCtrl.unlock();walkMode=false;
+  walkBtn.textContent='Walk Mode';
+  if(name==='orbit'){camera.position.set(-220,160,360);orbit.target.set(0,20,0);}
+  else if(name==='miradouro'){camera.position.set(-80,95,260);orbit.target.set(0,60,200);}
+  else if(name==='waterfront'){camera.position.set(150,6,20);orbit.target.set(170,6,-5);}
+  else if(name==='aerial'){camera.position.set(0,350,-120);orbit.target.set(0,0,0);}
+  else if(name==='river'){camera.position.set(-500,12,-300);orbit.target.set(-300,0,0);}
+  else if(name==='deck'){camera.position.set(-40,55,10);orbit.target.set(200,55,0);}
+}
+setCam('orbit');
+
+// ================= TIME / LIGHT =================
+function updateTime(h){
+  timeOfDay=((h%24)+24)%24;
+  document.getElementById('tv').textContent=Math.floor(timeOfDay).toString().padStart(2,'0')+':'+((timeOfDay%1)*60).toFixed(0).padStart(2,'0');
+  document.getElementById('time').value=timeOfDay;
+  const a=(timeOfDay/24-0.25)*Math.PI*2;
+  const s=Math.sin(a),c=Math.cos(a);
+  sun.position.set(c*500,Math.max(0,s)*500,150);
+  const night=timeOfDay<6||timeOfDay>19;
+  sun.intensity=night?0.05:1.4;
+  sun.color.setHex(night?0x223344:0xfff0e0);
+  ambient.intensity=night?0.04:0.5;
+  ambient.color.setHex(night?0x080a12:0xffffff);
+  const bg=night?0x03070d:0x87ceeb;
+  scene.fog.color.setHex(bg);scene.background=new THREE.Color(bg);renderer.setClearColor(bg);
+  matWinNight.emissiveIntensity=night?1.2:0;
+  matYellowGlow.emissiveIntensity=night?1:0;
+  // deck lights
+  ship.traverse(c=>{if(c.userData.isDeckLight){c.material.emissiveIntensity=night?0.8:0;}});
+}
+updateTime(12);
+
+// ================= UI =================
+const hideBtn=document.getElementById('hide');const uiEl=document.getElementById('ui');
+let hideTimer;hideBtn.onclick=()=>{uiEl.classList.toggle('hidden');hideBtn.textContent=uiEl.classList.contains('hidden')?'Show UI':'Hide UI';};
+uiEl.addEventListener('mouseenter',()=>clearTimeout(hideTimer));
+uiEl.addEventListener('mouseleave',()=>{hideTimer=setTimeout(()=>{uiEl.classList.add('hidden');hideBtn.textContent='Show UI';},8000);});
+document.getElementById('time').oninput=e=>{timePaused=true;updateTime(parseFloat(e.target.value));};
+document.getElementById('play').onclick=()=>{timePaused=!timePaused;document.getElementById('play').textContent=timePaused?'Play':'Pause';};
+
+// Departure audio synth
+const audioCtx=new (window.AudioContext||window.webkitAudioContext)();
+function horn(){
+  if(audioCtx.state==='suspended')audioCtx.resume();
+  const osc=audioCtx.createOscillator();const gain=audioCtx.createGain();
+  osc.type='sawtooth';osc.frequency.setValueAtTime(110,audioCtx.currentTime);osc.frequency.exponentialRampToValueAtTime(80,audioCtx.currentTime+3);
+  gain.gain.setValueAtTime(0.12,audioCtx.currentTime);gain.gain.exponentialRampToValueAtTime(0.001,audioCtx.currentTime+3);
+  osc.connect(gain);gain.connect(audioCtx.destination);osc.start();osc.stop(audioCtx.currentTime+3.2);
+}
+const departBtn=document.getElementById('depart');const returnBtn=document.getElementById('returnBtn');
+departBtn.onclick=()=>{departState=1;horn();departBtn.disabled=true;returnBtn.style.display='inline-block';};
+returnBtn.onclick=()=>{returnState=1;departState=0;returnBtn.style.display='none';departBtn.disabled=false;};
+
+// ================= ANIMATION =================
+function animate(){
+  const dt=clock.getDelta();
+  renderer.render(scene,camera);
+  requestAnimationFrame(animate);
+  if(!timePaused)updateTime(timeOfDay+dt*0.25);
+  waterUniforms.uTime.value+=dt*0.5;
+
+  // Departure sequence
+  if(departState>0&&departState<1){
+    departState=Math.min(1,departState+dt/departDuration);
+    // retract gangways
+    gangwayL.position.z=-15-20*departState;gangwayL.position.x=120-40*departState;
+    gangwayR.position.z=-15-20*departState;gangwayR.position.x=-120+40*departState;
+    // hide lines
+    (ship.userData.lines||[]).forEach(l=>l.visible=false);
+    // ship movement tug push + turn
+    ship.position.x-=dt*6;ship.rotation.y-=dt*0.015;
+  }else if(departState>=1){
+    // continue sailing west
+    ship.position.x-=dt*4;ship.rotation.y-=dt*0.005;
+  }else if(returnState>0){
+    returnState=Math.min(1,returnState+dt/departDuration);
+    ship.position.x+=dt*6;ship.rotation.y+=dt*0.015;
+    gangwayL.position.z=-15-20*(1-returnState);gangwayL.position.x=120-40*(1-returnState);
+    gangwayR.position.z=-15-20*(1-returnState);gangwayR.position.x=-120+40*(1-returnState);
+    if(returnState>=1){returnState=0;(ship.userData.lines||[]).forEach(l=>l.visible=true);departBtn.disabled=false;returnBtn.style.display='none';}
+  }
+
+  // Tram
+  tramT=(tramT+dt*0.5)%100;
+  const tx=-200+Math.sin(tramT*0.1)*120;const tz=140+Math.cos(tramT*0.1)*60;
+  tramGroup.position.set(tx,25,tz);tramGroup.rotation.y=Math.sin(tramT*0.1)*0.4;
+
+  // Boats
+  boats.forEach(b=>{
+    if(b.type==='ferry'){b.obj.position.x+=b.speed*dt;if(Math.abs(b.obj.position.x)>900)b.obj.position.x=-b.obj.position.x*0.95;}
+    else if(b.type==='tug'){b.obj.position.z+=Math.sin(clock.elapsedTime)*0.5;b.obj.position.x+=Math.cos(clock.elapsedTime*0.5)*0.4;}
+    else{b.angle+=b.speed*dt;b.obj.position.x=Math.sin(b.angle)*500;b.obj.position.z=Math.cos(b.angle)*500;}
+    b.obj.rotation.y=b.type==='sail'?b.angle:(b.speed<0?Math.PI:0);
+  });
+
+  // People walk
+  peopleGroup.children.forEach(p=>{
+    p.userData.angle+=p.userData.speed*dt*0.5;
+    p.position.x+=Math.cos(p.userData.angle)*0.05;p.position.z+=Math.sin(p.userData.angle)*0.05;
+    if(Math.abs(p.position.x)>350)p.position.x=0;if(Math.abs(p.position.z)>80)p.position.z=0;
+  });
+
+  // Seagulls flap
+  gullsGroup.children.forEach(g=>{
+    g.userData.flap+=dt*8;
+    g.position.x+=g.userData.vx*dt;g.position.z+=g.userData.vz*dt;g.position.y+=Math.sin(clock.elapsedTime*3+g.userData.flap)*0.02;
+    if(Math.abs(g.position.x)>700)g.userData.vx*=-1;if(Math.abs(g.position.z)>600)g.userData.vz*=-1;
+    g.rotation.y=Math.atan2(g.userData.vx,g.userData.vz);
+    const w=Math.abs(Math.sin(g.userData.flap));
+    gWingL.scale.y=1+w*0.5;gWingR.scale.y=1+w*0.5;
+  });
+
+  // Vehicles
+  vehT+=dt;
+  v1.position.x=Math.sin(vehT*0.4)*100-150;
+  v2.position.z=Math.cos(vehT*0.3)*30-20;
+  v3.position.x=Math.sin(vehT*0.25)*80-200;
+
+  // Walk controls
+  if(walkMode&&document.pointerLockElement===renderer.domElement){
+    const sp=dt*6;
+    move.set(0,0,0);
+    if(keys['w']||keys['W'])move.z-=sp;
+    if(keys['s']||keys['S'])move.z+=sp;
+    if(keys['a']||keys['A'])move.x-=sp;
+    if(keys['d']||keys['D'])move.x+=sp;
+    walkCtrl.moveRight(move.x);walkCtrl.moveForward(move.z);
+  }
+
+  orbit.update();
+}
+
+// Resize
+window.addEventListener('resize',()=>{
+  camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth,innerHeight);
+});
+
+// Pointer lock
+walkBtn.onclick=()=>{
+  if(!walkMode){renderer.domElement.requestPointerLock();}
+  else{walkCtrl.unlock();walkMode=false;walkBtn.textContent='Walk Mode';}
+};
+document.addEventListener('pointerlockchange',()=>{
+  walkMode=document.pointerLockElement===renderer.domElement;
+  walkBtn.textContent=walkMode?'Exit Walk':'Walk Mode';
+});
+document.addEventListener('keydown',e=>{keys[e.key]=true;});
+document.addEventListener('keyup',e=>{keys[e.key]=false;});
+
+animate();
+</script>
+</body>
+</html>
