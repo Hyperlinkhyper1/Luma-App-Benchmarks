@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>3D Sports Car Benchmark</title>
+  <script type="importmap">
+    {"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/ addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+  </script>
+  <style> body { margin:0; overflow:hidden; } canvas { display:block; } .ui { position: absolute; top:10px; left:10px; background:#222; color:#fff; padding:5px; border-radius:3px; opacity:0.85; z-index:2; } </style>
+</head>
+<body>
+  <div class="ui">
+    <button id="drBtn">DRIVE</button>
+    <button id="showBtn">SHOWROOM</button>
+    <select id="paintSel">
+      <option value="0xFF0000">Red</option>
+      <option value="0x0000FF">Blue</option>
+      <option value="0x008800">Green</option>
+      <option value="0xCCCC00">Matte</option>
+      <option value="0xAAAA00">Metallic</option>
+      <option value="0xFF0000">Ruby</option>
+    </select>
+    <button id="doorBtn">Toggle Doors</button>
+    <button id="headBtn">Headlights</button>
+    <button id="xRayBtn">X-RAY</button>
+  </div>
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/controls/OrbitControls.js';
+    
+    let mode = 'showroom'; // or 'test'
+    let exploded = false;
+    let engineSoundEnabled = false;
+    let speed = 0;
+    let angle = 0;
+    // physics for test drive
+    // state: throttle (W): throttle = 10 km/h per second if pressed, brake (S): deceleration -10 km/h per second, steer (A/D): max 15 deg turning per second;
+    let throttle = 0, brake = 0, steer = 0;
+    
+    let carWrap, plane, floor, controls, scene, camera, renderer, clock, anim;
+    clock = new THREE.Clock();
+    const audioCtx = new AudioContext();
+    let osc;
+    
+    function init() {
+      scene = new THREE.Scene();
+      camera = new THREE.PerspectiveCamera(45, window.innerWidth/window.innerHeight, 0.1, 1000);
+      camera.position.set(0,2,8);
+      camera.lookAt(0,0,0);
+      renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.outputEncoding = THREE.sRGBEncoding;
+      document.body.appendChild(renderer.domElement);
+      controls = new OrbitControls(camera, renderer.domElement);
+      controls.enableDamping = true;
+      controls.target.set(0,0,0);
+      floor = new THREE.Mesh(new THREE.PlaneGeometry(20,20), new THREE.MeshPhysicalMaterial({color:0x333333, metalness:0.3}));
+      floor.rotation.x = -Math.PI/2;
+      floor.position.y = 0;
+      scene.add(floor);
+      
+      // Ambient light and directional light for showroom.
+      const amb = new THREE.AmbientLight(0x222222);
+      scene.add(amb);
+      const dir = new THREE.DirectionalLight(0xffffff);
+      dir.position.set(5,10,5);
+      scene.add(dir);
+      
+      // procedural env map:
+      const cubeTexture = generateCubeEnv(64);
+      scene.environment = cubeTexture;
+      
+      // Create Car
+      carWrap = new THREE.Group();
+      createCarBody();
+      createInterior();
+      createExtras();
+      addWheels();
+      createRearWing();
+      scene.add(carWrap);
+      
+      // Audio listener
+      const listener = new THREE.AudioListener();
+      camera.add(listener);
+      
+      window.addEventListener('resize', onWindowResize, false);
+      document.getElementById('drBtn').addEventListener('click', startDrive);
+      document.getElementById('showBtn').addEventListener('click', function(){ mode='showroom'; setCarConfig(); });
+      document.getElementById('doorBtn').addEventListener('click', toggleDoors);
+      document.getElementById('headBtn').addEventListener('click', toggleHeadlights);
+      document.getElementById('xRayBtn').addEventListener('click', toggleXR);
+      document.documentElement.addEventListener('keydown', keyDownHandler, false);
+      document.documentElement.addEventListener('keyup', keyUpHandler, false);
+      return renderer.domElement;
+    }
+    
+    function onWindowResize() {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    }
+    
+    function startDrive() {
+      mode='test';
+      engineSoundOn();
+    }
+    
+    function toggleDoors() {
+      // Simple door open/close animation: rotate door planes.
+      let t = 40; // 40 rad/sec
+      // For simplicity, toggle door group if exists, but we haven't separated door meshes.
+      exploded = !exploded;
+      updateCarConfig();
+    }
+    
+    function toggleHeadlights() {
+      // toggle headlight intensity on car headlight mesh.
+      // For simplicity, toggle material emissive property.
+      let lights = scene.children.filter(o=> o.name && o.name.includes('headlight'));
+      for(let l of lights){
+         l.material.emissive.lerp(l.material.emissive.lerp(Y)); Not as simple.
+         // simple: if red, then disable, if disabled, enable.
+         l.visible = !l.visible;
+      }
+    }
+    
+    function toggleXR(){
+      exploded = !exploded;
+      updateCarConfig();
+    }
+    
+    function keyDownHandler(e) {
+      if(mode=='test'){
+        switch(e.code){
+          case 'KeyW': throttle=1; break;
+          case 'KeyS': brake=1; break;
+          case 'ArrowLeft': steer=-1; break;
+          case 'ArrowRight': steer=1; break;
+          case 'Space': brake=0.5; break;
+          case 'KeyQ': break;
+          case 'KeyE': break;
+        }
+      }
+    }
+    
+    function keyUpHandler(e){
+      if(mode=='test'){
+        switch(e.code){
+          case 'KeyW': throttle=0; break;
+          case 'KeyS': brake=0; break;
+          case 'ArrowLeft': steer=0; break;
+          case 'ArrowRight': steer=0; break;
+          case 'Space': brake=0; break;
+        }
+      }
+    }
+    
+    function updateEngineSound(){
+      if(engineSoundEnabled){
+         // simple engine sound oscillator: frequency between 100 and 450
+         const rpm = (speed/150)*450+100;
+         if(osc){ osc.frequency.value = rpm; }
+         speed += (throttle*15 - brake*15) * clock.getDelta();
+         if(speed<0) speed=0;
+         // steering effect
+         angle += steer * Math.PI/20 * clock.getDelta(); // rad/sec
+         carWrap.rotation.y = angle;
+         // update rear wing if speed > 120 km/h (but speed in km/h, so should be >120)
+         if(speed>120) {
+           // wing raise: here we use wing twist around y
+           // But wing is a group, simulate by rotating it.
+           carWrap.getObjectByName('wing').rotation.z = Math.min(0.5, 0.00001+carWrap.getObjectByName('wing').rotation.z+5*clock.getDelta());
+         } else if(carWrap.getObjectByName('wing').rotation.z>0) {
+           carWrap.getObjectByName('wing').rotation.z = Math.max(-0.01, carWrap.getObjectByName('wing').rotation.z-5*clock.getDelta());
+         }
+         // HUD update
+         updateHUD();
+      }
+    }
+    
+    function updateHUD(){
+      let hud = document.getElementById('hud');
+      if(hud) hud.textContent="Speed: "+Math.floor(speed)+" km/h";
+    }
+    
+    function engineSoundOn(){
+      if(!engineSoundEnabled){
+         engineSoundEnabled = true;
+         osc = audioCtx.createOscillator();
+         osc.type = 'sine';
+         osc.frequency.value = 220;
+         const gain = audioCtx.createGain();
+         gain.gain.value = 0.1;
+         osc.connect(gain);
+         gain.connect(audioCtx.destination);
+         osc.start(0);
+      }
+    }
+    
+    function sceneLoop() {
+      requestAnimationFrame(sceneLoop);
+      const delta = clock.getDelta();
+      if(mode=='test') {
+         updateEngineSound();
+      }
+      renderer.render(scene, camera);
+    }
+    sceneLoop();
+    
+    // now functions to create car parts
+    let doorOpen=false;
+    function createCarBody() {
+      let body = new THREE.Mesh(
+         new THREE.ExtrudeBufferGeometry(
+            new THREE.Shape().setFromPoints([
+              new THREE.Vector2(-1,0),
+              new THREE.Vector2(-0.6,0.3),
+              new THREE.Vector2(0,0.9),
+              new THREE.Vector2(0.6,0.3),
+              new THREE.Vector2(1,0)
+            ]).clone().applyMatrix4(new THREE.Matrix4().makeScale(1,1,1)),
+            { twist: 0, taper: 0, bevelEnabled: false }
+         ),
+         new THREE.MeshPhysicalMaterial({ color: getPaint(), metalness: 0.7, roughness: 0.3 })
+      );
+      body.position.x = -2.25;
+      body.rotation.x = THREE.MathUtils.degToRad(90);
+      carWrap.add(body);
+    }
+    
+    function updateCarConfig(){
+       // Update based on exploded view and door state:
+       // For now, update door lines: if exploded, fade car body:
+       let mainBody = carWrap.children.find(o=> o.isMesh && !o.name);
+       if(mainBody) mainBody.material.opacity = exploded ? 0.5 : 1;
+       mainBody.material.needsUpdate = true;
+    }
+    
+    let currentPaint = 0x76BBFF;
+    function getPaint() {
+       return currentPaint;
+    }
+    document.getElementById('paintSel').addEventListener('change', function(e){ currentPaint = parseInt(e.target.value,16); updateCarConfig(); });
+    
+    function addWheels(){
+      let wheelPositions = [ { x: -1, y: -0.3, z: -0.7 }, { x: -1, y: -0.3, z: 0.7 }, { x: 3.5, y: -0.3, z: -0.7 }, { x: 3.5, y: -0.3, z: 0.7 } ];
+      wheelPositions.forEach(p=> {
+         let w = createWheel(p);
+         w.position.set(p.x, p.y, p.z);
+         carWrap.add(w);
+      });
+    }
+    
+    function createWheel(pos) {
+       let wheel = new THREE.Group();
+       // Tyre: circular disk
+       let tyre = new THREE.Mesh(
+          new THREE.CircularGeometry(0.45, 24),
+          new THREE.MeshStandardMaterial({ color: 0x222222 })
+       );
+       tyre.rotation.x = Math.PI/2;
+       tyre.position.y = -0.05;
+       wheel.add(tyre);
+       // Rim: multi-spoke
+       let rim = new THREE.Group();
+       let mesh;
+       let num = 10;
+       for(let i=0;i<num;i++){
+          let a = (i/num)*2*Math.PI;
+          let x = 0.45 * Math.cos(a);
+          let y = 0.45 * Math.sin(a);
+          let inner = new THREE.Vector2(x,y);
+          let innerMove = new THREE.Vector2(0.1*Math.cos(a), 0.1*Math.sin(a));
+          let shape = new THREE.Shape();
+          shape.moveTo(inner.x, inner.y);
+          shape.lineTo(inner.x+innerMove.x, inner.y+innerMove.y);
+          shape.lineTo(inner.x+0.01, inner.y);
+          shape.closePath();
+          let geo = new THREE.ExtrudeBufferGeometry(shape, { depth: 0.04 });
+          mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0xAAAAAA }));
+          mesh.rotation.x = Math.PI/2;
+          rim.add(mesh);
+       }
+       wheel.add(rim);
+       return wheel;
+    }
+    
+    function createInterior(){
+       let interior = new THREE.Group();
+       // Glass canopy: simple plane
+       let glass = new THREE.Mesh(
+         new THREE.PlaneBufferGeometry(1.8, 1.3),
+         new THREE.MeshPhysicalMaterial({ color: 0x000000, transparent: true, opacity: 0.7, blendSrc: THREE.ClampToEdgeWaveform, blendDst: THREE.ClampToEdgeWaveform })
+       );
+       glass.position.set(0,0,0.05);
+       glass.rotation.x = -Math.PI/2;
+       interior.add(glass);
+       // Seats: two simple boxes (procurally created as extrusions? We'll create linear extruded shapes: shape for seat.
+       let shapeSeat = new THREE.Shape();
+       shapeSeat.moveTo(0,0);
+       shapeSeat.lineTo(0.7,0);
+       shapeSeat.lineTo(0.7,0.1);
+       shapeSeat.lineTo(0.4,0.4);
+       shapeSeat.lineTo(0,0.1);
+       shapeSeat.closePath();
+       shapeSeat = shapeSeat.clone().applyMatrix4(new THREE.Matrix4().makeScale(1,1,1));
+       let backSeat = new THREE.Mesh(
+         new THREE.ExtrudeBufferGeometry(shapeSeat, {step: 0.01, depth: 0.05, bevelEnabled: false}),
+         new THREE.MeshStandardMaterial({ color: 0x666666 })
+       );
+       backSeat.position.set(-0.35, -0.2, 0.1);
+       backSeat.rotation.x = Math.PI/2;
+       interior.add(backSeat);
+       
+       // Steering wheel: simple cylinder
+       let steering = new THREE.Mesh(
+         new THREE.CylinderBufferGeometry(0.25, 0.25, 0.1, 32),
+         new THREE.MeshStandardMaterial({ color: 0x444444, metalness: 0.8 })
+       );
+       steering.position.set(0, -0.4, 0);
+       steering.rotation.x = Math.PI/2;
+       interior.add(steering);
+       
+       // Dashboard: rough rectangle
+       let dash = new THREE.Mesh(
+         new THREE.PlaneBufferGeometry(1, 0.3),
+         new THREE.MeshStandardMaterial({ color: 0x222222 })
+       );
+       dash.position.set(0, 0, -0.1);
+       dash.rotation.x = Math.PI/2;
+       interior.add(dash);
+       
+       carWrap.add(interior);
+       interior.name = 'interior';
+    }
+    
+    function createExtras(){
+       // Door shut lines, side air intakes, front splitter
+       let extraGroup = new THREE.Group();
+       // Door line: a thin extruded "line"
+       let dl = new THREE.Shape();
+       dl.moveTo(0,0);
+       dl.lineTo(0.2,0);
+       dl.lineTo(0.2,0.01);
+       dl.lineTo(0,0.01);
+       dl.closePath();
+       let geoDL = new THREE.ExtrudeBufferGeometry(dl, { depth: 0.02 });
+       let dlMesh = new THREE.Mesh(geoDL, new THREE.MeshStandardMaterial({ color: 0xaaaaaa }));
+       dlMesh.position.set(-2.0, 1.1, 0);
+       dlMesh.rotation.x = Math.PI/2;
+       extraGroup.add(dlMesh);
+       carWrap.add(extraGroup);
+    }
+    
+    function createRearWing(){
+       // Rear wing on a plane at the rear of the car
+       let wing = new THREE.Mesh(
+         new THREE.BoxBufferGeometry(0.8,0.3,0.03),
+         new THREE.MeshStandardMaterial({ color: 0x333377, side: THREE.DoubleSide })
+       );
+       wing.position.set( -2.25+3.5, 1.0, -0.1);
+       wing.rotation.x = Math.PI/2;
+       wing.name = 'wing';
+       wing.rotation.z = 0;
+       carWrap.add(wing);
+    }
+    
+    init();
+  </script>
+  <div id="hud" class="ui">0 km/h</div>
+</body>
+</html>
