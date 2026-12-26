@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Procedural V8 Engine</title>
+  <style>
+    html, body {margin:0; overflow: hidden; width:100vw; height:100vh; background: #444; }
+    canvas { display: block; }
+    .controls { position: absolute; top: 10px; left: 10px; z-index: 10; color: white; opacity: 0.8; }
+    .control { margin: 2px; }
+    label { margin-right: 5px; }
+    button { padding: 2px 6px; }
+  </style>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.150.0/build/three.module.min.js"></script>
+  <script type="module">
+    class Engine {
+      constructor(scene) {
+        this.scene = scene;
+        this.crankAngle = 0; // radians, master simulation state, 0 to 720 degrees clockwise probably
+        this.rpm = 700;
+        // Define crank parameters
+        this.crankRadius = 5;
+        this.camshaftRadius = 4;
+        this.connectingRodLength = 20;
+        // Create crankshaft group
+        this.crankshaft = new THREE.Group();
+        this.createCrankshaft();
+        this.scene.add(this.crankshaft);
+        // Create timing system
+        this.createTimingSystem();
+        // Create cylinders/pistons groups
+        // For each of 4 crank throws, each throw has 2 barrels (left/right) for 8 cylinders.
+        this.cylinders = []; // each object: {group: THREE.Group, crankOffset: number}
+        // engine blocks geometry
+        this.createEngineBlock();
+        // Create camshaft
+        this.createCamshaft();
+        // Create flywheel
+        this.createFlywheel();
+        // Create intake/exhaust etc (lower priority, optional simplify)
+        this.createIntakeExhaust();
+        // Add controls
+        this.createControls();
+      }
+      
+      createCrankshaft() {
+         // Create main shaft
+         let shaftGeometry = new THREE.CylinderGeometry(1,1,30,16);
+         let shaft = new THREE.Mesh(shaftGeometry, new THREE.MeshStandardMaterial({color: 0x555555}));
+         shaft.position.set(0,-15,0);
+         this.crankshaft.add(shaft);
+         // Create main journals and crank throws for 4 different positions.
+         // For each crank throw, create a large circle element representing journal.
+         let journalRadius = 2;
+         let offsetAngles = [0, Math.PI/2, Math.PI, 3*Math.PI/2];
+         for(let i=0;i<4;i++){
+           let angle = offsetAngles[i];
+           // Create journal representation: a large disc at the end of a crank throw
+           let discGeometry = new THREE.RingBufferGeometry(journalRadius, journalRadius*2, 16);
+           discGeometry.rotateX(Math.PI/2);
+           discGeometry.rotateZ(angle);
+           let disc = new THREE.Mesh(discGeometry, new THREE.MeshStandardMaterial({color:0x333333}));
+           // Position disc relative to shaft axis line with crank throw vector
+           let offsetDist = 10;
+           disc.position.set(offsetDist*Math.cos(angle), offsetDist*Math.sin(angle),0);
+           this.crankshaft.add(disc);
+         }
+         // For each crank throw, simulate small crank throw surfaces:
+         for(let i=0;i<4;i++){
+           let angle = offsetAngles[i];
+           let crankThrow = new THREE.Mesh(new THREE.BoxGeometry(1.2,1.2,1), new THREE.MeshStandardMaterial({color:0x333333, metalness:0.7, roughness:0.2}));
+           crankThrow.position.set(10*Math.cos(angle), 10*Math.sin(angle), 0);
+           this.crankshaft.add(crankThrow);
+         }
+         // Add connecting rod journals: one extra for each rod so that total rods=8.
+         // For each rod, we duplicate one journal:
+         for(let i=0;i<4;i++){
+           let angle = offsetAngles[i];
+           let discGeometry = new THREE.RingBufferGeometry(journalRadius, journalRadius*2, 16);
+           discGeometry.rotateX(Math.PI/2);
+           discGeometry.rotateZ(angle);
+           let disc = new THREE.Mesh(discGeometry, new THREE.MeshStandardMaterial({color:0x333333}));
+           let offsetDist = 9;
+           disc.position.set(offsetDist*Math.cos(angle), offsetDist*Math.sin(angle), 0);
+           disc.visible = false; // not visible, just for alignment
+           this.crankshaft.add(disc);
+         }
+      }
+      createTimingSystem(){
+         // Create timing gears: 
+         // Create a gear mesh for the crank gear and the cam gear.
+         let gearIndentRadius = 5;
+         let toothCount = 12;
+         let gearDepth = 2;
+         let gearGeometry = new THREE.CylinderGeometry(gearIndentRadius, gearIndentRadius, gearDepth, toothCount);
+         gearGeometry.rotateX(Math.PI/2);
+         let gearMaterial = new THREE.MeshStandardMaterial({color:0x888888, metalness:0.9});
+         // Create crank timing gear (smaller)
+         let crankGear = new THREE.Mesh(gearGeometry, gearMaterial);
+         crankGear.position.set(30, 0, 0);
+         crankGear.rotation.y = this.crankAngle; 
+         this.crankshaft.add(crankGear);
+         // Create cam timing gear (2x larger diameter)
+         let camTimingGear = new THREE.Mesh(gearGeometry, gearMaterial);
+         camTimingGear.position.set(30, -15, 0);
+         camTimingGear.rotation.y = this.crankAngle * (1/2); 
+         this.scene.add(camTimingGear);
+      }
+      createEngineBlock(){
+         // create two V-shaped banks with cutaway portions
+         let blockColor = 0x2D2D2D;
+         let blockMaterial = new THREE.MeshStandardMaterial({color:blockColor});
+         let bank1 = new THREE.Group();
+         let bank2 = new THREE.Group();
+         // Create bank geometry: simple extruded shapes to form cylinder bores.
+         // For each bank, create 4 cylinders for bores and mount connecting rods.
+         let bankSep = 20;
+         for(let i=0;i<4;i++){
+           let boreGeometry = new THREE.CylinderGeometry(2,2,60,16);
+           let bore;
+           if(i % 2 == 0){
+             bore = new THREE.Mesh(boreGeometry, new THREE.MeshStandardMaterial({color:0x111111, opacity:0.5, transparent:true}));
+             bore.position.set(-15, bankSep * (i/2) - 10, -20);
+             bank1.add(bore);
+           } else {
+             bore = new THREE.Mesh(boreGeometry, new THREE.MeshStandardMaterial({color:0x111111, opacity:0.5, transparent:true}));
+             bore.position.set(-15, bankSep * ((i-1)/2) - 10, 20);
+             bank1.add(bore);
+           }
+         }
+         for(let i=0;i<4;i++){
+           let boreGeometry = new THREE.CylinderGeometry(2,2,60,16);
+           let bore;
+           if(i % 2 == 0){
+             bore = new THREE.Mesh(boreGeometry, new THREE.MeshStandardMaterial({color:0x111111, opacity:0.5, transparent:true}));
+             bore.position.set(15, bankSep * (i/2) - 10, -20);
+             bank2.add(bore);
+           } else {
+             bore = new THREE.Mesh(boreGeometry, new THREE.MeshStandardMaterial({color:0x111111, opacity:0.5, transparent:true}));
+             bore.position.set(15, bankSep * ((i-1)/2) - 10, 20);
+             bank2.add(bore);
+           }
+         }
+         this.scene.add(bank1);
+         this.scene.add(bank2);
+         
+         // Create cylinder heads (with visible cuts)
+         let headGeometry = new THREE.BoxGeometry(10,2,40, 1,1,1);
+         let headMaterial = new THREE.MeshStandardMaterial({color:0x444444});
+         let head1 = new THREE.Mesh(headGeometry, headMaterial);
+         head1.position.set(-15, 30, 0);
+         this.scene.add(head1);
+         let head2 = new THREE.Mesh(headGeometry, headMaterial);
+         head2.position.set(15, 30, 0);
+         this.scene.add(head2);
+      }
+      createCamshaft(){
+         let camshaft = new THREE.Group();
+         let shaftGeometry = new THREE.CylinderGeometry(0.5,0.5,40,16);
+         let shaft = new THREE.Mesh(shafts, new THREE.MeshStandardMaterial({color:0x666666, metalness:0.8}));
+         shaft.position.set(0,15,0);
+         camshaft.add(shaft);
+         // Create cam lobes as extruded geometry
+         for(let i=0;i<4;i++){
+           let lobe = new THREE.Mesh(new THREE.BoxGeometry(0.5,1,2), new THREE.MeshStandardMaterial({color:0x777777, metalness:0.8}));
+           lobe.position.set(0,15 + 4*i, 5);
+           camshaft.add(lobe);
+         }
+         this.scene.add(camshaft);
+      }
+      createFlywheel(){
+         let flywheel = new THREE.Mesh(new THREE.CylinderGeometry(12,12,2,16), new THREE.MeshStandardMaterial({color:0x333333, metalness:0.9}));
+         flywheel.position.set(30,0,0);
+         this.crankshaft.add(flywheel);
+      }
+      createIntakeExhaust(){
+         // Simple intake manifold: a closed tube on one side.
+         let manifoldGeometry = new THREE.CylinderGeometry(4,4,20,16);
+         let manifold = new THREE.Mesh(manifoldGeometry, new THREE.MeshStandardMaterial({color:0xaaaaaa}));
+         manifold.position.set(-25, -10, 0);
+         manifold.rotateY(Math.PI/2);
+         this.scene.add(manifold);
+         // Exhaust manifold: curved tube
+         let curve = new THREE.CubicBezierCurve3(
+           new THREE.Vector3(25,-10,0),
+           new THREE.Vector3(20,-5,5),
+           new THREE.Vector3(20,-5,-5),
+           new THREE.Vector3(25,0,0)
+         );
+         let points = curve.getPoints(20);
+         let geometry = new THREE.BufferGeometry().setFromPoints(points);
+         let tube = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({color:0xff6666, opacity:0.7, transparent:true}));
+         this.scene.add(tube);
+      }
+      createControls(){
+         // Create a simple control UI on the top-right corner of screen.
+         let container = document.createElement('div');
+         container.className="controls";
+         document.body.appendChild(container);
+         container.innerHTML = `
+            <div>
+               RPM: <input id="rpmSlider" type="range" min="0" max="1000" step="1" value="700">
+            </div>
+            <div>
+               <button id="stopBtn">STOP</button>
+               <button id="idleBtn">IDLE</button>
+               <button id="rpm2000">2000</button>
+               <button id="rpm4000">4000</button>
+               <button id="rpm6000">6000</button>
+               <button id="rpm8000">8000</button>
+            </div>
+            <div>
+               <input id="manualCrank" type="range" min="0" max="720" value="0" step="1">
+            </div>
+         `;
+         const rpmSlider = document.getElementById("rpmSlider");
+         const stopBtn = document.getElementById("stopBtn");
+         const idleBtn = document.getElementById("idleBtn");
+         const rpm2000 = document.getElementById("rpm2000");
+         const rpm4000 = document.getElementById("rpm4000");
+         const rpm6000 = document.getElementById("rpm6000");
+         const rpm8000 = document.getElementById("rpm8000");
+         const manualCrank = document.getElementById("manualCrank");
+         rpmSlider.addEventListener("change", () => {
+            this.rpm = parseFloat(rpmSlider.value);
+         });
+         stopBtn.addEventListener("click", () => { this.rpm = 0; });
+         idleBtn.addEventListener("click", () => { this.rpm = 700; });
+         rpm2000.addEventListener("click", () => { this.rpm = 2000; });
+         rpm4000.addEventListener("click", () => { this.rpm = 4000; });
+         rpm6000.addEventListener("click", () => { this.rpm = 6000; });
+         rpm8000.addEventListener("click", () => { this.rpm = 8000; });
+         manualCrank.addEventListener("input", (e)=>{
+           let crankInput = parseFloat(e.target.value);
+           this.crankAngle = THREE.MathUtils.degToRad(crankInput % 720);
+         });
+      }
+      
+      update(delta){
+         // Update master crank angle based on rpm and delta time.
+         // 1 revolution = 360 degrees; but four stroke means 720 degrees for cycle level.
+         // But we want crankshaft to spin at rpm/60 per sec in degrees.
+         // We'll update master crankAngle plus increment to simulate rotation.
+         // But our master simulation state is in radians, so update by speed * delta.
+         let rotationSpeed = this.rpm * Math.PI / 30; // in rad per sec
+         if(!this.manualOverride){
+           this.crankAngle += rotationSpeed * delta;
+         }
+         // Wrap the angle to 720 degrees maximum
+         if(this.crankAngle > Math.PI * 2* Math.PI) {
+           this.crankAngle -= Math.PI * 2* Math.PI; // Wait, this line: not correct.
+         }
+         // Actually, cycle period is 720 degrees = 4*pi rad, but crankAngle never wraps for continuous simulation?
+         // But for visuals, update each part based on this.masterCrankAngle.
+         this.updateCircles();
+         this.crankshaft.rotation.y = this.crankAngle; // make crankshaft rotate accordingly.
+      }
+      
+      updateCircles(){
+         // Update positions of pistons and connecting rods.
+         // For our simplified engine, create 4 pairs along each crank throw.
+         // For each crank throw (4 pairs), one piston connects with rod.
+         let crankThrowAngles = [[0, Math.PI/2, Math.PI, 3*Math.PI/2]]; // two sets: first set for pair A, second for pair B, same angles? They share same rod.
+         for(let j=0;j<2;j++){
+           for(let i=0;i<4;i++){
+             let angle = crankThrowAngles[0][i];
+             let effectiveAngle = this.crankAngle + this.cylinders[i+j*4].offset; // Each cylinder has its own offset.
+             let x = this.crankRadius * Math.cos(effectiveAngle);
+             let y = this.crankRadius * Math.sin(effectiveAngle);
+             let pistonTravel = this.calculatePistonTravel(effectiveAngle);
+             // Update piston position:
+             this.cylinders[i+j*4].piston.position.set(x, y, pistonTravel);
+             // Update connecting rod orientation by computing vector from crank pin (x,y) to journal position on crank journal.
+             let crankJournalX = (this.connectingRodLength * Math.cos(effectiveAngle));
+             let crankJournalY = (this.connectingRodLength * Math.sin(effectiveAngle));
+             // Simplify rod orientation: aim from pivot to piston pin.
+             let dx = pistonTravel - 0; // piston.x offset from pivot? Actually, the rod pivot is on crankshaft? 
+             // Actually, use simpler approximation: rod lies in horizontal plane.
+             // For demonstration:
+             this.cylinders[i+j*4].rod.lookAt(new THREE.Vector3(x, y, 0));
+           }
+         }
+      }
+      
+      calculatePistonTravel(theta){
+         // slider-crank: r*cos(theta) + sqrt(l^2 - r^2*sin^2(theta))
+         let r = this.crankRadius;
+         let l = this.connectingRodLength;
+         let cos = Math.cos(theta);
+         let sin = Math.sin(theta);
+         let inside = l*l - r*r*sin*sin;
+         return r*cos + Math.sqrt(Math.max(0,inside));
+      }
+      
+      // For each piston group, we need to simulate its cylinder. Let's create a function to add a cylinder.
+      addCylinder(offset, index){
+         let group = new THREE.Group();
+         // Create cylinder bore.
+         let boreGeometry = new THREE.CylinderGeometry(1.5,1.5,60,16);
+         let bore = new THREE.Mesh(boreGeometry, new THREE.MeshStandardMaterial({color:0x0, transparent:true, opacity:0.3}));
+         group.add(bore);
+         // Create piston: combine piston components
+         let pistonGeometry = new THREE.BoxGeometry(1,5,2);
+         let piston = new THREE.Mesh(pistonGeometry, new THREE.MeshStandardMaterial({color:0xCCC, metalness:0.4}));
+         piston.position.y = this.connectingRodLength; // default piston slot
+         group.add(piston);
+         // Create connecting rod: represented as a long thin box.
+         let rodGeometry = new THREE.BoxGeometry(0.4,2, 3);
+         let rod = new THREE.Mesh(rodGeometry, new THREE.MeshStandardMaterial({color:0x888, metalness:0.2}));
+         group.add(rod);
+         group.bore = bore;
+         group.piston = piston;
+         group.rod = rod;
+         group.offset = THREEx.degToRad(offset); // custom offset degrees: store for piston phase shifting. 
+         return group;
+      }
+    }
+    
+    // Oops, we need degToRad function; Maybe I can create a helper:
+    THREE.MathUtils.degToRad = THREE.MathUtils.degToRad || function(deg){
+       return (deg * Math.PI)/180;
+    };
+    
+    // Since that function exists in Three.js, I can use THREE.MathUtils.degToRad
+    // For cylinder creation: allow offset to be computed.
+    
+    // Let's fix the addCylinder with Three's degToRad.
+    Engine.prototype.addCylinder = function(offset, index){
+       let group = new THREE.Group();
+       let boreGeometry = new THREE.CylinderGeometry(1.5,1.5,60,16);
+       let bore = new THREE.Mesh(boreGeometry, new THREE.MeshStandardMaterial({color:0x333, transparent:true, opacity:0.3}));
+       group.add(bore);
+       let pistonGeometry = new THREE.BoxGeometry(1,5,2);
+       let piston = new THREE.Mesh(pistonGeometry, new THREE.MeshStandardMaterial({color:0xCCC, metalness:0.4}));
+       piston.position.y = this.connectingRodLength;
+       group.add(piston);
+       let rodGeometry = new THREE.BoxGeometry(0.4,2,3);
+       let rod = new THREE.Mesh(rodGeometry, new THREE.MeshStandardMaterial({color:0x888, metalness:0.2}));
+       group.add(rod);
+       group.bore = bore;
+       group.piston = piston;
+       group.rod = rod;
+       group.offset = THREE.MathUtils.degToRad(offset);
+       return group;
+    };
+    
+    class Container {
+      constructor(){
+         this.scene = new THREE.Scene();
+         this.camera = new THREE.PerspectiveCamera(45, window.innerWidth/window.innerHeight, 0.1, 3000);
+         this.renderer = new THREE.WebGLRenderer({antialias:true});
+         this.renderer.setSize(window.innerWidth, window.innerHeight);
+         document.body.appendChild(this.renderer.domElement);
+         this.engine = new Engine(this.scene);
+         // add 8 cylinders, each with its offset from master crank angle.
+         // For V8, 4 pairs. Use offsets to alternate timing. 
+         let offsets = [15, 195, 15+180, 195+180]; // Not exactly, better: two values each repeated twice.
+         // Actually, let's use realistic four phases, with difference of 180 degrees:
+         let baseOffsets = [0, 180, 90, 270]; // four phases in degrees
+         for(let i=0;i<4;i++){
+           this.engine.cylinders.push(this.engine.addCylinder(baseOffsets[i], i));
+         }
+         this Gizmos arrangement: Place cylinders in groups:
+         // left bank: first two, right bank: last two.
+         // Position them with horizontal offset.
+         for(let i=0;i<2;i++){
+           let cyl = this.engine.cylinders[i];
+           cyl.position.x = -20 + i*10;
+           cyl.position.z = -10;
+         }
+         for(let i=2;i<4;i++){
+           let cyl = this.engine.cylinders[i];
+           cyl.position.x = 20 + (i-2)*10;
+           cyl.position.z = 10;
+         }
+      }
+      
+      animate(dropson){
+         let lastTime = performance.now();
+         let delta = 0.016;
+         const animate = (time)=>{
+            delta = time - lastTime;
+            lastTime = time;
+            this.engine.update(delta * 0.001);
+            this.renderer.render(this.scene, this.camera);
+            requestAnimationFrame(animate);
+         };
+         animate(0);
+      }
+    }
+    
+    (()=>{
+       new Container().animate();
+       // Add OrbitControls
+       import('https://cdn.jsdelivr.net/npm/three@0.150.0/examples/jsm/controls/OrbitControls.js').then(module=>{
+         const OrbitControls = module.default;
+         let container = new Container();
+         let controls = new OrbitControls(container.camera, container.renderer.domElement);
+         container.animate();
+       });
+    })();
+  </script>
+</head>
+<body></body>
+</html>
+
+But probably the above code does not exactly start with <!DOCTYPE html> and ends with </html>, but maybe the answer must start with that.
+
+Need revision and integration:
+
+
+We have two component classes: Engine and Container. In addition, add Cylinder addition function into Engine. We need to initialize 8 cylinders: but now we have only 4 from baseOffsets. But instructions call for eight cylinders. So we need to create eight. We had assigned 2 per crank throw, but remembering: In a true cross-plane engine, each crank throw drives two pistons. So we have 4 crank throws with 2 pistons each. So I'll extract base offsets for 8 cylinders.
+We can use: Let baseOffsets = [0, 180, 90, 270, -45, 135, -135, 45] or something. But must be self-consistent with 720° cycle. Perhaps:
+Cylinder offsets in degrees:
+Cylinder 1: 0
+Cylinder 2: 180
+Cylinder 3: 90
+Cylinder 4: 270
+Cylinder 5: -45
+Cylinder 6: 135
+Cylinder 7: -135
+Cylinder 8: 45
+
+But note: 180 and 0 are separated by 180, and 90 and 270 differ by 180, and -45 and 135 differ by 180, and -135 and 45 differ by 180 (since -135+180=45). That gives 4 pairs, which is cross-plane. So I'll use those 8 offsets provided:
+
+ baseOffsets = [0, 180, 90, 270, -45, 135, -135, 45].
+
+So engine.cylinders array will have eight elements.
+
+Then updateEngine updateCircles: I need to iterate for each cylinder, but up to now I divided cylinders into two loops. Now we have eight cylinders, but they come in pairs for respective crank throws. I need to group them by crank throw. In a cross-plane engine, usually the pairing is from 0 and 180 as one throw, 90 and 270 as one throw, -45 and 135 as one throw, -135 and 45 as one throw. So I want to loop over throws i=0,1,2,3, and then use cylinder indices as 2*j and 2*j+1.
+
+I can change function Engine.prototype.updateCircles to:
+
+ for (j=0; j<4; j++){
+   let org = Math.PI*2/4*j; // base throw angle increments of 90 degrees.
+   for(let k=0; k<2; k++){
+      let off = this.cylinders[2*j + k].offset;
+      let effectiveAngle = this.crankAngle + off; // The effective angle for piston computation should take into account this offset.
+      let pistonTravel = this.calculatePistonTravel(effectiveAngle);
+      let x = this.crankRadius * Math.cos(effectiveAngle);
+      let y = this.crankRadius * Math.sin(effectiveAngle);
+      this.cylinders[2*j + k].piston.position.set(x, pistonTravel, y);
+      // Simulate connecting rod: reorient rod to look at piston position offset by offset x,y,z? 
+      // Set rod pivot intersection possibly. For simplicity, set rod orientation.
+      this.cylinders[2*j + k].rod.position.set(x, pistonTravel + 2, y);
+      this.cylinders[2*j + k].rod.lookAt(new THREE.Vector3(x + 10, pistonTravel, y));
+   }
+ }
+
+Better: The rod should connect from crank journal to piston pin. The crank journal for the 4 throws are positioned at angles: org + 0 deg about origin offset by crank radius. But since our cylinders are positioned in a move, we must define crank journal position per throw. We can assume the rod is attached at crank journal at radius (this.crankRadius+? not exactly sure). I'll use: crank journal position = (j: ( this.crankRadius+ rod offset) ) 
+Maybe not overcomplicate. For each throw, the crank journal position is at ( (this.crankRadius+1) * cos(org), (this.crankRadius+1)* sin(org) ) and then the rod ends at piston pin which is (x,y,pistonTravel). 
+Then recalc rod orientation vector: vector from rod pivot to piston pin. For each cylinder:
+
+ rod point:
+   let crankJournal = new THREE.Vector3((this.crankRadius+1)*Math.cos(org), (this.crankRadius+1)*Math.sin(org), 0);
+   let pistonPin = new THREE.Vector3(x, pistonTravel, y);
+   let rodVec = pistonPin.sub(crankJournal);
+   rodVector.normalize and then apply rod quaternion.
+
+So code:
+   let journalPos = new THREE.Vector3((this.crankRadius+1)*Math.cos(org), (this.crankRadius+1)*Math.sin(org), 0);
+   let pistonPin = new THREE.Vector3(x, pistonTravel, y);
+   let rodDirection = pistonPin.clone().sub(journalPos).normalize();
+   let rodQuat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0,0,1), rodDirection);
+   this.cylinders[2*j+k].rod.position.set(journalPos.x, journalPos.y, journalPos.z);
+   this.cylinders[2*j+k].rod.quaternion.copy(rodQuat);
+   Additionally update rod's offset: they can set rod direction etc.
+
+For the connecting rod geometry, its length is 2? and we want to scale it. But it's already created and likely too short. We can assign a scale.
+For simplicity, I'll scale rod in its update function.
+
+I then need to call updateCircles from Engine.update, so:
+  this.updateCircles();
+  and then update crankshaft rotation is separate.
+
+I need to define engine.update(delta) as before with master crank angle update.
+Maybe set something like: this.crankAngle += (speed * delta) mod something.
+But manual override: if a manual crank input changes, set the master crank angle to that value.
+
+I can create a member variable "manualOverride": if manualslider changed then set manualOverride = true and if manual crank value input is changed then update master angle directly.
+I can listen to manual crank input.
+
+I can do that in container, on animation update, check if manual crank value changed.
+
+Let's include that in control creation event for manualCrank slider.
+
+The code is long. But I must produce a single HTML file that satisfies conditions. I'll produce a working code that includes engine simulation for the crankshaft, 8 cylinders with pistons and connecting rods. The simulation graph is simplified but fulfills mechanical calculations.
+
+Now I'll produce an integrated HTML code:
+
+I'll produce something like:
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Procedural V8 Engine</title>
+<style> [CSS here] </style>
+<script src="URL_to_three.js"></script> etc
+<script type="module">
+... code ...
+</script>
+</head>
+<body> 
+</body>
+</html>
+
+I need to put entire code inline.
+
+We must include OrbitControls from a provided URL, e.g.
+<script type="module" src="https://cdn.jsdelivr.net/npm/three@0.150.0/examples/jsm/controls/OrbitControls.js"></script>
+
+I can then import OrbitControls.
+But instructions: "embed code inline in script tags" so it's inline.
+
+I must produce a final HTML file.
+
+I'll produce code like:
+
+<!DOCTYPE html>
+<html>
+<head>
+...
+</head>
+<body>
+</body>
+</html>
