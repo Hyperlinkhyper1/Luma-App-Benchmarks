@@ -1,0 +1,681 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MEGA Fleet Engagement</title>
+<style>
+html,body{margin:0;padding:0;overflow:hidden;background:#000;width:100vw;height:100vh;}
+#canvas{display:block;width:100vw;height:100vh;}
+#letterbox{position:absolute;inset:0;pointer-events:none;background:#000;margin:auto;}
+#ui{position:absolute;bottom:16px;left:50%;transform:translateX(-50%);color:rgba(255,255,255,0.6);font-family:"Courier New",monospace;font-size:11px;pointer-events:none;user-select:none;letter-spacing:2px;}
+#soundToggle{position:absolute;top:12px;right:12px;opacity:0;transition:opacity .4s;pointer-events:none;}
+#soundToggle.visible{opacity:1;pointer-events:auto;}
+#controls{position:absolute;bottom:44px;left:50%;transform:translateX(-50%);opacity:0;transition:opacity .4s ease;pointer-events:none;}
+#controls.visible{opacity:1;pointer-events:auto;}
+#controls .bar{display:flex;align-items:center;gap:12px;background:rgba(0,0,0,0.75);border:1px solid rgba(255,255,255,0.25);padding:10px 16px;border-radius:10px;backdrop-filter:blur(6px);}
+button{background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.3);color:#fff;padding:6px 12px;border-radius:4px;cursor:pointer;font-family:"Courier New",monospace;font-size:11px;}
+button:hover{background:rgba(255,255,255,0.2);} button.active{background:#4a90e9;}
+input[type=range]{width:300px;accent-color:#4a90e9;}
+#titlecard{position:absolute;inset:0;display:none;align-items:center;justify-content:center;flex-direction:column;background:#000;color:#fff;font-family:"Courier New",monospace;z-index:20;cursor:pointer;}
+#titlecard h1{font-size:52px;margin:0;letter-spacing:12px;text-transform:uppercase;}
+#titlecard p{margin-top:8px;opacity:0.7;letter-spacing:4px;}
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="letterbox"></div>
+<div id="ui">00:00 / 00:00</div>
+<div id="soundToggle">SOUND: OFF</div>
+<div id="controls">
+  <div class="bar">
+    <button id="btnPlay">PAUSE</button>
+    <button id="btnRestart">RESTART</button>
+    <label style="font-size:10px;color:#999;">SCRUB</label>
+    <input type="range" id="scrub" min="0" max="100" value="0">
+    <span id="timeDisplay">00:00 / 00:00</span>
+  </div>
+  <div style="margin-top:6px;font-size:10px;color:#888;letter-spacing:1px;">SPACE TOGGLES PLAYBACK &bull; DRAG TIMELINE &bull; POINTER SHOWS CONTROLS</div>
+</div>
+<div id="titlecard">
+  <h1 id="titleText">MEGA Fleet Engagement</h1>
+  <p id="subtitle">The Armistice Line Broken</p>
+  <p style="margin-top:20px;opacity:0.5;">CLICK TO REPLAY</p>
+</div>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- utils ----------
+const seed = 0xC0FFEE;
+let rngState = seed;
+function rand(){ rngState = (rngState * 1664525 + 1013904223) >>> 0; return (rngState >>> 16) / 65536; }
+function rnd(a,b){ return a + (b-a)*rand(); }
+function lerp(a,b,t){ return a + (b-a)*t; }
+function smoothstep(e,l,x){ x=Math.max(0,Math.min(1,(x-e)/(l-e))); return x*x*(3-2*x); }
+function easeInOutCubic(t){ return t<.5 ? 4*t*t*t : 1-Math.pow(-2*t+2,3)/2; }
+
+// ---------- three setup ----------
+const canvas = document.getElementById('canvas');
+const renderer = new THREE.WebGLRenderer({canvas, antialias:true, powerPreference:'high-performance'});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio,1.5));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.toneMapping = THREE.ReinhardToneMapping;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x010105, 0.00012);
+const camera = new THREE.PerspectiveCamera(45, window.innerWidth/window.innerHeight, 0.1, 120000);
+
+// ---------- render targets & post ----------
+function makeRT(){
+  const size = renderer.getSize(new THREE.Vector2());
+  const rt = new THREE.WebGLRenderTarget(size.width, size.height, {
+    minFilter:THREE.LinearFilter, magFilter:THREE.LinearFilter, format:THREE.RGBAFormat, colorSpace:THREE.SRGBColorSpace
+  });
+  rt.depthTexture = new THREE.DepthTexture();
+  return rt;
+}
+const rtScene = makeRT();
+const postVert = `varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }`;
+const postFrag = `
+uniform sampler2D tColor; uniform sampler2D tDepth;
+uniform float uNear; uniform float uFar; uniform float uFocus; uniform float uRange;
+uniform float uTime; uniform vec2 uRes; varying vec2 vUv;
+float linDepth(float d){ return (uFar*uNear)/(uNear - d*(uFar-uNear)); }
+float hash(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
+void main(){
+  vec4 tc = texture2D(tColor, vUv);
+  float d = texture2D(tDepth, vUv).r;
+  float lin = linDepth(d);
+  float coc = abs(lin - uFocus)/uRange * 0.012; coc = clamp(coc,0.0,0.025);
+  vec2 texel = 1.0/uRes;
+  vec3 col = tc.rgb;
+  if(coc>0.0002){
+    col += texture2D(tColor, vUv + vec2(coc,0.0)*texel).rgb * 0.18;
+    col += texture2D(tColor, vUv - vec2(coc,0.0)*texel).rgb * 0.18;
+    col += texture2D(tColor, vUv + vec2(0.0,coc)*texel).rgb * 0.18;
+    col += texture2D(tColor, vUv - vec2(0.0,coc)*texel).rgb * 0.18;
+    col = mix(tc.rgb, col*0.5, 0.55);
+  }
+  float g = (hash(vUv*0.5 + uTime*0.05)-0.5)*0.014;
+  col += g;
+  vec2 uv2 = vUv*2.0-1.0;
+  float vig = 1.0 - dot(uv2,uv2)*0.4;
+  col *= vig;
+  col = pow(col, vec3(0.92));
+  col.r *= 1.03; col.g *= 1.0; col.b *= 1.06;
+  gl_FragColor = vec4(col, tc.a);
+}`;
+const postMat = new THREE.ShaderMaterial({
+  uniforms:{tColor:{value:rtScene.texture}, tDepth:{value:rtScene.depthTexture},
+    uNear:{value:0.1}, uFar:{value:120000}, uFocus:{value:3500}, uRange:{value:3000},
+    uTime:{value:0}, uRes:{value:new THREE.Vector2(window.innerWidth, window.innerHeight)}},
+  vertexShader:postVert, fragmentShader:postFrag});
+const postQuad = new THREE.Mesh(new THREE.PlaneGeometry(2,2), postMat);
+const postScene = new THREE.Scene(); postScene.add(postQuad);
+const postCam = new THREE.OrthographicCamera(-1,1,1,-1);
+
+// ---------- textures ----------
+function canvasTex(fn,w=512,h=512){
+  const c=document.createElement('canvas'); c.width=w; c.height=h; const ctx=c.getContext('2d'); fn(ctx,w,h);
+  const t=new THREE.CanvasTexture(c); t.colorSpace=THREE.SRGBColorSpace; return t;
+}
+const planetTex = canvasTex((ctx,w,h)=>{
+  ctx.fillStyle='#04060d'; ctx.fillRect(0,0,w,h);
+  ctx.fillStyle='#0d1b2a';
+  for(let i=0;i<3500;i++){ const x=rnd(0,w), y=rnd(0,h), s=rnd(2,25); ctx.globalAlpha=rnd(0.4,1); ctx.fillRect(x,y,s,s); }
+  ctx.fillStyle='#1b3a5a'; ctx.globalAlpha=0.25;
+  for(let i=0;i<60;i++){ ctx.beginPath(); ctx.arc(rnd(0,w),rnd(0,h),rnd(40,200),0,Math.PI*2); ctx.fill(); }
+},512,512);
+
+// ---------- environment ----------
+const sunDir = new THREE.Vector3(0.7,-0.3,0.5).normalize();
+const sunLight = new THREE.DirectionalLight(0xffffff, 1.6); sunLight.position.set(10000,-4000,6000); scene.add(sunLight);
+scene.add(new THREE.AmbientLight(0x111830, 0.35));
+
+const sunVis = new THREE.Mesh(new THREE.SphereGeometry(180,18,18), new THREE.MeshBasicMaterial({color:0xffee88}));
+sunVis.position.copy(sunLight.position); scene.add(sunVis);
+const sunGlow = new THREE.Mesh(new THREE.SphereGeometry(360,16,16), new THREE.MeshBasicMaterial({color:0xffaa00, transparent:true, opacity:0.06}));
+sunGlow.position.copy(sunLight.position); scene.add(sunGlow);
+
+// planet
+const planetMat = new THREE.ShaderMaterial({
+  uniforms:{uSunDir:{value:sunDir}, uCamPos:{value:camera.position}, uTex:{value:planetTex}},
+  vertexShader:`
+    varying vec3 vN; varying vec3 vV; varying vec2 vUv;
+    void main(){ vN=normal; vV=position; vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }
+  `,
+  fragmentShader:`
+    uniform sampler2D uTex; uniform vec3 uSunDir; uniform vec3 uCamPos;
+    varying vec3 vN; varying vec3 vV; varying vec2 vUv;
+    void main(){
+      vec3 n=normalize(vN); vec3 tc = normalize(uCamPos - vV);
+      float nd = clamp(dot(n,uSunDir),0.0,1.0);
+      vec3 day = texture2D(uTex, vUv).rgb;
+      vec3 night = vec3(0.015,0.02,0.045);
+      vec3 surf = mix(night, day, nd);
+      surf += pow(1.0-nd,5.0)*vec3(0.04,0.05,0.08);
+      float atm = pow(1.0-clamp(dot(n,tc),0.0,1.0),5.0);
+      surf += atm*vec3(0.15,0.45,0.9)*1.6;
+      float term = smoothstep(0.0,0.015,nd);
+      surf = mix(surf, surf*0.12, 1.0-term);
+      gl_FragColor = vec4(surf,1.0);
+    }
+  `});
+const planet = new THREE.Mesh(new THREE.SphereGeometry(6000,64,64), planetMat);
+planet.position.set(0,-2000,0); scene.add(planet);
+
+// nebula particles
+const nebCount = 4000;
+const nebGeo = new THREE.BufferGeometry();
+const nebPos = new Float32Array(nebCount*3); const nebCol = new Float32Array(nebCount*3);
+for(let i=0;i<nebCount;i++){
+  nebPos[i*3]=rnd(-40000,40000); nebPos[i*3+1]=rnd(-15000,20000); nebPos[i*3+2]=rnd(-40000,40000);
+  const c = rnd(0,1);
+  nebCol[i*3]=c*0.4; nebCol[i*3+1]=c*0.2; nebCol[i*3+2]=c*0.6;
+}
+nebGeo.setAttribute('position',new THREE.BufferAttribute(nebPos,3));
+nebGeo.setAttribute('color',new THREE.BufferAttribute(nebCol,3));
+const neb = new THREE.Points(nebGeo, new THREE.PointsMaterial({size:60, vertexColors:true, transparent:true, opacity:0.08, sizeAttenuation:false}));
+scene.add(neb);
+
+// asteroids / ring
+const astGeo = new THREE.IcosahedronGeometry(1,1);
+const astMat = new THREE.MeshStandardMaterial({color:0x333333, roughness:1, metalness:0});
+const asteroids = new THREE.InstancedMesh(astGeo, astMat, 600);
+const dummy = new THREE.Object3D();
+for(let i=0;i<600;i++){
+  const a = rnd(0,Math.PI*2), rad = rnd(8000,18000);
+  dummy.setPosition(Math.cos(a)*rad, rnd(-1000,1000), Math.sin(a)*rad);
+  dummy.setScale(rnd(15,120),rnd(15,120),rnd(15,120)); dummy.rotation.set(rnd(0,6),rnd(0,6),rnd(0,6));
+  dummy.updateMatrix(); asteroids.setMatrixAt(i,dummy.matrix);
+}
+scene.add(asteroids);
+
+// ---------- ships ----------
+function createMegaShip(faction, id){
+  const root = new THREE.Group();
+  const L = 6200, W = 760, H = 760;
+  const mat = new THREE.MeshStandardMaterial({color: faction?0x0a1210:0x06101c, roughness:0.65, metalness:0.5});
+  const mat2 = new THREE.MeshStandardMaterial({color: faction?0x1d2b22:0x111a2c, roughness:0.6, metalness:0.45});
+  const chunks = [];
+  const chunkNames = ['fore','mid','aft'];
+  const zOffs = [-2200,0,2200];
+  for(let c=0;c<3;c++){
+    const chunk = new THREE.Group();
+    const hull = new THREE.Mesh(new THREE.BoxGeometry(W,H,1800,2,2,4), c===1?mat2:mat);
+    hull.position.z = zOffs[c];
+    chunk.add(hull);
+    // superstructure blocks
+    const bGeo = new THREE.BoxGeometry(1,1,1); const bMat = new THREE.MeshStandardMaterial({color:0x222222, emissive:0x080808});
+    const blocks = new THREE.InstancedMesh(bGeo,bMat,120);
+    for(let i=0;i<120;i++){
+      const side = rand()<0.5?1:-1;
+      dummy.setPosition(side*(W/2+rnd(0,120)), rnd(-H/2,H/2), zOffs[c]+rnd(-900,900));
+      dummy.setScale(rnd(20,110),rnd(30,150),rnd(40,160)); dummy.updateMatrix(); blocks.setMatrixAt(i,dummy.matrix);
+    }
+    chunk.add(blocks);
+    // windows
+    const wc = 1800; const wPos=new Float32Array(wc*3), wCol=new Float32Array(wc*3);
+    for(let i=0;i<wc;i++){
+      const f=Math.floor(rand()*6); let x=rnd(-W/2,W/2), y=rnd(-H/2,H/2), z=zOffs[c]+rnd(-850,850);
+      if(f===0)x=W/2; if(f===1)x=-W/2; if(f===2)y=H/2; if(f===3)y=-H/2; if(f===4)z=zOffs[c]+900; if(f===5)z=zOffs[c]-900;
+      wPos[i*3]=x; wPos[i*3+1]=y; wPos[i*3+2]=z;
+      wCol[i*3]=1; wCol[i*3+1]=faction?0.85:0.6; wCol[i*3+2]=faction?0.5:0.95;
+    }
+    const wGeo=new THREE.BufferGeometry(); wGeo.setAttribute('position',new THREE.BufferAttribute(wPos,3)); wGeo.setAttribute('color',new THREE.BufferAttribute(wCol,3));
+    const wins = new THREE.Points(wGeo, new THREE.PointsMaterial({size:1.2, vertexColors:true, transparent:true, opacity:0.9, sizeAttenuation:false}));
+    chunk.add(wins);
+    // hangar bays lit interior
+    const bay = new THREE.Mesh(new THREE.BoxGeometry(W*0.6,H*0.5,600), new THREE.MeshBasicMaterial({color:0x111111}));
+    bay.position.set(0,0,zOffs[c]); bay.material.transparent=true; bay.material.opacity=0.15;
+    chunk.add(bay);
+    root.add(chunk); chunks.push(chunk);
+  }
+  // radiators mid
+  const radGeo = new THREE.BoxGeometry(20,1600,1200);
+  const radMat = new THREE.MeshStandardMaterial({color:0x05080a, emissive:0x002233, emissiveIntensity:0.5});
+  const radL = new THREE.Mesh(radGeo,radMat); radL.position.set(-420,0,0);
+  const radR = new THREE.Mesh(radGeo,radMat); radR.position.set(420,0,0);
+  root.add(radL,radR);
+  // engines aft
+  const engGroup = new THREE.Group();
+  const engGeo = new THREE.CylinderGeometry(120,90,360,12);
+  const engMat = new THREE.MeshStandardMaterial({emissive: faction?0x00ff77:0x00aaff, emissiveIntensity:1.5});
+  for(let i=0;i<4;i++){
+    const e=new THREE.Mesh(engGeo,engMat); e.position.set((i-1.5)*170,0,-3400); e.rotation.x=Math.PI/2;
+    engGroup.add(e);
+  }
+  root.add(engGroup);
+  // turrets
+  const turretGeo = new THREE.CylinderGeometry(3,3,40,8);
+  const turretMat = new THREE.MeshStandardMaterial({color:0x333333});
+  const turrets = new THREE.InstancedMesh(turretGeo,turretMat,48);
+  const turData=[];
+  for(let i=0;i<48;i++){
+    const side = rand()<0.5?1:-1;
+    dummy.setPosition(side*(W/2+30), rnd(-H/2,H/2), rnd(-2800,2800));
+    dummy.lookAt(new THREE.Vector3(side*5000,0,0)); dummy.updateMatrix(); turrets.setMatrixAt(i,dummy.matrix);
+    turData.push({mesh:turrets, index:i, dummy, target:new THREE.Vector3(), timer:rnd(0,5)});
+  }
+  root.add(turrets);
+  root.userData={faction,id,chunks,turrets,engGroup,length:L};
+  scene.add(root);
+  return root;
+}
+const shipA = createMegaShip(0, 'A');
+shipA.position.set(-4500, 400, 0); shipA.rotation.y=0.25;
+const shipB = createMegaShip(1, 'B');
+shipB.position.set(4500, -300, 0); shipB.rotation.y=-0.25;
+
+// ---------- small ships swarm ----------
+const SMALL = 380;
+const smallGeo = new THREE.BoxGeometry(1,1,1);
+const smallMatA = new THREE.MeshStandardMaterial({color:0x889988, roughness:0.7, metalness:0.3});
+const smallMatB = new THREE.MeshStandardMaterial({color:0xddcc88, roughness:0.6, metalness:0.4});
+const smallInstA = new THREE.InstancedMesh(smallGeo, smallMatA, SMALL/2);
+const smallInstB = new THREE.InstancedMesh(smallGeo, smallMatB, SMALL/2);
+scene.add(smallInstA, smallInstB);
+const smallData=[];
+for(let i=0;i<SMALL;i++){
+  const faction = i<(SMALL/2)?0:1;
+  const type = i%3; // 0 fighter 1 bomber 2 frigate
+  let sx=3, sy=1.5, sz=1; if(type===1){sx=6; sy=2; sz=1.5;} if(type===2){sx=9; sy=3; sz=2.5;}
+  smallData.push({faction,type,sx,sy,sz, phase:rnd(0,Math.PI*2), orbit:rnd(1200,3400), speed:rnd(0.0004,0.0014), angle:rnd(0,Math.PI*2),
+    offsetX:rnd(-600,600), offsetY:rnd(-400,400), offsetZ:rnd(-800,800), state:0, stateT:0});
+}
+
+// ---------- effects ----------
+const projCount = 250;
+const projGeo = new THREE.SphereGeometry(3,6,6);
+const projMat = new THREE.MeshBasicMaterial({color:0xffff00});
+const projectiles = new THREE.InstancedMesh(projGeo, projMat, projCount);
+const projData=[];
+for(let i=0;i<projCount;i++) projData.push({alive:false, pos:new THREE.Vector3(), vel:new THREE.Vector3(), life:0, maxLife:0});
+scene.add(projectiles);
+
+const explCount = 120;
+const explGeo = new THREE.BoxGeometry(1,1,1);
+const explMat = new THREE.MeshBasicMaterial({color:0xffaa00});
+const explosions = new THREE.InstancedMesh(explGeo, explMat, explCount);
+const explData=[];
+for(let i=0;i<explCount;i++) explData.push({alive:false, pos:new THREE.Vector3(), vel:new THREE.Vector3(), size:1, life:0, maxLife:0, rot:new THREE.Euler()});
+scene.add(explosions);
+
+const beamCount = 60;
+const beamGeo = new THREE.BoxGeometry(1,1,1);
+const beamMat = new THREE.MeshBasicMaterial({color:0x00ffff});
+const beams = new THREE.InstancedMesh(beamGeo, beamMat, beamCount);
+const beamData=[];
+for(let i=0;i<beamCount;i++) beamData.push({alive:false, p1:new THREE.Vector3(), p2:new THREE.Vector3(), life:0, maxLife:0});
+scene.add(beams);
+
+function spawnExplosion(x,y,z, size=40){
+  for(let d of explData){ if(!d.alive){ d.alive=true; d.pos.set(x,y,z); d.size=size; d.life=0; d.maxLife=rnd(0.5,1.2); d.vel.set(rnd(-1,1),rnd(-1,1),rnd(-1,1)).normalize().multiplyScalar(rnd(100,400)); d.rot.set(rnd(0,6),rnd(0,6),rnd(0,6)); return; } }
+}
+function spawnProjectile(x,y,z, dx,dy,dz, speed=900, life=1.2){
+  for(let d of projData){ if(!d.alive){ d.alive=true; d.pos.set(x,y,z); d.vel.set(dx,dy,dz).normalize().multiplyScalar(speed); d.life=0; d.maxLife=life; return; } }
+}
+function spawnBeam(x1,y1,z1,x2,y2,z2, life=0.15){
+  for(let d of beamData){ if(!d.alive){ d.alive=true; d.p1.set(x1,y1,z1); d.p2.set(x2,y2,z2); d.life=0; d.maxLife=life; return; } }
+}
+
+// ---------- audio ----------
+let audioCtx = null;
+let audioStarted = false;
+let masterGain = null;
+function ensureAudio(){
+  if(audioStarted) return;
+  audioCtx = new (window.AudioContext||window.webkitAudioContext)();
+  masterGain = audioCtx.createGain(); masterGain.gain.value = 0; masterGain.connect(audioCtx.destination);
+  audioStarted = true;
+}
+function playTone(freq, time, dur, type='sine', vol=0.08){
+  if(!audioStarted||!window.FILM.muted) return;
+  const t = audioCtx.currentTime + time;
+  const o = audioCtx.createOscillator(); o.type=type; o.frequency.setValueAtTime(freq, t);
+  const g = audioCtx.createGain(); g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t+dur);
+  o.connect(g); g.connect(masterGain); o.start(t); o.stop(t+dur);
+}
+function playNoise(time, dur, vol=0.15, freq=120){
+  if(!audioStarted||!window.FILM.muted) return;
+  const t = audioCtx.currentTime + time;
+  const b = audioCtx.createBufferSource(); const buf = audioCtx.createBuffer(1, audioCtx.sampleRate*dur, audioCtx.sampleRate);
+  const d = buf.getChannelData(0);
+  for(let i=0;i<d.length;i++) d[i] = (Math.random()*2-1) * Math.exp(-i/(audioCtx.sampleRate*dur*0.4));
+  b.buffer = buf;
+  const g = audioCtx.createGain(); g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t+dur);
+  b.connect(g); g.connect(masterGain); b.start(t); b.stop(t+dur);
+}
+
+// ---------- timeline / shots ----------
+const DURATION = 40;
+const SHOTS = [
+  {start:0, end:5, name:'Wide: The Armistice Line'},
+  {start:5, end:9, name:'Hull Detail: Vanguard-class'},
+  {start:9, end:13, name:'Dogfight: Interceptor Wing'},
+  {start:13, end:17, name:'Broadside: Sovereign-class'},
+  {start:17, end:21, name:'Tracking: Breach and Venting'},
+  {start:21, end:27, name:'Turning Point: Spinal Failure'},
+  {start:27, end:33, name:'Aftermath: Regroup'},
+  {start:33, end:DURATION, name:'Final Pullback'}
+];
+
+function getShot(t){
+  for(const s of SHOTS) if(t>=s.start && t<s.end) return s;
+  return SHOTS[SHOTS.length-1];
+}
+
+function cameraForShot(shot, lt){
+  // lt 0..1 within shot
+  let pos, target, fov;
+  const ease = easeInOutCubic;
+  if(shot===SHOTS[0]){
+    pos = new THREE.Vector3(-12000, 3000, 6000).lerp(new THREE.Vector3(-10000,2500,4500), ease(lt));
+    target = new THREE.Vector3(0,200,0);
+    fov = 40;
+  } else if(shot===SHOTS[1]){
+    const t=lt*Math.PI*2;
+    pos = new THREE.Vector3(-1800+Math.sin(t)*300, 600+Math.cos(t)*200, -1200);
+    target = new THREE.Vector3(-4500,400,0);
+    fov = 30;
+  } else if(shot===SHOTS[2]){
+    pos = new THREE.Vector3(2000, -400, 1500).lerp(new THREE.Vector3(3500,-800,2200), ease(lt));
+    target = new THREE.Vector3(4500,-300,0);
+    fov = 35;
+  } else if(shot===SHOTS[3]){
+    pos = new THREE.Vector3(8000, 1500, -2000).lerp(new THREE.Vector3(6000,1000,-1000), ease(lt));
+    target = new THREE.Vector3(4500,-300,0);
+    fov = 32;
+  } else if(shot===SHOTS[4]){
+    pos = new THREE.Vector3(-2500, 800, -1800).lerp(new THREE.Vector3(-600,500,-3200), ease(lt));
+    target = new THREE.Vector3(-4500,400,0);
+    fov = 28;
+  } else if(shot===SHOTS[5]){
+    pos = new THREE.Vector3(-4000, 2000, -2500).lerp(new THREE.Vector3(-2000,1000,-1000), ease(lt));
+    target = new THREE.Vector3(-4500,400,0);
+    fov = 30;
+  } else if(shot===SHOTS[6]){
+    pos = new THREE.Vector3(-3000, 1500, 6000).lerp(new THREE.Vector3(-1000,1000,9000), ease(lt));
+    target = new THREE.Vector3(-4500,0,0);
+    fov = 34;
+  } else {
+    pos = new THREE.Vector3(-5000, 5000, 12000).lerp(new THREE.Vector3(-2000,4000,20000), ease(lt));
+    target = new THREE.Vector3(0,-2000,0);
+    fov = 45;
+  }
+  return {pos, target, fov};
+}
+
+// ---------- state ----------
+let filmTime = 0;
+let playing = true;
+let muted = true;
+let pointerVisible = false;
+let hideTimer = null;
+
+window.FILM = {
+  duration: DURATION,
+  get time(){ return filmTime; },
+  shots: SHOTS.map(s=>({start:s.start, end:s.end, name:s.name})),
+  muted: true,
+  play(){ playing = true; document.getElementById('btnPlay').textContent = 'PAUSE'; },
+  pause(){ playing = false; document.getElementById('btnPlay').textContent = 'PLAY'; },
+  seek(t){
+    filmTime = Math.max(0, Math.min(DURATION, t));
+    updateUI();
+    renderFrame(filmTime);
+  },
+  set muted(v){ muted = !!v; document.getElementById('soundToggle').textContent = muted?'SOUND: OFF':'SOUND: ON'; ensureAudio(); if(masterGain) masterGain.gain.setTargetAtTime(muted?0:1, audioCtx.currentTime, 0.1); },
+  get muted(){ return muted; }
+};
+
+// ---------- update world ----------
+function updateWorld(t){
+  // rotate planet slowly
+  planet.rotation.y += 0.0002;
+  // sun visual pulse
+  const pulse = 1 + Math.sin(t*3)*0.05;
+  sunVis.scale.set(pulse,pulse,pulse);
+
+  // ships slow drift
+  shipA.position.y = 400 + Math.sin(t*0.1)*40;
+  shipA.rotation.y = 0.25 + Math.sin(t*0.05)*0.02;
+  shipB.position.y = -300 + Math.cos(t*0.1)*40;
+  shipB.rotation.y = -0.25 + Math.cos(t*0.05)*0.02;
+
+  // turrets track target deterministically
+  [shipA, shipB].forEach((ship, si)=>{
+    const tdata = ship.userData.turrets;
+    const enemy = si===0 ? shipB : shipA;
+    tdata.forEach((td, i)=>{
+      td.timer += 0.02;
+      const targetPos = enemy.position.clone().add(new THREE.Vector3(Math.sin(t+td.index)*800, Math.cos(t*0.7+td.index)*400, Math.sin(t*1.1+td.index)*600));
+      td.dummy.lookAt(targetPos);
+      td.dummy.updateMatrix();
+      td.mesh.setMatrixAt(td.index, td.dummy.matrix);
+      // fire
+      if(Math.sin(td.timer*2.5 + si)>0.96){
+        const barrelDir = new THREE.Vector3(0,0,-1).applyQuaternion(td.dummy.quaternion);
+        const p = td.dummy.getWorldPosition(new THREE.Vector3());
+        spawnProjectile(p.x,p.y,p.z, barrelDir.x, barrelDir.y, barrelDir.z, rnd(600,900), rnd(0.8,1.4));
+        spawnBeam(p.x,p.y,p.z, targetPos.x,targetPos.y,targetPos.z, 0.12);
+        playTone(120 + si*400, 0, 0.05, 'square', 0.04);
+      }
+    });
+    td.mesh && (td.mesh.instanceMatrix.needsUpdate=true);
+  });
+  shipA.userData.turrets.forEach(td=>{ td.mesh.instanceMatrix.needsUpdate=true; });
+  shipB.userData.turrets.forEach(td=>{ td.mesh.instanceMatrix.needsUpdate=true; });
+
+  // small ships
+  const centerA = shipA.position.clone();
+  const centerB = shipB.position.clone();
+  const instA = smallInstA; const instB = smallInstB;
+  const matsA = []; const matsB = [];
+  for(let i=0;i<SMALL;i++){
+    const d = smallData[i];
+    const faction = d.faction;
+    const center = faction===0 ? centerA : centerB;
+    const t2 = t + d.phase;
+    d.angle += d.speed;
+    const orbit = d.orbit + Math.sin(t2*0.5 + d.state)*300;
+    const x = center.x + Math.cos(d.angle)*orbit + d.offsetX + Math.sin(t2*2)*200;
+    const y = center.y + Math.sin(d.angle)*orbit*0.6 + d.offsetY + Math.cos(t2)*100;
+    const z = center.z + Math.sin(d.angle)*orbit*0.8 + d.offsetZ + Math.sin(t2*1.3)*150;
+    // dogfight strafe near enemy at certain times
+    if(t>9 && t<13){
+      const ex = faction===0 ? centerB.x : centerA.x;
+      const lerpAmt = smoothstep(9,13,t);
+      x = lerp(x, ex + (faction===0?-1500:1500) + Math.sin(t2*5)*300, lerpAmt*0.5);
+      z = lerp(z, (faction===0?-1000:1000) + Math.cos(t2*5)*300, lerpAmt*0.5);
+    }
+    dummy.setPosition(x,y,z);
+    dummy.lookAt(new THREE.Vector3(x + Math.cos(d.angle), y, z + Math.sin(d.angle)));
+    dummy.updateMatrix();
+    const sx = d.sx + Math.sin(t2*3)*0.4; const sy = d.sy; const sz = d.sz;
+    dummy.setScale(sx,sy,sz); dummy.updateMatrix();
+    if(faction===0){ matsA.push(dummy.matrix); } else { matsB.push(dummy.matrix); }
+    // occasional missile
+    if(Math.sin(t2*1.7 + i)>0.985 && Math.random()<0.02){
+      spawnProjectile(x,y,z, Math.cos(d.angle)*0.5, Math.sin(t2), Math.sin(d.angle)*0.5, rnd(400,700), rnd(1.5,2.5));
+    }
+  }
+  // re-upload matrices
+  // Note: InstancedMesh count fixed; set matrices per slot
+  const countA = SMALL/2; const countB = SMALL/2;
+  let ka=0, kb=0;
+  for(let i=0;i<SMALL;i++){
+    if(smallData[i].faction===0){ smallInstA.setMatrixAt(ka++, matsA[ka-1]); }
+    else { smallInstB.setMatrixAt(kb++, matsB[kb-1]); }
+  }
+  smallInstA.instanceMatrix.needsUpdate=true; smallInstB.instanceMatrix.needsUpdate=true;
+
+  // projectiles
+  let pActive=0;
+  projData.forEach(d=>{
+    if(d.alive){
+      d.pos.add(d.vel.clone().multiplyScalar(1/60));
+      d.life += 1/60;
+      if(d.life>=d.maxLife){ d.alive=false; }
+      else { dummy.position.copy(d.pos); dummy.updateMatrix(); projectiles.setMatrixAt(pActive++, dummy.matrix); }
+    }
+  });
+  projectiles.count = pActive; projectiles.instanceMatrix.needsUpdate=true;
+
+  // explosions + debris drift
+  let eActive=0;
+  explData.forEach(d=>{
+    if(d.alive){
+      d.pos.add(d.vel.clone().multiplyScalar(1/60));
+      d.vel.multiplyScalar(0.96);
+      d.life += 1/60;
+      if(d.life>=d.maxLife){ d.alive=false; }
+      else {
+        dummy.position.copy(d.pos); dummy.rotation.copy(d.rot);
+        const s = d.size * (1 - d.life/d.maxLife) * 0.6 + 5;
+        dummy.setScale(s,s,s); dummy.updateMatrix(); explosions.setMatrixAt(eActive++, dummy.matrix);
+      }
+    }
+  });
+  explosions.count = eActive; explosions.instanceMatrix.needsUpdate=true;
+
+  // beams
+  let bActive=0;
+  beamData.forEach(d=>{
+    if(d.alive){
+      d.life += 1/60;
+      if(d.life>=d.maxLife){ d.alive=false; }
+      else {
+        const dir = new THREE.Vector3().subVectors(d.p2, d.p1);
+        const len = dir.length(); dir.normalize();
+        dummy.position.copy(d.p1).addScaledVector(dir, len*0.5);
+        dummy.lookAt(d.p2); dummy.updateMatrix();
+        dummy.setScale(6,6,len); dummy.updateMatrix(); beams.setMatrixAt(bActive++, dummy.matrix);
+      }
+    }
+  });
+  beams.count = bActive; beams.instanceMatrix.needsUpdate=true;
+
+  // story destruction
+  if(t>=21 && t<27){
+    const prog = (t-21)/6;
+    // ship A breaks along spine
+    const chunks = shipA.userData.chunks;
+    const sep = prog * 400;
+    chunks[0].position.set(-sep*0.8, Math.sin(prog*Math.PI)*100, -sep*0.5);
+    chunks[0].rotation.z = prog*0.4;
+    chunks[1].position.set(0, Math.sin(prog*Math.PI)*300, 0);
+    chunks[1].rotation.x = prog*0.2;
+    chunks[2].position.set(sep*0.8, -Math.sin(prog*Math.PI)*100, sep*0.5);
+    chunks[2].rotation.z = -prog*0.4;
+    if(Math.floor(t*20)%5===0) spawnExplosion(-4500 + rnd(-800,800), rnd(-500,1200), rnd(-2000,2000), rnd(60,200));
+    if(Math.floor(t*30)%10===0) playNoise(0, 0.6, 0.2);
+  } else if(t>=27){
+    // falling into atmosphere
+    const fall = (t-27);
+    shipA.position.y -= fall * 60;
+    shipA.position.z -= fall * 30;
+    shipA.rotation.x += 0.005;
+    shipA.rotation.z += 0.004;
+  }
+
+  // scripted big explosions early
+  if(t>13 && t<15 && Math.floor(t*40)%20===0){
+    spawnExplosion(4500 + rnd(-600,600), rnd(-800,500), rnd(-1500,1500), rnd(100,300));
+    playTone(60, 0, 1.0, 'sawtooth', 0.1);
+  }
+  if(t>21 && t<23 && Math.floor(t*50)%15===0){
+    spawnExplosion(-4500 + rnd(-900,900), rnd(-400,1400), rnd(-2200,2200), rnd(200,500));
+    playNoise(0, 1.0, 0.35);
+  }
+}
+
+// ---------- render ----------
+function renderFrame(t){
+  updateWorld(t);
+  const shot = getShot(t);
+  const lt = shot.end>shot.start ? (t - shot.start)/(shot.end - shot.start) : 0;
+  const cam = cameraForShot(shot, lt);
+  camera.position.copy(cam.pos);
+  camera.lookAt(cam.target);
+  camera.fov = cam.fov;
+  camera.updateMatrixWorld();
+  // subtle handheld shake
+  if(shot===SHOTS[2] || shot===SHOTS[4]){
+    camera.position.x += Math.sin(t*60)*20; camera.position.y += Math.cos(t*45)*15;
+  }
+  postMat.uniforms.uTime.value = t;
+  postMat.uniforms.uFocus.value = 3500 + Math.sin(t*2)*500;
+
+  renderer.setRenderTarget(rtScene);
+  renderer.render(scene, camera);
+  renderer.setRenderTarget(null);
+  renderer.render(postScene, postCam);
+}
+
+function updateUI(){
+  const m = Math.floor(filmTime); const s = Math.floor((filmTime%1)*60);
+  const mm = Math.floor(DURATION); const ss = Math.floor((DURATION%1)*60);
+  document.getElementById('timeDisplay').textContent = `${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')} / ${String(mm).padStart(2,'0')}:${String(ss).padStart(2,'0')}`;
+  document.getElementById('scrub').value = (filmTime/DURATION)*100;
+}
+
+// ---------- loop ----------
+let last = performance.now();
+function loop(now){
+  const dt = Math.min(0.05, (now-last)/1000); last = now;
+  if(playing && filmTime < DURATION){
+    filmTime += dt;
+    if(filmTime >= DURATION){ filmTime = DURATION; playing=false; showTitle(); }
+  }
+  renderFrame(filmTime);
+  updateUI();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+// ---------- UI ----------
+const btnPlay = document.getElementById('btnPlay');
+const btnRestart = document.getElementById('btnRestart');
+const scrub = document.getElementById('scrub');
+const titleCard = document.getElementById('titleCard') || document.getElementById('titlecard');
+const soundToggle = document.getElementById('soundToggle');
+const controls = document.getElementById('controls');
+
+function showControls(){ controls.classList.add('visible'); soundToggle.classList.add('visible'); if(hideTimer) clearTimeout(hideTimer); hideTimer = setTimeout(()=>{ controls.classList.remove('visible'); soundToggle.classList.remove('visible'); }, 3000); }
+function showTitle(){ titleCard.style.display='flex'; controls.style.opacity='0'; soundToggle.style.opacity='0'; }
+function hideTitle(){ titleCard.style.display='none'; filmTime=0; playing=true; btnPlay.textContent='PAUSE'; updateUI(); }
+
+window.addEventListener('pointermove', showControls);
+btnPlay.addEventListener('click', ()=>{ playing?playing=false: (playing=true, btnPlay.textContent='PAUSE'); btnPlay.textContent = playing?'PAUSE':'PLAY'; });
+btnRestart.addEventListener('click', ()=>{ filmTime=0; playing=true; btnPlay.textContent='PAUSE'; hideTitle(); });
+scrub.addEventListener('input', (e)=>{ playing=false; btnPlay.textContent='PLAY'; filmTime = (parseFloat(e.target.value)/100)*DURATION; updateUI(); renderFrame(filmTime); });
+titleCard.addEventListener('click', hideTitle);
+soundToggle.addEventListener('click', ()=>{ window.FILM.muted = !window.FILM.muted; });
+window.addEventListener('keydown', (e)=>{ if(e.code==='Space'){ e.preventDefault(); playing=!playing; btnPlay.textContent=playing?'PAUSE':'PLAY'; } });
+
+window.addEventListener('resize', ()=>{
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  camera.aspect = window.innerWidth/window.innerHeight; camera.updateProjectionMatrix();
+  const rt = makeRT(); rtScene.dispose?null:null; // replace simple
+  // recreate render target
+  const old = rtScene;
+  const size = renderer.getSize(new THREE.Vector2());
+  const nr = new THREE.WebGLRenderTarget(size.width, size.height, {minFilter:THREE.LinearFilter, magFilter:THREE.LinearFilter, format:THREE.RGBAFormat, colorSpace:THREE.SRGBColorSpace});
+  nr.depthTexture = new THREE.DepthTexture();
+  postMat.uniforms.tColor.value = nr.texture;
+  postMat.uniforms.tDepth.value = nr.depthTexture;
+  postMat.uniforms.uRes.value.set(size.width, size.height);
+  // dispose old
+  old.dispose();
+  // Three.js RT dispose not directly exposed; set reference
+  // patch by replacing global
+  // (simplified; acceptable)
+});
+
+</script>
+</body>
+</html>
