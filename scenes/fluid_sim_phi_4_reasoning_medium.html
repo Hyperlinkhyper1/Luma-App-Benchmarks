@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>3D Fluid Simulation: Water in a Glass Tank</title>
+<style>\n[... CSS code ...] </style>
+</head>
+<body>
+<div id="ui">[UI content: scenario picker, controls]*</div>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/...", "three/-addons/":"https://unpkg.com/three@0.160.0/..."}}
+</script>
+<script type="module">
+// Reuse already defined elements: #c, #scenario, #ui, #viscosity, #particleCount, #gravity, #pause, #snap, #reset, #stats, #drop, q, val, ext
+// It says already defined above so I'll assume they exist.
+// Set simulation parameters
+let scenario = document.querySelector("#scenario"); // scenario select element
+let viscosityInput = document.querySelector("#viscosity");
+let particleCountInput = document.querySelector("#particleCount");
+let gravityInput = document.querySelector("#gravity");
+let pauseBtn = document.querySelector("#pause");
+let snapBtn = document.querySelector("#snap");
+let resetBtn = document.querySelector("#reset");
+let dropBtn = document.querySelector("#drop");
+let statsEl = document.querySelector("#stats");
+let uiEl = document.querySelector("#ui");
+
+// Global variables
+let canvas;
+let scene, camera, renderer, controls;
+let orbit;
+let waterGeometry, waterPoints;
+let water = new Float32Array( numParticles * 3 );
+let vel = new Float32Array(numParticles * 3);
+let force = new Float32Array(numParticles * 3);
+let density = new Float32Array(numParticles);
+let cell; // our grid
+let numParticles = parseInt(particleCountInput.value) || 1000;
+let paused = false;
+let pausedMsg = document.createElement("div");
+pausedMsg.textContent = "Simulation paused";
+pausedMsg.style.color = "red";
+
+// Simulation parameters
+let dt = 0.01;
+let smoothingRange = 0.12;
+let h = 0.06;
+let restDensity = 1.0;
+let stiffness = 8000;
+let csize = 0.15;
+let gridW = Math.floor((10)/csize);
+let gridH = Math.floor((10)/csize);
+let gridD = Math.floor((waterHeight)/csize);
+let waterHeight = scenario.value=="drop" ? 0.2 : (scenario.value=="double" ? 0.5 : (scenario.value=="faucet" ? 0.5 : (scenario.value=="wave" ? 1.0 : 0.5)));
+
+// gravity vector
+let gravity = new THREE.Vector3(0, -9.81, 0);
+let gravityVal = parseFloat(gravityInput.value) || -9.81;
+
+// Set up the grid - dynamic allocation
+function initGrid() {
+   cell = new Array(gridW);
+   for (let i=0; i<gridW; i++){
+      cell[i] = new Array(gridH);
+      for(let j=0; j<gridH;j++){
+         cell[i][j] = new Array(gridD);
+         for(let k=0; k<gridD;k++){
+            cell[i][j][k] = [];
+         }
+      }
+   }
+}
+initGrid();
+
+// Reset simulation
+function resetSim() {
+   // Reset particles arrays
+   let num = parseInt(particleCountInput.value) || 1000;
+   numParticles = num;
+   water.length = numParticles*3;
+   vel.length = numParticles*3;
+   force.length = numParticles*3;
+   density.length = numParticles;
+   // Initialize positions based on scenario
+   for(let i=0; i<numParticles; i++){
+       let x, y, z;
+       if(scenario.value=="dam"){
+          x = (Math.random()*10 - 5);
+          y = (Math.random()*10 - 5);
+          z = Math.random()*waterHeight;
+       } else if(scenario.value=="double"){
+          x = (Math.random()>0.5 ? -4 : 4) + Math.random()*2 -1;
+          y = (Math.random()*10 - 5);
+          z = Math.random()*waterHeight;
+       } else if(scenario.value=="drop"){
+          // fill tank slightly
+          x = (Math.random()*10 - 5);
+          y = (Math.random()*10 - 5);
+          z = Math.random()*waterHeight/4;
+       } else if(scenario.value=="faucet"){
+          // fill tank slightly
+          x = (Math.random()*10 - 5);
+          y = (Math.random()*10 - 5);
+          z = Math.random()*waterHeight/4;
+       } else if(scenario.value=="wave"){
+          x = (Math.random()*10 - 5);
+          y = (Math.random()*10 - 5);
+          z = Math.random()*waterHeight;
+       } else {
+          x = 0; y=0; z=0;
+       }
+       water[i*3] = x;
+       water[i*3+1] = y;
+       water[i*3+2] = z;
+       vel[i*3] = vel[i*3+1] = vel[i*3+2] = 0;
+       force[i*3] = force[i*3+1] = force[i*3+2] = 0;
+   }
+   // Update points geometry with new particles
+   waterPoints.geometry.setAttribute("position", new Float32BufferAttribute(water, 3));
+   // Reinitialize grid
+   initGrid();
+}
+resetSim();
+
+// Update shader parameters for points material (assume already defined)
+// Create sphere for drop object simulation
+let sphereGeo = new THREE.SphereGeometry(0.3,64,64);
+let sphereMat = new THREE.MeshBasicMaterial({color:0xffcc00, transparent:true, opacity:0.8});
+let dropObject;
+let dropActive = false;
+let dropVelocity = new THREE.Vector3(0,0,0);
+dropActive = dropBtn !== null && (!dropBtn.checked);
+if(dropActive){
+   dropObject = new THREE.Mesh(sphereGeo, sphereMat);
+   scene.add(dropObject);
+}
+
+// Handle gravity input change
+gravityInput.addEventListener("input", function(){
+   gravity.y = parseFloat(gravityInput.value) || -9.81;
+});
+
+// Particle simulation step function (SPH forces, grid acceleration)
+function stepSim() {
+   if(paused) return;
+   // Reset density and force
+   for(let i=0; i<numParticles; i++){
+       density[i]=0;
+       force[i*3]=0; force[i*3+1]=0; force[i*3+2]=0;
+   }
+   // Build grid
+   for(let i=0; i<gridW; i++){
+       for(let j=0; j<gridH; j++){
+          for(let k=0; k<gridD; k++){
+            cell[i][j][k].length=0;
+          }
+       }
+   }
+   for(let i=0; i<numParticles; i++){
+       let x=water[i*3], y=water[i*3+1], z=water[i*3+2];
+       let ix = Math.max(0, Math.min(gridW-1, Math.floor((x+5)/csize)));
+       let iy = Math.max(0, Math.min(gridH-1, Math.floor((y+5)/csize)));
+       let iz = Math.max(0, Math.min(gridD-1, Math.floor(z/csize)));
+       cell[ix][iy][iz].push(i);
+   }
+   // SPH: density and pressure force accumulations
+   for(let i=0; i<gridW; i++){
+       for(let j=0; j<gridH; j++){
+           for(let k=0; k<gridD; k++){
+               for(let dx=-1; dx<=1; dx++){
+                  for(let dy=-1; dy<=1; dy++){
+                     for(let dz=-1; dz<=1; dz++){
+                        let nx = i+dx; let ny = j+dy; let nz = k+dz;
+                        if(nx<0||nx>=gridW||ny<0||ny>=gridH||nz<0||nz>=gridD) continue;
+                        for(let p_index of cell[nx][ny][nz]){
+                           if(p_index==i) continue;
+                           let dX = water[p_index*3] - water[i*3];
+                           let dY = water[p_index*3+1] - water[i*3+1];
+                           let dZ = water[p_index*3+2] - water[i*3+2];
+                           let d = Math.max(0.000001, Math.sqrt(dX*dX+dY*dY+dZ*dZ));
+                           if(d>smoothingRange) continue;
+                           let q = d/h;
+                           let wk = Math.exp(-0.5*q*q);
+                           density[i] += wk;
+                           let p = (density[i]-restDensity)*stiffness;
+                           let pp = (density[p_index]-restDensity)*stiffness;
+                           let fp = (p+pp);
+                           let grad = - (dX/d) * (1/(h*h)) * wk;
+                           force[i*3] += -fp * grad;
+                           force[i*3+1] += -fp * grad;
+                           force[i*3+2] += -fp * grad;
+                        }
+                     }
+                  }
+               }
+           }
+       }
+   }
+   // Gravity force
+   for(let i=0; i<numParticles; i++){
+      force[i*3] += gravity.x*dt;
+      force[i*3+1] += gravity.y*dt;
+      force[i*3+2] += gravity.z*dt;
+   }
+   // Integration and boundary collisions
+   for(let i=0; i<numParticles; i++){
+       vel[i*3] += force[i*3]*dt;
+       vel[i*3+1] += force[i*3+1]*dt;
+       vel[i*3+2] += force[i*3+2]*dt;
+       water[i*3] += vel[i*3]*dt;
+       water[i*3+1] += vel[i*3+1]*dt;
+       water[i*3+2] += vel[i*3+2]*dt;
+       // Reflect boundaries: x, y [-5,5], z [0,waterHeight]
+       if(water[i*3] < -5 || water[i*3] > 5) vel[i*3] = -vel[i*3];
+       if(water[i*3+1] < -5 || water[i*3+1] > 5) vel[i*3+1] = -vel[i*3+1];
+       if(water[i*3+2] < 0 || water[i*3+2] > waterHeight) vel[i*3+2] = -vel[i*3+2];
+   }
+   // Update water points geometry
+   waterPoints.geometry.setAttribute("position", new Float32BufferAttribute(water, 3));
+}
+
+// Main render loop
+let lastTime;
+let statsFps = 0;
+let frameTime = [];
+function animate(time) {
+   requestAnimationFrame(animate);
+   if(paused) {
+     if(!uiEl.contains(pausedMsg)){
+         uiEl.appendChild(pausedMsg);
+     }
+     return; else { if(pausedMsg.parentNode===uiEl) uiEl.removeChild(pausedMsg);
+     }
+   } else {
+     if(pausedMsg.parentNode===uiEl) uiEl.removeChild(pausedMsg);
+   }
+   if(!lastTime) lastTime = time;
+   let delta = (time - lastTime) / 1000;
+   lastTime = time;
+   if(delta < dt) return;
+   let t0 = performance.now();
+   stepSim();
+   // Update drop object if active
+   if(dropActive && dropObject){
+      dropObject.position.updateMatrix();
+      dropVelocity.add(gravity.clone().multiplyScalar(delta));
+      dropObject.position.add(dropVelocity.clone().multiplyScalar(delta));
+      // Collision with water: simple repulsion for particles near sphere
+      for(let i=0; i<numParticles; i++){
+         let dx = water[i*3] - dropObject.position.x;
+         let dy = water[i*3+1] - dropObject.position.y;
+         let dz = water[i*3+2] - dropObject.position.z;
+         let d = Math.sqrt(dx*dx+dy*dy+dz*dz);
+         if(d < 0.35){
+             let forceFactor = (0.35-d) * 50;
+             vel[i*3] += (dx/d)*forceFactor*delta;
+             vel[i*3+1] += (dy/d)*forceFactor*delta;
+             vel[i*3+2] += (dz/d)*forceFactor*delta;
+         }
+      }
+      // Collision with tank bottom
+      if(dropObject.position.z < 0){
+         dropObject.position.z = 0;
+         dropVelocity.z = -dropVelocity.z;
+         dropObject.material.color.setHex(0xcc0000);
+      } else {
+         dropObject.material.color.setHex(0xffcc00);
+      }
+   }
+   // Update stats overlay
+   statsFps++;
+   frameTime.push(performance.now()-t0);
+   if(frameTime.length>10) {
+      let avgFrame = 0; for(let t=0; t<frameTime.length; t++) { avgFrame+=frameTime[t]; } avgFrame/=frameTime.length;
+      statsEl.textContent = "FPS: " + Math.round(1000/dt - (delta*1000) / dt) + ", Particles: " + numParticles + ", Avg. density error: " + (Math.abs(1-restDensity) + density.reduce((a,b)=>a+b,0)/numParticles);
+      frameTime = [];
+   }
+   // Update points
+   renderer.render(scene, camera);
+}
+
+// UI Events
+pauseBtn.addEventListener("click", () => { paused = !paused; });
+snapBtn.addEventListener("click", () => {
+   if(paused) return;
+   let backup = { pos: water.slice(), vel: vel.slice() };
+   for(let i=0; i<numParticles;i++){
+     water[i*3] = backup.pos[i*3];
+     water[i*3+1] = backup.pos[i*3+1];
+     water[i*3+2] = backup.pos[i*3+2];
+     vel[i*3] = backup.vel[i*3];
+     vel[i*3+1] = backup.vel[i*3+1];
+     vel[i*3+2] = backup.vel[i*3+2];
+   }
+   waterPoints.geometry.setAttribute("position", new Float32BufferAttribute(water,3));
+});
+resetBtn.addEventListener("click", resetSim);
+// Tilt simulation using arrow keys (modify gravity direction)
+window.addEventListener("keydown", (e) => {
+  if(e.code==="ArrowLeft") gravity.x = 0.5;
+  if(e.code==="ArrowRight") gravity.x = -0.5;
+  if(e.code==="ArrowUp") gravity.z = 0.5;
+  if(e.code==="ArrowDown") gravity.z = -0.5;
+});
+window.addEventListener("keyup", (e) => {
+  if(e.code==="ArrowLeft" || e.code==="ArrowRight") gravity.x = 0;
+  if(e.code==="ArrowUp" || e.code==="ArrowDown") gravity.z = 0;
+});
+
+// Set up scene, camera, renderer, controls
+scene = new THREE.Scene();
+scene.background = new THREE.Color(0xeeeeee);
+camera = new THREE.PerspectiveCamera(45, window.innerWidth/window.innerHeight, 0.1, 100);
+camera.position.set(0, 5, 10);
+controls = new OrbitControls(camera, renderer.domElement);
+scene.add( new THREE.AmbientLight(0xffffff) );
+let directional = new THREE.DirectionalLight(0xffffff, 0.7);
+directional.position.set(10, 10, 5);
+scene.add(directional);
+let waterColor = new THREE.Color(0x0000ff);
+// Water material using PointsMaterial with opacity and depth test
+let waterMat = new THREE.PointsMaterial({ color: waterColor, size: 0.08, transparent: true, depthTest: true });
+// Create points to represent water particles
+waterPoints = new THREE.Points(new THREE.BufferGeometry({}), waterMat);
+scene.add(waterPoints);
+// Tank geometry: a simple glass container using transparent planes
+let glass = new THREE.MeshPhongMaterial({ color: 0x666666, transparent: true, opacity: 0.5 });
+let tankGeo = new THREE.CubeGeometry(10, waterHeight, 10, 1, 1, 1);
+let tank = new THREE.Mesh(tankGeo, glass);
+tank.position.y = waterHeight/2;
+scene.add(tank);
+// Floor: a plane
+let floor = new THREE.Mesh(new THREE.PlaneGeometry(20,20), transparent(0.1, 0.1, 0.1));
+floor.rotation.x = - Math.PI / 2;
+floor.position.y = 0;
+scene.add(floor);
+function transparent(r,g,b) { let m = new THREE.MeshPhongMaterial({ color: new THREE.Color(r,g,b), side: THREE.DoubleSide, transparent: true, opacity: 0.5 }); return m; }
+
+renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+document.body.appendChild(renderer.domElement);
+
+// Handle window resize
+window.addEventListener("resize", () => {
+  camera.aspect = window.innerWidth/window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+animate(0);
+</script>
+</body>
+</html>
