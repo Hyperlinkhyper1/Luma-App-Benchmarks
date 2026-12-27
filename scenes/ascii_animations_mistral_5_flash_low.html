@@ -1,0 +1,890 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ASCII Film</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    overflow: hidden;
+    background: #0b0d12;
+  }
+  body {
+    display: flex;
+    flex-direction: column;
+    font: 12px/1.2 system-ui, sans-serif;
+  }
+  #bar {
+    flex: none;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 8px 10px;
+    background: #11141b;
+    border-bottom: 1px solid #2a2f3a;
+    color: #d7dce5;
+  }
+  button {
+    padding: 6px 10px;
+    border: 1px solid #384256;
+    border-radius: 4px;
+    background: #1b2130;
+    color: #d7dce5;
+    font: inherit;
+    cursor: pointer;
+  }
+  button:hover { background: #273147; }
+  button.active {
+    background: #f2c14e;
+    border-color: #f2c14e;
+    color: #17130a;
+  }
+  #toggle { min-width: 62px; }
+  #scrub {
+    flex: 0 1 240px;
+    min-width: 90px;
+    accent-color: #f2c14e;
+    cursor: pointer;
+  }
+  #clock {
+    min-width: 82px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+    color: #aeb8ca;
+  }
+  #stage {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+  }
+  #screen {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+  @media (max-width: 640px) {
+    #bar { gap: 4px; padding: 6px; }
+    button { padding: 5px 7px; font-size: 11px; }
+    #clock { display: none; }
+    #scrub { flex-basis: 150px; }
+  }
+</style>
+</head>
+<body>
+<div id="bar" role="group" aria-label="Film controls">
+  <button type="button" data-scene="0" aria-pressed="true">1 Christmas</button>
+  <button type="button" data-scene="1" aria-pressed="false">2 Rollercoaster</button>
+  <button type="button" data-scene="2" aria-pressed="false">3 Golden Hour</button>
+  <button type="button" id="toggle">Pause</button>
+  <input id="scrub" type="range" min="0" max="36" step="0.01" value="0" aria-label="Seek through film">
+  <span id="clock">0:00 / 0:36</span>
+</div>
+<main id="stage">
+  <canvas id="screen" aria-label="Christmas ASCII animation"></canvas>
+</main>
+<script>
+(() => {
+  'use strict';
+
+  const COLS = 120;
+  const ROWS = 40;
+  const SCENE_LENGTH = 12;
+  const TOTAL = SCENE_LENGTH * 3;
+  const TAU = Math.PI * 2;
+  const FONT = '16px "Courier New", Courier, monospace';
+  const CELL_H = 17;
+
+  const canvas = document.getElementById('screen');
+  const stage = document.getElementById('stage');
+  const ctx = canvas.getContext('2d');
+  const scrub = document.getElementById('scrub');
+  const clock = document.getElementById('clock');
+  const toggle = document.getElementById('toggle');
+  const sceneButtons = Array.from(document.querySelectorAll('[data-scene]'));
+  const sceneNames = ['Christmas', 'Rollercoaster', 'Golden Hour'];
+
+  let cssW = 1;
+  let cssH = 1;
+  let dpr = 1;
+  let cellW = 9.6;
+  let viewScale = 1;
+  let offsetX = 0;
+  let offsetY = 0;
+
+  let current = 0;
+  let playing = true;
+  let lastTick = performance.now();
+
+  function rnd(n) {
+    const x = Math.sin(n * 127.1 + 311.7) * 43758.5453123;
+    return x - Math.floor(x);
+  }
+
+  function clamp(v, lo, hi) {
+    return Math.max(lo, Math.min(hi, v));
+  }
+
+  class Frame {
+    constructor(bg, color) {
+      this.bg = bg;
+      this.color = color;
+      this.ch = new Array(COLS * ROWS).fill(' ');
+      this.co = new Array(COLS * ROWS).fill(color);
+    }
+
+    put(x, y, ch, color = this.color) {
+      x = Math.round(x);
+      y = Math.round(y);
+      if (x < 0 || x >= COLS || y < 0 || y >= ROWS) return;
+      if (typeof ch !== 'string' || ch.length === 0) return;
+      let code = ch.charCodeAt(0);
+      if (code < 32 || code > 126) code = 63;
+      const i = y * COLS + x;
+      this.ch[i] = String.fromCharCode(code);
+      this.co[i] = color || this.color;
+    }
+
+    text(x, y, s, color = this.color) {
+      x = Math.round(x);
+      y = Math.round(y);
+      for (let i = 0; i < s.length; i++) {
+        this.put(x + i, y, s[i], color);
+      }
+    }
+  }
+
+  function resize() {
+    const rect = stage.getBoundingClientRect();
+    cssW = Math.max(1, rect.width);
+    cssH = Math.max(1, rect.height);
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+    canvas.style.width = cssW + 'px';
+    canvas.style.height = cssH + 'px';
+    ctx.font = FONT;
+    cellW = ctx.measureText('M').width;
+    viewScale = Math.min(
+      cssW / (COLS * cellW),
+      cssH / (ROWS * CELL_H)
+    );
+    offsetX = (cssW - COLS * cellW * viewScale) / 2;
+    offsetY = (cssH - ROWS * CELL_H * viewScale) / 2;
+  }
+
+  function render(f) {
+    canvas.style.background = f.bg;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+    ctx.translate(offsetX, offsetY);
+    ctx.scale(viewScale, viewScale);
+    ctx.font = FONT;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+
+    let lastColor = '';
+    for (let y = 0; y < ROWS; y++) {
+      for (let x = 0; x < COLS; x++) {
+        const i = y * COLS + x;
+        const ch = f.ch[i];
+        if (ch === ' ') continue;
+        const color = f.co[i];
+        if (color !== lastColor) {
+          ctx.fillStyle = color;
+          lastColor = color;
+        }
+        ctx.fillText(ch, x * cellW, y * CELL_H);
+      }
+    }
+  }
+
+  function christmas(t) {
+    const f = new Frame('#071426', '#c9d8ef');
+    const phase = TAU * t / SCENE_LENGTH;
+    const snow = '#e7f2ff';
+    const gold = '#ffd166';
+
+    for (let i = 0; i < 72; i++) {
+      const x = Math.floor(rnd(i * 5 + 1) * COLS);
+      const y = 1 + Math.floor(rnd(i * 5 + 2) * 25);
+      const twinkle = Math.sin(phase * (1 + i % 3) + i * 2.17);
+      if (twinkle > -0.72) {
+        const chars = ['.', '.', '+', '*', 'x'];
+        const ch = chars[Math.floor(rnd(i * 9 + 4) * chars.length)];
+        const color = i % 7 === 0 ? '#ffe6a7' : (i % 5 === 0 ? '#8fd3ff' : '#b9cbe4');
+        f.put(x, y, twinkle > 0.82 ? '+' : ch, color);
+      }
+    }
+
+    for (let dy = -4; dy <= 4; dy++) {
+      for (let dx = -5; dx <= 5; dx++) {
+        const inside = dx * dx / 25 + dy * dy / 16 <= 1;
+        const cut = (dx - 2.2) * (dx - 2.2) / 20 + (dy + 0.5) * (dy + 0.5) / 13 <= 1;
+        if (inside && !cut) {
+          f.put(99 + dx, 5 + dy, rnd(dx * 19 + dy * 37) > 0.55 ? 'O' : 'o', '#dce8f2');
+        }
+      }
+    }
+
+    for (let i = 0; i < 9; i++) {
+      const age = (t / SCENE_LENGTH * 2 + i / 9) % 1;
+      const x = 102 + age * 5 + Math.sin(phase * 2 + i) * 1.2;
+      const y = 11 - age * 10;
+      const ch = age < 0.3 ? 'o' : (age < 0.72 ? 'O' : '.');
+      f.put(x, y, ch, age < 0.6 ? '#71808f' : '#465466');
+    }
+
+    for (let x = 0; x < COLS; x++) {
+      const y = 33 + Math.round(Math.sin(x * 0.19) * 0.45);
+      f.put(x, y, x % 5 === 0 ? '~' : '_', snow);
+      if (x % 7 === 0) f.put(x, y + 1, "'", '#8ea9c1');
+    }
+
+    for (let y = 15; y <= 22; y++) {
+      const half = Math.round((y - 14) * 2.1);
+      const left = 93 - half;
+      const right = 93 + half;
+      for (let x = left; x <= right; x++) {
+        let ch = (x + y) % 3 === 0 ? '=' : '~';
+        if (x === left) ch = '/';
+        if (x === right) ch = '\\';
+        f.put(x, y, ch, x === left || x === right ? '#a84f4f' : '#63313d');
+      }
+    }
+
+    for (let y = 11; y <= 16; y++) {
+      f.put(100, y, '|', '#70414a');
+      f.put(103, y, '|', '#70414a');
+    }
+    f.text(100, 11, '+---+', '#8b5558');
+
+    for (let y = 23; y <= 32; y++) {
+      f.put(80, y, '|', '#8a624f');
+      f.put(106, y, '|', '#8a624f');
+      for (let x = 82; x < 106; x++) {
+        if (rnd(x * 23 + y * 41) > 0.88) f.put(x, y, '.', '#49333b');
+      }
+    }
+    f.text(80, 32, '+' + '_'.repeat(25) + '+', '#8a624f');
+
+    function warmWindow(x, y) {
+      const flicker = Math.sin(phase * 5 + x) > 0.75 ? '*' : '#';
+      f.text(x, y, '+---+', '#a87b56');
+      f.text(x, y + 1, '|' + flicker + ' ' + flicker + '|', '#ffd166');
+      f.text(x, y + 2, '|' + flicker.repeat(3) + '|', '#ffbf47');
+      f.text(x, y + 3, '|' + flicker + ' ' + flicker + '|', '#ffd166');
+      f.text(x, y + 4, '+---+', '#a87b56');
+    }
+
+    warmWindow(84, 24);
+    warmWindow(98, 24);
+
+    f.text(91, 27, '+---+', '#6f493d');
+    f.text(91, 28, '|   |', '#6f493d');
+    f.text(91, 29, '|   |', '#6f493d');
+    f.text(91, 30, '|  o|', '#6f493d');
+    f.text(91, 31, '|   |', '#6f493d');
+    f.put(95, 30, 'o', gold);
+
+    const cx = 40;
+    for (let y = 30; y <= 32; y++) {
+      f.put(cx - 1, y, '|', '#795038');
+      f.put(cx, y, '|', '#9a6a45');
+      f.put(cx + 1, y, '|', '#795038');
+    }
+
+    const needles = ['v', 'v', '^', '*', '~', 'v', 'w'];
+    for (let y = 8; y <= 29; y++) {
+      let half;
+      if (y < 15) half = Math.max(0, Math.floor((y - 7) * 0.75));
+      else if (y < 22) half = 4 + Math.floor((y - 14) * 0.9);
+      else half = 7 + Math.floor((y - 21) * 0.7);
+
+      for (let x = cx - half; x <= cx + half; x++) {
+        let ch = needles[Math.floor(rnd(x * 13 + y * 71) * needles.length)];
+        if ((x + y) % 11 === 0) ch = '~';
+        let color = rnd(x * 7 + y * 29) > 0.72 ? '#2f9e68' : '#17634a';
+        if (x === cx - half) {
+          ch = '/';
+          color = '#43b77b';
+        } else if (x === cx + half) {
+          ch = '\\';
+          color = '#43b77b';
+        } else if (half === 0) {
+          ch = '^';
+        }
+        f.put(x, y, ch, color);
+      }
+    }
+    f.put(cx, 6, '^', '#43b77b');
+    f.put(cx, 7, '^', '#2f9e68');
+
+    const ornaments = [
+      [40, 10, 0], [37, 13, 1], [44, 13, 2],
+      [34, 18, 2], [40, 17, 0], [47, 19, 1],
+      [31, 25, 1], [36, 23, 0], [45, 25, 2],
+      [50, 27, 0], [40, 28, 1], [29, 29, 2],
+      [52, 28, 1]
+    ];
+    const ornamentColors = ['#ff5d6c', '#ffd166', '#70d6ff'];
+    ornaments.forEach((o, i) => {
+      const on = Math.sin(phase * (2 + i % 3) + i * 1.7) > -0.25;
+      f.put(o[0], o[1], on ? '@' : 'o', ornamentColors[o[2]]);
+      if (on && Math.sin(phase * 3 + i) > 0.86) {
+        f.put(o[0] - 1, o[1], '+', ornamentColors[o[2]]);
+        f.put(o[0] + 1, o[1], '+', ornamentColors[o[2]]);
+      }
+    });
+
+    const ray = 2 + (Math.sin(phase * 4) > 0.55 ? 1 : 0);
+    for (let d = 1; d <= ray; d++) {
+      f.put(cx - d, 5, '-', gold);
+      f.put(cx + d, 5, '-', gold);
+      f.put(cx, 5 - d, '|', gold);
+      f.put(cx, 5 + d, '|', gold);
+      if (d <= 2) {
+        f.put(cx - d, 5 - d, '/', '#ffe6a7');
+        f.put(cx + d, 5 - d, '\\', '#ffe6a7');
+        f.put(cx - d, 5 + d, '\\', '#ffe6a7');
+        f.put(cx + d, 5 + d, '/', '#ffe6a7');
+      }
+    }
+    f.put(cx, 5, Math.sin(phase * 4) > 0 ? '@' : '*', '#fff0b3');
+
+    function gift(x, color) {
+      f.text(x, 30, '+-----+', color);
+      f.text(x, 31, '|##|##|', color);
+      f.text(x, 32, '+-----+', color);
+      f.put(x + 3, 30, '|', gold);
+      f.put(x + 3, 31, '|', gold);
+      f.put(x + 3, 32, '|', gold);
+    }
+    gift(25, '#c94c5c');
+    gift(47, '#397fa8');
+
+    f.text(65, 28, '(@)', snow);
+    f.text(64, 29, '/|\\', snow);
+    f.text(65, 30, '(###)', '#c9d9e8');
+    f.text(64, 31, '/_"\\', snow);
+    f.put(68, 28, '>', '#ff9f43');
+
+    for (let i = 0; i < 105; i++) {
+      const cycles = 1 + i % 3;
+      const baseX = rnd(i * 11 + 3) * COLS;
+      const baseY = rnd(i * 11 + 4) * 34;
+      const y = (baseY + cycles * 34 * t / SCENE_LENGTH) % 34;
+      const x = baseX + Math.sin(phase * (1 + i % 2) + i) * 1.6;
+      const flakes = ['.', '.', '*', '+', "'"];
+      f.put(x, y, flakes[i % flakes.length], i % 9 === 0 ? '#ffffff' : '#b9d5ea');
+    }
+
+    const message = '*  M E R R Y   C H R I S T M A S  *';
+    f.text(Math.floor((COLS - message.length) / 2), 37, message, gold);
+    const blessing = 'peace   joy   wonder';
+    f.text(Math.floor((COLS - blessing.length) / 2), 38, blessing, '#8ea9c1');
+    return f;
+  }
+
+  const coasterControl = [
+    [3, 30], [12, 29], [20, 8], [27, 11], [38, 30],
+    [48, 15], [58, 29], [65, 30], [75, 30], [86, 26],
+    [89, 16], [83, 8], [73, 7], [66, 13], [66, 22],
+    [74, 29], [86, 30], [97, 14], [106, 17], [116, 29],
+    [110, 32], [75, 33], [35, 33]
+  ];
+
+  const coasterPath = [];
+  const coasterCum = [0];
+
+  for (let i = 0; i < coasterControl.length; i++) {
+    const n = coasterControl.length;
+    const p0 = coasterControl[(i - 1 + n) % n];
+    const p1 = coasterControl[i];
+    const p2 = coasterControl[(i + 1) % n];
+    const p3 = coasterControl[(i + 2) % n];
+
+    for (let j = 0; j < 24; j++) {
+      const u = j / 24;
+      const u2 = u * u;
+      const u3 = u2 * u;
+      const point = { x: 0, y: 0, tx: 1, ty: 0 };
+      point.x = 0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * u +
+        (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * u2 +
+        (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * u3);
+      point.y = 0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * u +
+        (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * u2 +
+        (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * u3);
+      coasterPath.push(point);
+    }
+  }
+
+  for (let i = 0; i < coasterPath.length; i++) {
+    const n = coasterPath.length;
+    const a = coasterPath[(i - 1 + n) % n];
+    const b = coasterPath[(i + 1) % n];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len = Math.hypot(dx, dy) || 1;
+    coasterPath[i].tx = dx / len;
+    coasterPath[i].ty = dy / len;
+  }
+
+  for (let i = 1; i <= coasterPath.length; i++) {
+    const a = coasterPath[i - 1];
+    const b = coasterPath[i % coasterPath.length];
+    coasterCum.push(coasterCum[i - 1] + Math.hypot(b.x - a.x, b.y - a.y));
+  }
+  const coasterTotal = coasterCum[coasterCum.length - 1];
+
+  function coasterAt(distance) {
+    let d = distance % coasterTotal;
+    if (d < 0) d += coasterTotal;
+    let lo = 0;
+    let hi = coasterPath.length;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >> 1;
+      if (coasterCum[mid] <= d) lo = mid;
+      else hi = mid;
+    }
+    return coasterPath[lo % coasterPath.length];
+  }
+
+  function coasterChar(p) {
+    const ax = Math.abs(p.tx);
+    const ay = Math.abs(p.ty);
+    if (ay > ax * 1.7) return '|';
+    if (ax > ay * 1.7) return '-';
+    return p.tx * p.ty > 0 ? '\\' : '/';
+  }
+
+  function rollercoaster(t) {
+    const f = new Frame('#c9e8f2', '#243b53');
+    const phase = TAU * t / SCENE_LENGTH;
+    const ink = '#243b53';
+    const track = '#5b2a86';
+    const tie = '#342642';
+    const support = '#64748b';
+
+    const sunX = 104;
+    const sunY = 5;
+    f.put(sunX, sunY, '@', '#f4b942');
+    for (let d = 2; d <= 4; d++) {
+      if (Math.sin(phase * 2 + d) > -0.65) {
+        f.put(sunX - d * 2, sunY, '-', '#e9a23b');
+        f.put(sunX + d * 2, sunY, '-', '#e9a23b');
+      }
+    }
+    f.put(sunX, sunY - 3, '|', '#e9a23b');
+    f.put(sunX, sunY + 3, '|', '#e9a23b');
+    f.put(sunX - 3, sunY - 2, '/', '#e9a23b');
+    f.put(sunX + 3, sunY - 2, '\\', '#e9a23b');
+
+    for (let i = 0; i < 6; i++) {
+      const cycles = 1 + i % 2;
+      const direction = i % 2 ? -1 : 1;
+      let x = rnd(i * 17 + 2) * 140 + direction * 140 * cycles * t / SCENE_LENGTH;
+      x = ((x % 140) + 140) % 140 - 10;
+      const y = 3 + (i * 4) % 17;
+      const len = 10 + Math.floor(rnd(i * 31) * 12);
+      for (let j = 0; j < len; j++) {
+        if (j === 0 || j === len - 1 || j % 6 === 0 || rnd(i * 100 + j) > 0.25) {
+          f.put(x + j, y + (j > len * 0.7 ? 1 : 0), j % 6 === 0 ? '~' : '-', '#f7fbfc');
+        }
+      }
+    }
+
+    for (let x = 0; x < COLS; x++) {
+      const ridge = 32 - Math.round(3 * Math.sin(x * 0.045) + 2 * Math.sin(x * 0.11));
+      const slope = Math.sin((x + 1) * 0.045) - Math.sin((x - 1) * 0.045);
+      f.put(x, ridge, slope < 0 ? '/' : '\\', '#6f9f62');
+      for (let y = ridge + 1; y < 35; y++) {
+        if (rnd(x * 37 + y * 13) > 0.77) f.put(x, y, ':', '#87ad72');
+      }
+    }
+
+    for (let x = 0; x < COLS; x++) {
+      f.put(x, 35, '_', '#527a4d');
+      if (x % 2 === 0) f.put(x, 36, x % 6 === 0 ? '"' : ',', '#6f9f62');
+      if (x % 9 === 0) f.put(x, 37, "'", '#87ad72');
+    }
+
+    f.text(2, 24, '+-----------+', ink);
+    f.text(2, 25, '| THE COMET |', '#9b2c3d');
+    f.text(2, 26, '+-----------+', ink);
+    f.text(2, 28, '/-----------\\', ink);
+    for (let y = 27; y <= 34; y++) {
+      if (y !== 28) {
+        f.put(3, y, '|', ink);
+        f.put(13, y, '|', ink);
+      }
+    }
+
+    for (let i = 0; i < coasterPath.length; i += 34) {
+      const p = coasterPath[i];
+      if (p.y < 32.5 && p.y > 10 && (p.x < 63 || p.x > 89)) {
+        for (let y = Math.ceil(p.y + 1); y < 35; y++) {
+          f.put(p.x, y, '|', support);
+          if ((y + i) % 5 === 0) f.put(p.x + 1, y, '/', '#7b8794');
+        }
+        f.put(p.x, 35, '+', support);
+      }
+    }
+
+    for (let i = 0; i < coasterPath.length; i += 5) {
+      const p = coasterPath[i];
+      f.put(p.x, p.y, '=', tie);
+      f.put(p.x - p.ty * 0.8, p.y + p.tx * 0.8, ':', tie);
+    }
+
+    for (let i = 0; i < coasterPath.length; i++) {
+      const p = coasterPath[i];
+      const nx = -p.ty;
+      const ny = p.tx;
+      const ch = coasterChar(p);
+      f.put(p.x + nx * 0.46, p.y + ny * 0.46, ch, track);
+      f.put(p.x - nx * 0.46, p.y - ny * 0.46, ch, track);
+    }
+
+    function person(x, offset) {
+      const wave = Math.sin(phase * 4 + offset) > 0;
+      f.put(x, 31, 'o', '#7a4b35');
+      f.put(x, 32, '|', '#9b2c3d');
+      f.put(x - 1, 32, wave ? '/' : '-', '#7a4b35');
+      f.put(x + 1, 32, wave ? '-' : '\\', '#7a4b35');
+      f.text(x - 1, 33, '/ \\', ink);
+    }
+    person(8, 0);
+    person(16, 2);
+    person(112, 4);
+
+    const base = t / SCENE_LENGTH;
+    const u = base - 0.12 * Math.sin(TAU * base) / TAU;
+    const distance = u * coasterTotal;
+    const carColors = ['#e63946', '#f4b942', '#168aad'];
+
+    for (let car = 2; car >= 0; car--) {
+      const p = coasterAt(distance - car * 2.5);
+      const nx = -p.ty;
+      const ny = p.tx;
+
+      for (let k = -1; k <= 1; k++) {
+        f.put(
+          p.x + p.tx * k * 1.15,
+          p.y + p.ty * k * 1.15,
+          k === 0 ? '#' : '=',
+          carColors[car]
+        );
+      }
+      for (let k = -1; k <= 1; k += 2) {
+        f.put(
+          p.x + p.tx * k * 0.8 + nx * 0.85,
+          p.y + p.ty * k * 0.8 + ny * 0.85,
+          'o',
+          '#17202a'
+        );
+      }
+      f.put(p.x - nx * 1.8, p.y - ny * 1.8, 'o', '#ffdfba');
+    }
+
+    const lead = coasterAt(distance);
+    if (lead.ty > 0.35) {
+      for (let k = 1; k <= 4; k++) {
+        const q = coasterAt(distance - k * 2.2);
+        f.put(q.x, q.y - 1.4, k % 2 ? '-' : '.', '#e63946');
+      }
+      const hx = clamp(Math.round(lead.x + 3), 0, COLS - 7);
+      const hy = clamp(Math.round(lead.y - 5), 0, ROWS - 1);
+      f.text(hx, hy, 'AAAAH!', '#c92f3d');
+    }
+
+    for (let i = 0; i < 3; i++) {
+      let x = rnd(i * 43 + 8) * 140 + 140 * (1 + i % 2) * t / SCENE_LENGTH;
+      x = ((x % 140) + 140) % 140 - 10;
+      const y = 7 + i * 3 + Math.round(Math.sin(phase * 2 + i));
+      f.put(x, y, 'v', '#486581');
+      f.put(x - 1, y, '-', '#486581');
+      f.put(x + 1, y, '-', '#486581');
+    }
+
+    return f;
+  }
+
+  function backRidge(x) {
+    return 27
+      - 8 * Math.exp(-Math.pow((x - 18) / 14, 2))
+      - 12 * Math.exp(-Math.pow((x - 48) / 13, 2))
+      - 7 * Math.exp(-Math.pow((x - 75) / 16, 2))
+      - 9 * Math.exp(-Math.pow((x - 108) / 12, 2));
+  }
+
+  function frontRidge(x) {
+    return 30
+      - 13 * Math.exp(-Math.pow((x - 8) / 13, 2))
+      - 10 * Math.exp(-Math.pow((x - 112) / 14, 2))
+      - 4 * Math.exp(-Math.pow((x - 35) / 10, 2));
+  }
+
+  function goldenHour(t) {
+    const f = new Frame('#38223f', '#f7c873');
+    const phase = TAU * t / SCENE_LENGTH;
+
+    for (let i = 0; i < 26; i++) {
+      const x = Math.floor(rnd(i * 7 + 2) * COLS);
+      const y = 1 + Math.floor(rnd(i * 7 + 3) * 14);
+      if (Math.sin(phase * (1 + i % 2) + i) > -0.4) {
+        f.put(x, y, i % 4 === 0 ? '+' : '.', '#9b7392');
+      }
+    }
+
+    f.text(3, 1, 't h e   l a s t   l i g h t', '#e0aa3e');
+
+    const cloudColors = ['#b56576', '#e09f3e', '#8c5a78', '#d98c5f'];
+    for (let i = 0; i < 7; i++) {
+      const direction = i % 2 ? -1 : 1;
+      const cycles = 1 + i % 2;
+      let x = rnd(i * 29 + 5) * 150 + direction * 150 * cycles * t / SCENE_LENGTH;
+      x = ((x % 150) + 150) % 150 - 15;
+      const y = 3 + i * 2;
+      const len = 12 + Math.floor(rnd(i * 41 + 9) * 18);
+      for (let j = 0; j < len; j++) {
+        if (j % 8 === 0 || rnd(i * 200 + j) > 0.22) {
+          f.put(x + j, y + (j > len * 0.75 ? 1 : 0), j % 8 === 0 ? '~' : '-', cloudColors[i % 4]);
+        }
+      }
+    }
+
+    const sunX = 86;
+    const sunY = 16 + Math.sin(phase) * 0.7;
+    for (let dy = -5; dy <= 5; dy++) {
+      for (let dx = -8; dx <= 8; dx++) {
+        const d = Math.sqrt((dx / 7.5) * (dx / 7.5) + (dy / 5) * (dy / 5));
+        if (d <= 1) {
+          const ch = d < 0.35 ? '@' : (d < 0.72 ? 'O' : 'o');
+          const color = d < 0.35 ? '#fff0b3' : (d < 0.75 ? '#ffd166' : '#f4a261');
+          f.put(sunX + dx, sunY + dy, ch, color);
+        }
+      }
+    }
+    for (let d = 10; d <= 13; d += 3) {
+      if (Math.sin(phase * 2 + d) > -0.5) {
+        f.text(sunX - d - 2, Math.round(sunY), '---', '#e9a15b');
+        f.text(sunX + d, Math.round(sunY), '---', '#e9a15b');
+      }
+    }
+
+    for (let x = 0; x < COLS; x++) {
+      const y = Math.round(backRidge(x));
+      const slope = backRidge(x + 1) - backRidge(x - 1);
+      const ridgeChar = slope < -0.15 ? '/' : (slope > 0.15 ? '\\' : '^');
+      f.put(x, y, ridgeChar, '#a06a7d');
+      for (let yy = y + 1; yy < 30; yy++) {
+        if (rnd(x * 31 + yy * 17) > 0.82) {
+          f.put(x, yy, yy % 2 ? ':' : '.', '#69445f');
+        }
+      }
+    }
+
+    for (let x = 0; x < COLS; x++) {
+      const y = Math.round(frontRidge(x));
+      const slope = frontRidge(x + 1) - frontRidge(x - 1);
+      const ridgeChar = slope < -0.15 ? '/' : (slope > 0.15 ? '\\' : '^');
+      for (let yy = y; yy < 30; yy++) {
+        f.put(x, yy, yy === y ? ridgeChar : '#', '#1b1c2d');
+      }
+    }
+
+    for (let y = 30; y <= 38; y++) {
+      for (let x = 0; x < COLS; x++) {
+        const wave = Math.sin(x * 0.33 + y * 1.7 + phase * (1 + y % 3)) +
+          Math.sin(x * 0.11 - phase * 2);
+        if (wave > 0.18) {
+          const ch = wave > 1.25 ? '~' : (wave > 0.75 ? '-' : '.');
+          const color = y < 33 ? '#76617f' : '#385b70';
+          f.put(x, y, ch, color);
+        }
+      }
+    }
+
+    for (let y = 30; y <= 38; y++) {
+      const width = 2 + (y - 30) * 0.9;
+      for (let x = Math.floor(sunX - width); x <= Math.ceil(sunX + width); x++) {
+        const shimmer = Math.sin(x * 1.83 + y * 2.17 + phase * 4);
+        if (shimmer > 0.05) {
+          const near = Math.abs(x - sunX) < width * 0.45;
+          f.put(x, y, shimmer > 0.8 ? '=' : '~', near ? '#ffe09a' : '#e9a15b');
+        }
+      }
+    }
+
+    const boatX = -12 + 144 * t / SCENE_LENGTH;
+    const boatY = 34 + Math.round(Math.sin(phase * 2) * 0.4);
+    f.put(boatX, boatY - 6, '|', '#f7d89a');
+    f.text(boatX - 1, boatY - 5, '/|', '#ffe0a3');
+    f.text(boatX - 2, boatY - 4, '/ |', '#ffe0a3');
+    f.text(boatX - 3, boatY - 3, '/  |', '#ffd166');
+    f.text(boatX - 4, boatY - 2, '/___|', '#f7d89a');
+    f.put(boatX + 1, boatY - 4, '\\', '#e9a15b');
+    f.put(boatX + 2, boatY - 3, '\\', '#e9a15b');
+    f.text(boatX - 4, boatY - 1, '|     |', '#6b3e4e');
+    f.text(boatX - 5, boatY, '\\_______/', '#3b2332');
+
+    for (let i = 0; i < 4; i++) {
+      const y = boatY + 1 + i;
+      const spread = 2 + i * 2;
+      for (let x = boatX - spread; x <= boatX + spread; x++) {
+        if (Math.sin(x * 1.4 + y + phase * 3) > 0.15) {
+          f.put(x, y, i % 2 ? '-' : '~', i < 2 ? '#d99a62' : '#8f6670');
+        }
+      }
+    }
+
+    for (let i = 0; i < 5; i++) {
+      let x = rnd(i * 53 + 11) * 150 + 150 * (1 + i % 2) * t / SCENE_LENGTH;
+      x = ((x % 150) + 150) % 150 - 15;
+      const y = 6 + i * 2 + Math.round(Math.sin(phase * 2 + i) * 1.2);
+      const up = Math.sin(phase * 4 + i * 1.3) > 0;
+      f.put(x, y, 'v', '#2a2033');
+      f.put(x - 1, y, up ? '/' : '-', '#2a2033');
+      f.put(x + 1, y, up ? '\\' : '-', '#2a2033');
+    }
+
+    for (let side = 0; side < 2; side++) {
+      for (let i = 0; i < 13; i++) {
+        const baseX = side === 0 ? 1 + i * 2 : COLS - 2 - i * 2;
+        const height = 3 + Math.floor(rnd(i * 19 + side * 71) * 7);
+        const sway = Math.sin(phase + i * 0.7 + side) * 1.4;
+        for (let j = 0; j <= height; j++) {
+          const x = baseX + Math.round(sway * j / height);
+          const y = 39 - j;
+          let ch = '|';
+          if (j === height) ch = '=';
+          else if (sway > 0.65) ch = '/';
+          else if (sway < -0.65) ch = '\\';
+          f.put(x, y, ch, j === height ? '#9b6a3c' : '#17182a');
+        }
+      }
+    }
+
+    return f;
+  }
+
+  function formatTime(seconds) {
+    const m = Math.floor(seconds / 60);
+    const s = Math.floor(seconds % 60);
+    return m + ':' + String(s).padStart(2, '0');
+  }
+
+  function draw(seconds) {
+    const index = Math.min(2, Math.floor(seconds / SCENE_LENGTH));
+    const local = seconds - index * SCENE_LENGTH;
+    let f;
+    if (index === 0) f = christmas(local);
+    else if (index === 1) f = rollercoaster(local);
+    else f = goldenHour(local);
+
+    render(f);
+
+    sceneButtons.forEach((button, i) => {
+      const active = i === index;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+    scrub.value = seconds.toFixed(2);
+    clock.textContent = formatTime(seconds) + ' / ' + formatTime(TOTAL);
+    canvas.setAttribute('aria-label', sceneNames[index] + ' ASCII animation');
+  }
+
+  function syncPlayButton() {
+    toggle.textContent = playing ? 'Pause' : 'Play';
+    toggle.setAttribute('aria-label', playing ? 'Pause film' : 'Play film');
+  }
+
+  function play() {
+    if (!playing) {
+      playing = true;
+      lastTick = performance.now();
+      syncPlayButton();
+    }
+  }
+
+  function pause() {
+    playing = false;
+    syncPlayButton();
+    draw(current);
+  }
+
+  function seek(seconds) {
+    let value = Number(seconds);
+    if (!Number.isFinite(value)) value = 0;
+    current = ((value % TOTAL) + TOTAL) % TOTAL;
+    lastTick = performance.now();
+    draw(current);
+    return current;
+  }
+
+  function tick(now) {
+    const dt = Math.max(0, (now - lastTick) / 1000);
+    lastTick = now;
+    if (playing) {
+      current = (current + dt) % TOTAL;
+      draw(current);
+    }
+    requestAnimationFrame(tick);
+  }
+
+  window.FILM = {
+    duration: TOTAL,
+    get time() { return current; },
+    play: play,
+    pause: pause,
+    seek: seek
+  };
+
+  sceneButtons.forEach((button, i) => {
+    button.addEventListener('click', () => seek(i * SCENE_LENGTH));
+  });
+
+  toggle.addEventListener('click', () => {
+    if (playing) pause();
+    else play();
+  });
+
+  scrub.addEventListener('input', () => seek(Number(scrub.value)));
+
+  window.addEventListener('keydown', event => {
+    const tag = event.target && event.target.tagName;
+    if (tag === 'INPUT' || tag === 'BUTTON') return;
+    if (event.code === 'Space') {
+      event.preventDefault();
+      if (playing) pause();
+      else play();
+    } else if (event.code === 'ArrowRight') {
+      event.preventDefault();
+      seek(current + 1);
+    } else if (event.code === 'ArrowLeft') {
+      event.preventDefault();
+      seek(current - 1);
+    }
+  });
+
+  window.addEventListener('resize', () => {
+    resize();
+    draw(current);
+  });
+
+  resize();
+  syncPlayButton();
+  draw(0);
+  lastTick = performance.now();
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
