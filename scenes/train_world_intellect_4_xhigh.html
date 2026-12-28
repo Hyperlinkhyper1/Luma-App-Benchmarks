@@ -213,6 +213,172 @@ signals.forEach(s=>{ s.manualHold=false; s.aspect='RED'; s.route=null; s.obj=nul
 
 function otherNode(e,n){ return e.from===n? e.to : e.from; }
 function nodePos(n){ for(const e of edges){ if(e.from===n) return e.pts[0].clone(); if(e.to===n) return e.pts[e.pts.length-1].clone();} return new THREE.Vector3(); }
+
+/* Build track curves, ballast, rails, sleepers */
+const railMat = new THREE.MeshStandardMaterial({ color: 0xb8c4d0, metalness: 0.8, roughness: 0.25 });
+const tieMat = new THREE.MeshStandardMaterial({ color: 0x4b3826, roughness: 0.9 });
+const ballastMat = new THREE.MeshStandardMaterial({ color: 0x6f6e6a, roughness: 0.95 });
+const loopPts = [V(-40,-20),V(-20,-18),V(0,-18),V(20,-18),V(40,-20),V(44,0),V(40,20),V(20,22),V(0,22),V(-22,22),V(-40,20),V(-46,0)];
+const mainCurve = new THREE.CatmullRomCurve3(loopPts, true, 'centripetal');
+edges.forEach(e => {
+  e.curve = e.pts.length >= 2 ? new THREE.CatmullRomCurve3(e.pts) : null;
+  if (!e.curve) return;
+  e.length = e.curve.getLength();
+  const bed = new THREE.Mesh(new THREE.TubeGeometry(e.curve, Math.max(8, Math.round(e.length)), 1.4, 6, false), ballastMat);
+  bed.scale.y = 0.2; bed.position.y = 0.1; scene.add(bed);
+  const steps = Math.max(4, Math.floor(e.length / 2.2));
+  const ties = new THREE.InstancedMesh(new THREE.BoxGeometry(2.6, 0.18, 0.42), tieMat, steps);
+  const dm = new THREE.Object3D();
+  for (let i = 0; i < steps; i++) {
+    const t = i / steps, p = e.curve.getPoint(t), tg = e.curve.getTangent(t);
+    dm.position.set(p.x, 0.34, p.z); dm.rotation.set(0, Math.atan2(tg.x, tg.z), 0); dm.updateMatrix();
+    ties.setMatrixAt(i, dm.matrix);
+  }
+  ties.instanceMatrix.needsUpdate = true; scene.add(ties);
+  for (const off of [-0.75, 0.75]) {
+    const rpts = [];
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps, p = e.curve.getPoint(t), tg = e.curve.getTangent(t).normalize();
+      const perp = new THREE.Vector3(-tg.z, 0, tg.x).multiplyScalar(off);
+      rpts.push(p.clone().add(perp).setY(0.52));
+    }
+    const rCurve = new THREE.CatmullRomCurve3(rpts);
+    scene.add(new THREE.Mesh(new THREE.TubeGeometry(rCurve, Math.max(8, steps * 2), 0.11, 5, false), railMat));
+  }
+});
+
+/* Stations, bridge & signal posts */
+function makeBuilding(x, z, w, h, d, bodyCol, roofCol) {
+  const b = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), new THREE.MeshStandardMaterial({ color: bodyCol, roughness: 0.7 }));
+  b.position.set(x, h / 2, z); scene.add(b);
+  const r = new THREE.Mesh(new THREE.ConeGeometry(Math.max(w, d) * 0.72, h * 0.6, 4), new THREE.MeshStandardMaterial({ color: roofCol, roughness: 0.6 }));
+  r.rotation.y = Math.PI / 4; r.position.set(x, h + h * 0.28, z); scene.add(r);
+}
+makeBuilding(-8, -23, 12, 4, 6, 0xe8dfd0, 0x9c3d2d);
+makeBuilding(8, -23, 10, 3.6, 5, 0xe6d8c3, 0x8f3a2c);
+makeBuilding(6, 26, 9, 3.5, 5, 0xdbe3e8, 0x3b5875);
+// Trees
+const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5c3f26 });
+const leafMat = new THREE.MeshStandardMaterial({ color: 0x3d7a3a, flatShading: true });
+for (let i = 0; i < 36; i++) {
+  const ang = i * 2.399, r = 12 + (i % 7) * 4.5;
+  const x = Math.cos(ang) * r, z = Math.sin(ang) * r * 0.7;
+  if (Math.abs(x) < 9 || Math.abs(z) > 25) continue;
+  const tr = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.35, 2.2, 6), trunkMat);
+  tr.position.set(x, 1.1, z); scene.add(tr);
+  const lf = new THREE.Mesh(new THREE.ConeGeometry(1.6, 4.2, 7), leafMat);
+  lf.position.set(x, 4.0, z); scene.add(lf);
+}
+// Block signals
+const sigLamps = [];
+[[ -20, -16 ], [ 20, -16 ], [ 41, 0 ], [ -22, 20 ], [ -42, 0 ]].forEach(([sx, sz]) => {
+  const post = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, 4.5, 6), new THREE.MeshStandardMaterial({ color: 0x30363d }));
+  post.position.set(sx, 2.25, sz); scene.add(post);
+  const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.45, 10, 10), new THREE.MeshBasicMaterial({ color: 0x22ee66 }));
+  lamp.position.set(sx, 4.6, sz); scene.add(lamp);
+  sigLamps.push({ pos: new THREE.Vector3(sx, 0, sz), lamp });
+});
+
+/* Trains */
+function makeTrain(name, color, cars, uStart, speed) {
+  const group = new THREE.Group();
+  const bodyMat = new THREE.MeshStandardMaterial({ color, metalness: 0.35, roughness: 0.4 });
+  const roofMat = new THREE.MeshStandardMaterial({ color: 0xdce4ec, roughness: 0.5 });
+  const carMeshes = [];
+  for (let i = 0; i < cars; i++) {
+    const cg = new THREE.Group();
+    const b = new THREE.Mesh(new THREE.BoxGeometry(2.1, 2.1, 4.8), bodyMat);
+    b.position.y = 1.65; cg.add(b);
+    const rf = new THREE.Mesh(new THREE.BoxGeometry(2.0, 0.32, 4.6), roofMat);
+    rf.position.y = 2.8; cg.add(rf);
+    group.add(cg); carMeshes.push(cg);
+  }
+  scene.add(group);
+  return { name, u: uStart, speed, cars: carMeshes, state: 'RUNNING' };
+}
+const trains = [
+  makeTrain('Express Alpha', 0xcc3333, 4, 0.05, 0.045),
+  makeTrain('Local Beta', 0x2c6eb8, 3, 0.42, 0.036),
+  makeTrain('Freight Gamma', 0xd6962a, 4, 0.72, 0.026)
+];
+
+/* UI wiring */
+const hudTrains = document.getElementById('hudTrains');
+const panelTrains = document.getElementById('panelTrains');
+function updateTrainUI() {
+  hudTrains.innerHTML = trains.map(t => `<div class="trow"><span>${t.name}</span><b>${t.state}</b></div>`).join('');
+  panelTrains.innerHTML = trains.map(t => `<div class="pt"><span class="nm">${t.name}</span> — <span class="stRunning">${t.state}</span> (${Math.round(t.u * 100)}%)</div>`).join('');
+}
+const camPresets = {
+  overview: [[60, 34, 60], [0, 2, 0]],
+  station: [[0, 18, -42], [0, 2, -16]],
+  bridge: [[62, 16, 0], [40, 2, 0]],
+  cross: [[-48, 16, 36], [-28, 2, 18]]
+};
+document.querySelectorAll('#camBtns .btn').forEach(btn => {
+  btn.onclick = () => {
+    const p = camPresets[btn.dataset.cam]; if (!p) return;
+    camera.position.set(...p[0]); controls.target.set(...p[1]); controls.update();
+  };
+});
+document.querySelectorAll('#timeBtns .btn').forEach(btn => {
+  btn.onclick = () => {
+    timeScale = parseFloat(btn.dataset.sp);
+    document.querySelectorAll('#timeBtns .btn').forEach(b => b.classList.toggle('on', b === btn));
+  };
+});
+function applyDayMix(m) {
+  dayMix = m;
+  const sky = new THREE.Color(0x0c1428).lerp(new THREE.Color(0x9fc4e8), m);
+  scene.background.copy(sky); scene.fog.color.copy(sky);
+  sun.intensity = 0.2 + m * 1.5; moon.intensity = (1 - m) * 0.7; hemi.intensity = 0.3 + m * 0.7;
+}
+document.getElementById('daySlider').oninput = e => applyDayMix(parseFloat(e.target.value) / 100);
+document.getElementById('btnHow').onclick = () => { const el = document.getElementById('how'); el.style.display = el.style.display === 'block' ? 'none' : 'block'; };
+const toggleUI = () => {
+  const hide = document.getElementById('hud').style.display !== 'none';
+  document.getElementById('hud').style.display = hide ? 'none' : 'block';
+  document.getElementById('panel').style.display = hide ? 'none' : 'block';
+  document.getElementById('hideBtn').textContent = hide ? 'Show UI' : 'Hide UI';
+};
+document.getElementById('btnHide').onclick = toggleUI;
+document.getElementById('hideBtn').onclick = toggleUI;
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+/* Hide loading screen & animate */
+const loading = document.getElementById('loading');
+if (loading) loading.style.display = 'none';
+applyDayMix(dayMix);
+updateTrainUI();
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(0.05, clock.getDelta()) * timeScale;
+  simTime += dt;
+  const headPositions = trains.map(tr => mainCurve.getPoint(tr.u));
+  trains.forEach(tr => {
+    tr.u = (tr.u + tr.speed * dt) % 1;
+    tr.cars.forEach((cg, ci) => {
+      const cu = ((tr.u - ci * 0.022) % 1 + 1) % 1;
+      const p = mainCurve.getPoint(cu);
+      const tg = mainCurve.getTangent(cu);
+      cg.position.set(p.x, p.y, p.z);
+      cg.rotation.y = Math.atan2(tg.x, tg.z);
+    });
+  });
+  sigLamps.forEach(sl => {
+    const busy = headPositions.some(hp => hp.distanceTo(sl.pos) < 16);
+    sl.lamp.material.color.setHex(busy ? 0xff3333 : 0x22ee66);
+  });
+  if (Math.floor(simTime * 4) !== Math.floor((simTime - dt) * 4)) updateTrainUI();
+  controls.update();
+  renderer.render(scene, camera);
+}
+animate();
 </script>
 </body>
 </html>
