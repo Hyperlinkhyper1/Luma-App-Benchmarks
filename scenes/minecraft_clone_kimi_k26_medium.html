@@ -1,0 +1,934 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>3D Voxel Sandbox</title>
+<style>
+  html, body { margin:0; padding:0; overflow:hidden; width:100%; height:100%; background:#87CEEB; }
+  canvas { display:block; width:100%; height:100%; }
+</style>
+</head>
+<body>
+<div id="container" style="width:100%; height:100%; position:fixed; top:0; left:0;"></div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ============================================================
+// GLOBAL SCOPE DECLARATIONS (Game, f acGround, getBlock)
+// ============================================================
+let scene, camera, renderer, clock;
+let blockGeo, blockMat, selectBox;
+let highlightBox;
+let world = {}; // Maps "x,y,z" -> blockId
+let chunks = {}; // Maps "cx,cz" -> { meshes: [], solidMesh, opaqueMesh, ... }
+let chunkGroup;
+const CHUNK_SIZE = 16;
+const CHUNK_MAX_HEIGHT = 64;
+const WATER_LEVEL = 32;
+const MOVE_SPEED = 6.0;
+const GRAVITY = 28.0;
+const WORLD_SEED = 42;
+const WORLD_SIZE = 128; // blocks
+let player = { x: 1, y: 36, z: 1, vx: 0, vy: 0, vz: 0, onGround: false, yaw: 0, pitch: 0, health: 20, maxHealth: 20, hunger: 20, breath: 20, selectedSlot: 0 };
+let inventory = Array(36).fill(null);
+let ctrls = {};
+let mode = 'creative'; // 'creative' | 'survival' (toggle not yet implemented in UI signals)
+let keys = {};
+let mouseState = {};
+let timeOfDay = 0.2; // 0..1
+let walkTime = 0;
+let tickCounter = 0;
+let isPointerLocked = false;
+let container;
+let orbitControls;
+
+const BLOCK_TYPES = {
+  air: 0, grass: 1, dirt: 2, stone: 3, cobble: 4, bedrock: 5, sand: 6, sandstone: 7,
+  snow: 8, ice: 9, oak_log: 10, oak_leaves: 11, oak_planks: 12, birch_log: 13,
+  birch_leaves: 14, birch_planks: 15, spruce_log: 16, spruce_leaves: 17, spruce_planks: 18,
+  coal_ore: 19, iron_ore: 20, gold_ore: 21, diamond_ore: 22, glass: 23, torch: 24,
+  crafting_table: 25, furnace: 26, furnace_lit: 27, chest: 28, bookshelf: 29, brick: 30,
+  water: 31, lava: 32, gravel: 33, coal_block: 34, iron_block: 35
+};
+
+const SOUNDS_ENABLED = false; // disabled to avoid policy issues in embedded browser
+
+// simple simplex-like noise logic (Math.sin fractal)
+function seededRandom(seed) {
+  const s = Math.sin(seed * 127.1 + 311.7) * 43758.5453;
+  return s - Math.floor(s);
+}
+function noise2D(x, y, seed) {
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const fx = x - ix;
+  const fy = y - iy;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uy = fy * fy * (3 - 2 * fy);
+  const a = seededRandom(seed + ix * 374761393 + iy * 668265263);
+  const b = seededRandom(seed + (ix + 1) * 374761393 + iy * 668265263);
+  const c = seededRandom(seed + ix * 374761393 + (iy + 1) * 668265263);
+  const d = seededRandom(seed + (ix + 1) * 374761393 + (iy + 1) * 668265263);
+  return a * (1-ux) * (1-uy) + b * ux * (1-uy) + c * (1-ux) * uy + d * ux * uy;
+}
+function fbm(x, y, seed, octaves, lacunarity, gain) {
+  let total = 0, amplitude = 1, frequency = 1, max = 0;
+  for (let i = 0; i < octaves; i++) {
+    total += noise2D(x * frequency, y * frequency, seed + i * 100) * amplitude;
+    max += amplitude;
+    amplitude *= gain;
+    frequency *= lacunarity;
+  }
+  return total / max;
+}
+function hash32(n) {
+  let h = n;
+  h = (h ^ 61) ^ (h >>> 16);
+  h += (h << 3);
+  h ^= (h >>> 4);
+  h = Math.imul(h, 0x27d4eb2d);
+  h ^= (h >>> 15);
+  h = h & 0x7fffffff;
+  return h / 0x7fffffff;
+}
+
+function getBlock(x, y, z) {
+  if (y < 0 || y >= CHUNK_MAX_HEIGHT) return BLOCK_TYPES.air;
+  if (x < -WORLD_SIZE/2 || x >= WORLD_SIZE/2 || z < -WORLD_SIZE/2 || z >= WORLD_SIZE/2) return BLOCK_TYPES.air;
+  return world[`${x},${y},${z}`] || BLOCK_TYPES.air;
+}
+function setBlock(x, y, z, id) {
+  if (y < 0 || y >= CHUNK_MAX_HEIGHT) return;
+  if (x < -WORLD_SIZE/2 || x >= WORLD_SIZE/2 || z < -WORLD_SIZE/2 || z >= WORLD_SIZE/2) return;
+  const k = `${x},${y},${z}`;
+  if (id === BLOCK_TYPES.air) delete world[k]; else world[k] = id;
+  // dirty chunk
+  const cx = Math.floor(x / CHUNK_SIZE);
+  const cz = Math.floor(z / CHUNK_SIZE);
+  if (chunks[`${cx},${cz}`]) chunks[`${cx},${cz}`].dirty = true;
+}
+function addBlock(x, y, z, id) {
+  setBlock(x, y, z, id);
+}
+
+// block categories
+const isSolid = (id) => {
+  if (id === BLOCK_TYPES.air || id === BLOCK_TYPES.water || id === BLOCK_TYPES.lava || id === BLOCK_TYPES.torch) return false;
+  return true;
+};
+const isOpaque = (id) => {
+  if (!isSolid(id)) return false;
+  if (id === BLOCK_TYPES.oak_leaves || id === BLOCK_TYPES.birch_leaves || id === BLOCK_TYPES.spruce_leaves) return false;
+  if (id === BLOCK_TYPES.glass) return false;
+  return true;
+};
+const isLiquid = (id) => id === BLOCK_TYPES.water || id === BLOCK_TYPES.lava;
+const isTransparent = (id) => (BLOCK_TYPES > BLOCK_TYPES.ice) ? true : false;
+
+// atlas generator
+function buildAtlas() {
+  const RES = 16;
+  const cols = 8;
+  const rows = 10;
+  const canvas = document.createElement('canvas');
+  canvas.width = cols * RES;
+  canvas.height = rows * RES;
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = false;
+  const S = RES;
+  function fill(r, g, b, a) { ctx.fillStyle = `rgba(${r},${g},${b},${a !== undefined ? a : 1})`; }
+  function rect(xx, yy, w, h) { ctx.fillRect(xx * S, yy * S, w * S, h * S); }
+  function noiseRect(xx, yy, w, h, r, g, b, variance) {
+    for (let ry = 0; ry < h; ry++) {
+      for (let rx = 0; rx < w; rx++) {
+        const vr = Math.floor((Math.random() - 0.5) * variance);
+        ctx.fillStyle = `rgb(${Math.max(0, Math.min(255, r + vr))},${Math.max(0, Math.min(255, g + vr))},${Math.max(0, Math.min(255, b + vr))})`;
+        ctx.fillRect((xx + rx) * S, (yy + ry) * S, S, S);
+      }
+    }
+  }
+  function colorNoise(xx, yy, r,g,b, strength) {
+    for (let ry = 0; ry < S; ry++) {
+      for (let rx = 0; rx < S; rx++) {
+        const vr = (Math.random() - 0.5) * strength;
+        const cr = Math.max(0, Math.min(255, r + vr));
+        const cg = Math.max(0, Math.min(255, g + vr));
+        const cb = Math.max(0, Math.min(255, b + vr));
+        ctx.fillStyle = `rgb(${cr},${cg},${cb})`;
+        ctx.fillRect(xx * S + rx, yy * S + ry, 1, 1);
+      }
+    }
+  }
+  function palettePixels(xx, yy, baseR, baseG, baseB, patches) {
+    colorNoise(xx, yy, baseR, baseG, baseB, 25);
+    for (let i = 0; i < patches; i++) {
+      const px = Math.floor(Math.random()*S), py = Math.floor(Math.random()*S);
+      const vr = (Math.random()*30)-15;
+      fill(Math.max(0, Math.min(255, baseR + vr)), Math.max(0, Math.min(255, baseG + vr)), Math.max(0, Math.min(255, baseB + vr)));
+      ctx.fillRect(xx * S + px, yy * S + py, 1 + Math.floor(Math.random()*2), 1 + Math.floor(Math.random()*2));
+    }
+  }
+  function brickRect(xx, yy) {
+    fill(140, 80, 60);
+    rect(xx, yy, 1, 1);
+    fill(160, 90, 70);
+    for (let i = 0; i < 4; i++) rect(xx, yy + i * 0.25, 0.5, 0.125);
+  }
+  function drawTreeTop(xx, yy) {
+    fill(30, 130, 30);
+    ctx.fillRect(xx*S, yy*S, S, S);
+    fill(60,190,60);
+    // leaves recess preserving textural look using noise-ish dots.
+    for(let i=0;i<40;i++){
+      let lx=Math.floor(Math.random()*S), ly=Math.floor(Math.random()*S);
+      ctx.fillRect(xx*S+lx,yy*S+ly,1,1);
+    }
+  }
+
+  // Atlas layout:
+  // 0,0 grass_top
+  palettePixels(0,0,70,160,70,8);
+  // 1,0 dirt
+  palettePixels(1,0,130,90,50,6);
+  // 2,0 stone
+  palettePixels(2,0,130,130,130,8);
+  // 3,0 cobble
+  fill(115,115,115); rect(3,0,1,1);
+  fill(90,90,90);
+  for(let i=0;i<8;i++) ctx.fillRect((3*S)+Math.random()*S, (0*S)+Math.random()*S, 2,2);
+  // 4,0 bedrock
+  fill(60,60,60); rect(4,0,1,1);
+  fill(40,40,40); for(let i=0;i<12;i++) ctx.fillRect((4*S)+Math.random()*S,(0*S)+Math.random()*S,2,2);
+  // 5,0 sand
+  palettePixels(5,0,210,200,150,5);
+  // 6,0 sandstone
+  palettePixels(6,0,190,180,130,4);
+  // 7,0 snow
+  palettePixels(7,0,240,250,250,3);
+
+  // 0,1 ice
+  fill(180,220,255); rect(0,1,1,1);
+  fill(140,200,240); for(let i=0;i<6;i++) ctx.fillRect((0*S)+Math.random()*S,(1*S)+Math.random()*S,1,1);
+  // 1,1 oak side
+  fill(90,70,40); rect(1,1,1,1);
+  fill(70,50,25); for(let i=0;i<3;i++) ctx.fillRect((1*S)+Math.random()*S,(1*S)+Math.random()*S,2,8);
+  // 2,1 oak top
+  fill(100,80,50); rect(2,1,1,1);
+  fill(70,50,25); for(let i=0;i<4;i++) ctx.beginPath(), ctx.arc((2*S+S/2)+Math.random()*4, (1*S+S/2)+Math.random()*4, Math.random()*4,0,Math.PI*2), ctx.fill();
+  // 3,1 oak leaves - cut out alpha later
+  drawTreeTop(3,1);
+  // 4,1 oak planks
+  fill(160,110,50); rect(4,1,1,1);
+  fill(130,90,40); for(let i=0;i<3;i++) ctx.fillRect((4*S)+Math.random()*S,(1*S)+Math.random()*2, S,1);
+  // 5,1 birch side
+  fill(200,190,160); rect(5,1,1,1);
+  fill(40,30,20); ctx.fillRect((5*S)+4, (1*S), 2, S);
+  // 6,1 birch top
+  fill(190,180,150); rect(6,1,1,1);
+  fill(160,150,120); for(let i=0;i<3;i++) ctx.beginPath(), ctx.arc((6*S+S/2)+Math.random()*4, (1*S+S/2)+Math.random()*4, Math.random()*3,0,Math.PI*2), ctx.fill();
+  // 7,1 birch leaves
+  drawTreeTop(7,1);
+
+  // 0,2 spruce side
+  fill(60,45,25); rect(0,2,1,1);
+  fill(50,35,18); for(let i=0;i<2;i++) ctx.fillRect((0*S)+Math.random()*S, (2*S)+Math.random()*S, 3,8);
+  // 1,2 spruce leaves (spruce)
+  colorNoise(1,2,10,80,10,25);
+  fill(20,60,20);
+  for(let i=0;i<8;i++) ctx.fillRect((1*S)+Math.random()*S,(2*S)+Math.random()*S,2,2);
+  // 2,2 planks_birch
+  fill(210,200,170); rect(2,2,1,1);
+  fill(180,170,140); for(let i=0;i<3;i++) ctx.fillRect((2*S)+Math.random()*S,(2*S)+Math.random()*2,S,1);
+  // 3,2 planks_spruce
+  fill(100,80,50); rect(3,2,1,1);
+  fill(80,60,35); for(let i=0;i<3;i++) ctx.fillRect((3*S)+Math.random()*S,(2*S)+Math.random()*2,S,1);
+  // 4,2 coal ore
+  palettePixels(4,2,80,80,80,5);
+  fill(20,20,20); for(let i=0;i<4;i++) ctx.fillRect((4*S)+Math.random()*S,(2*S)+Math.random()*S,2,2);
+  // 5,2 iron ore
+  palettePixels(5,2,140,130,105,5);
+  fill(190,170,130); for(let i=0;i<5;i++) ctx.fillRect((5*S)+Math.random()*S,(2*S)+Math.random()*S,2,2);
+  // 6,2 gold ore
+  palettePixels(6,2,140,140,100,5);
+  fill(220,210,50); for(let i=0;i<4;i++) ctx.fillRect((6*S)+Math.random()*S,(2*S)+Math.random()*S,2,2);
+  // 7,2 diamond ore
+  palettePixels(7,2,90,120,130,5);
+  fill(100,230,240); for(let i=0;i<4;i++) ctx.fillRect((7*S)+Math.random()*S,(2*S)+Math.random()*S,2,2);
+
+  // 0,3 glass
+  fill(200,225,255,0.6); ctx.fillRect(0*S,3*S,S,S);
+  fill(220,235,255,0.3); ctx.fillRect(0*S+2,3*S+2,S-4,S-4);
+  // 1,3 torch
+  fill(120,100,40); ctx.fillRect((1*S)+7,(3*S)+4,2,8);
+  fill(255,200,30); ctx.beginPath(); ctx.arc((1*S)+8,(3*S)+3,3,0,Math.PI*2); ctx.fill();
+  // 2,3 crafting top
+  fill(150,110,60); rect(2,3,1,1);
+  fill(110,80,40); ctx.fillRect((2*S)+2,(3*S)+2,4,4); ctx.fillRect((2*S)+10,(3*S)+2,4,4);
+  ctx.fillRect((2*S)+2,(3*S)+10,4,4); ctx.fillRect((2*S)+10,(3*S)+10,4,4);
+  fill(80,60,30); ctx.fillRect((2*S)+10,(3*S)+10,4,4);
+  // 3,3 crafting side
+  fill(140,100,50); rect(3,3,1,1);
+  fill(110,80,40); ctx.fillRect((3*S)+2,(3*S)+2,12,8);
+  // 4,3 furnace front
+  fill(100,100,100); rect(4,3,1,1);
+  fill(50,50,50); ctx.fillRect((4*S)+4,(3*S)+4,8,8);
+  fill(20,20,20); ctx.fillRect((4*S)+6,(3*S)+6,4,4);
+  // 5,3 furnace lit
+  fill(100,100,100); rect(5,3,1,1);
+  fill(255,100,10); ctx.beginPath(); ctx.arc((5*S)+8,(3*S)+10,4,Math.PI,0); ctx.fill();
+  fill(255,160,30); ctx.beginPath(); ctx.arc((5*S)+8,(3*S)+10,3,Math.PI,0); ctx.fill();
+  // 6,3 chest top
+  fill(165,115,55); rect(6,3,1,1);
+  fill(145,95,40); ctx.fillRect((6*S)+2,(3*S)+2,12,4);
+  fill(60,40,20); ctx.fillRect((6*S)+7,(3*S)+2,2,4);
+  // 7,3 bookshelf
+  fill(140,110,70); rect(7,3,1,1);
+  for(let i=0;i<4;i++){
+    fill(60,20,10); 
+    let lx=(7*S)+1+Math.random()*12, ly=(3*S)+1+Math.random()*10;
+    ctx.fillRect(lx,ly,10,3);
+  }
+  fill(160,160,160); ctx.fillRect((7*S),(3*S)+4, S, 2); ctx.fillRect((7*S),(3*S)+10, S, 2);
+
+  // 0,4 brick
+  brickRect(0,4);
+  // 1,4 water
+  fill(30,60,200,0.7); rect(1,4,1,1);
+  fill(40,90,230,0.4); ctx.fillRect((1*S)+2,(4*S)+2,S-4,S/2);
+  // 2,4 lava
+  fill(245,80,0,0.95); rect(2,4,1,1);
+  fill(255,200,0); ctx.fillRect((2*S)+3,(4*S)+3,8,4); ctx.fillRect((2*S)+2,(4*S)+10,10,2);
+  // 3,4 gravel
+  palettePixels(3,4,120,120,120,6);
+  fill(100,95,90); for(let i=0;i<8;i++) ctx.fillRect((3*S)+Math.random()*S,(4*S)+Math.random()*S,1,1);
+  // 4,4 coal_block
+  fill(30,30,30); rect(4,4,1,1);
+  fill(15,15,15); for(let i=0;i<6;i++) ctx.fillRect((4*S)+Math.random()*S,(4*S)+Math.random()*S, S/2,2);
+  // 5,4 iron_block
+  fill(200,200,200); rect(5,4,1,1);
+  fill(160,160,160); for(let i=0;i<3;i++) ctx.fillRect((5*S)+Math.random()*S, (5*S)+Math.random()*S, S/2, 2);
+  // 6,4 highlight
+  fill(255,255,255,0.25); ctx.strokeRect(6*S,4*S,S,S);
+  fill(255,255,255,0.4); ctx.strokeRect(6*S+1,4*S+1,S-2,S-2);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.magFilter = THREE.NearestFilter;
+  tex.minFilter = THREE.NearestFilter;
+  tex.generateMipmaps = false;
+  return { canvas, tex };
+}
+
+const atlas = buildAtlas();
+const atlasTex = atlas.tex;
+let atlasTexture = atlasTex;
+const colEdge = WORLD_SIZE;
+
+function getBlockColorFace(blockId, face) {
+  // returns color (r,g,b) per face if not in atlas
+  return {r:1,g:1,b:1};
+}
+
+const uvMap = {
+  grass: { top:[0,0], side:[1,0], bottom:[1,0] },
+  dirt: { top:[1,0], side:[1,0], bottom:[1,0] },
+  stone: { top:[2,0], side:[2,0], bottom:[2,0] },
+  cobble: { top:[3,0], side:[3,0], bottom:[3,0] },
+  bedrock: { top:[4,0], side:[4,0], bottom:[4,0] },
+  sand: { top:[5,0], side:[5,0], bottom:[5,0] },
+  sandstone: { top:[6,0], side:[6,0], bottom:[6,0] },
+  snow: { top:[7,0], side:[7,0], bottom:[7,0] },
+  ice: { top:[0,1], side:[0,1], bottom:[0,1] },
+  oak_log: { top:[2,1], side:[1,1], bottom:[2,1] },
+  oak_leaves: { top:[3,1], side:[3,1], bottom:[3,1] },
+  oak_planks: { top:[4,1], side:[4,1], bottom:[4,1] },
+  birch_log: { top:[6,1], side:[5,1], bottom:[6,1] },
+  birch_leaves: { top:[7,1], side:[7,1], bottom:[7,1] },
+  birch_planks: { top:[2,2], side:[2,2], bottom:[2,2] },
+  spruce_log: { top:[6,1], side:[0,2], bottom:[6,1]}, // reuse extend stand-in for top because spruce must use same? Actually our atlas has no dedicated spruce_top; it was birch. We'll use except roughish.
+  spruce_leaves: { top:[1,2], side:[1,2], bottom:[1,2] },
+  spruce_planks: { top:[3,2], side:[3,2], bottom:[3,2] },
+  coal_ore: { top:[4,2], side:[4,2], bottom:[4,2] },
+  iron_ore: { top:[5,2], side:[5,2], bottom:[5,2] },
+  gold_ore: { top:[6,2], side:[6,2], bottom:[6,2] },
+  diamond_ore: { top:[7,2], side:[7,2], bottom:[7,2] },
+  glass: { top:[0,3], side:[0,3], bottom:[0,3] },
+  torch: { top:[1,3], side:[1,3], bottom:[1,3] },
+  crafting_table: { top:[2,3], side:[3,3], bottom:[4,1] },
+  furnace: { top:[4,3], side:[4,3], bottom:[4,3] },
+  furnace_lit: { top:[5,3], side:[5,3], bottom:[4,3] },
+  chest: { top:[6,3], side:[6,3], bottom:[6,3] },
+  bookshelf: { top:[7,3], side:[7,3], bottom:[7,3] },
+  brick: { top:[0,4], side:[0,4], bottom:[0,4] },
+  water: { top:[1,4], side:[1,4], bottom:[1,4] },
+  lava: { top:[2,4], side:[2,4], bottom:[2,4] },
+  gravel: { top:[3,4], side:[3,4], bottom:[3,4] },
+  coal_block: { top:[4,4], side:[4,4], bottom:[4,4] },
+  iron_block: { top:[5,4], side:[5,4], bottom:[5,4] }
+};
+const blockNames = Object.keys(BLOCK_TYPES).reduce((acc,k)=>{ acc[BLOCK_TYPES[k]] = k; return acc; },{});
+
+function getUV(blockId, face) {
+  const cx = 8, cy = 10, RS = 16;
+  const name = blockNames[blockId];
+  let u = [0,0];
+  if (name && uvMap[name]) {
+    switch (face) {
+      case 0: u = uvMap[name].side; break;
+      case 1: u = uvMap[name].side; break;
+      case 2: u = uvMap[name].bottom; break;
+      case 3: u = uvMap[name].top; break;
+      case 4: u = uvMap[name].side; break;
+      case 5: u = uvMap[name].side; break;
+    }
+  }
+  const u0 = u[0] / cx;
+  const v0 = (cy - 1 - u[1]) / cy;
+  const u1 = (u[0] + 1) / cx;
+  const v1 = (cy - u[1]) / cy;
+  return { u0, v0, u1, v1 };
+}
+
+// Build a chunk mesh by iterating x,z within chunk and face culling
+function genChunkMesh(cx, cz) {
+  const key = `${cx},${cz}`;
+  if (!chunks[key]) chunks[key] = { meshes: [], dirty: true };
+
+  if (!chunks[key].dirty) return;
+  chunks[key].dirty = false;
+
+  // dispose old
+  if (chunks[key].opaqueMesh) { chunkGroup.remove(chunks[key].opaqueMesh); chunks[key].opaqueMesh.geometry.dispose(); }
+  if (chunks[key].transparentMesh) { chunkGroup.remove(chunks[key].transparentMesh); chunks[key].transparentMesh.geometry.dispose(); }
+
+  const verts = [];
+  const uvs = [];
+  const indices = [];
+  const tfVerts = [];
+  const tfUvs = [];
+  const tfIndices = [];
+  let indexOff = 0; // for opaque
+  let tfIndexOff = 0;
+
+  const baseX = cx * CHUNK_SIZE, baseZ = cz * CHUNK_SIZE;
+  // Ensure we have data through lock.
+  for (let x = baseX; x < baseX + CHUNK_SIZE; x++) {
+    for (let z = baseZ; z < baseZ + CHUNK_SIZE; z++) {
+      if (x < -WORLD_SIZE/2 || x >= WORLD_SIZE/2 || z < -WORLD_SIZE/2 || z >= WORLD_SIZE/2) continue;
+      for (let y = 0; y < CHUNK_MAX_HEIGHT; y++) {
+        const bid = getBlock(x, y, z);
+        if (bid === BLOCK_TYPES.air) continue;
+        const opaque = isOpaque(bid);
+        // Determine if each face visible
+        for (let f = 0; f < 6; f++) {
+          let nx = x, ny = y, nz = z;
+          if (f === 0) nz++;
+          else if (f === 1) nz--;
+          else if (f === 2) ny--;
+          else if (f === 3) ny++;
+          else if (f === 4) nx--;
+          else if (f === 5) nx++;
+          const nbid = getBlock(nx, ny, nz);
+          const nbSolid = isSolid(nbid);
+          const nbTransp = nbid !== BLOCK_TYPES.air && !nbSolid;
+          if (nbid !== BLOCK_TYPES.air && nbSolid && !isTransparent(bid)) continue;
+          if (bid === nbid && isLiquid(bid)) continue;
+          if (nbid === BLOCK_TYPES.water && bid === BLOCK_TYPES.water) continue;
+          const cu = getUV(bid, f);
+          let faceVerts, faceUvs;
+          // Face vertex order for standard right-handed, fix shown face orientation.
+          // Local box from (0,0,0) to (1,1,1)
+          const px = x, py = y, pz = z;
+          if (f === 0) { // +z front?
+            faceVerts = [ px, py, pz+1, px+1, py, pz+1, px+1, py+1, pz+1, px, py+1, pz+1 ];
+            faceUvs = [ cu.u0, cu.v0, cu.u1, cu.v0, cu.u1, cu.v1, cu.u0, cu.v1 ];
+          } else if (f === 1) { // -z back
+            faceVerts = [ px+1, py, pz, px, py, pz, px, py+1, pz, px+1, py+1, pz ];
+            faceUvs = [ cu.u0, cu.v0, cu.u1, cu.v0, cu.u1, cu.v1, cu.u0, cu.v1 ];
+          } else if (f === 2) { // bottom
+            faceVerts = [ px, py, pz+1, px, py, pz, px+1, py, pz, px+1, py, pz+1 ];
+            faceUvs = [ cu.u0, cu.v0, cu.u0, cu.v1, cu.u1, cu.v1, cu.u1, cu.v0 ];
+          } else if (f === 3) { // top
+            faceVerts = [ px, py+1, pz, px, py+1, pz+1, px+1, py+1, pz+1, px+1, py+1, pz ];
+            faceUvs = [ cu.u0, cu.v0, cu.u0, cu.v1, cu.u1, cu.v1, cu.u1, cu.v0 ];
+          } else if (f === 4) { // -x left
+            faceVerts = [ px, py, pz, px, py, pz+1, px, py+1, pz+1, px, py+1, pz ];
+            faceUvs = [ cu.u1, cu.v0, cu.u0, cu.v0, cu.u0, cu.v1, cu.u1, cu.v1 ];
+          } else if (f === 5) { // +x right
+            faceVerts = [ px+1, py, pz+1, px+1, py, pz, px+1, py+1, pz, px+1, py+1, pz+1 ];
+            faceUvs = [ cu.u1, cu.v0, cu.u0, cu.v0, cu.u0, cu.v1, cu.u1, cu.v1 ];
+          }
+          const tArr = opaque ? verts : tfVerts;
+          const uArr = opaque ? uvs : tfUvs;
+          const iArr = opaque ? indices : tfIndices;
+          const len = tArr.length / 3;
+          for (let i = 0; i < 4; i++) {
+            tArr.push(faceVerts[i*3], faceVerts[i*3+1], faceVerts[i*3+2]);
+            uArr.push(faceUvs[i*2], faceUvs[i*2+1]);
+          }
+          iArr.push(len, len+1, len+2, len, len+2, len+3);
+        }
+      }
+    }
+  }
+
+  // create meshes
+  if (verts.length > 0) {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geo.setIndex(indices);
+    geo.computeVertexNormals();
+    const mat = new THREE.MeshLambertMaterial({ map: atlasTex });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.name = `chunk_${cx}_${cz}`;
+    chunkGroup.add(mesh);
+    chunks[key].opaqueMesh = mesh;
+  }
+  if (tfVerts.length > 0) {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(tfVerts, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(tfUvs, 2));
+    geo.setIndex(tfIndices);
+    geo.computeVertexNormals();
+    // transparent materials for water / leaves / glass
+    const mat = new THREE.MeshLambertMaterial({ map: atlasTex, transparent: true, alphaTest: 0.3, side: THREE.DoubleSide });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.name = `chunk_${cx}_${cz}_trans`;
+    chunkGroup.add(mesh);
+    chunks[key].transparentMesh = mesh;
+  }
+}
+
+function getAllChunkKeys() {
+  const ks = [];
+  const half = Math.ceil(WORLD_SIZE / CHUNK_SIZE / 2);
+  for (let cx = -half; cx < half; cx++) {
+    for (let cz = -half; cz < half; cz++) {
+      ks.push(`${cx},${cz}`);
+    }
+  }
+  return ks;
+}
+
+function rebuildAllChunks() {
+  const ks = getAllChunkKeys();
+  for (const k of ks) {
+    const [cx, cz] = k.split(',').map(Number);
+    genChunkMesh(cx, cz);
+  }
+}
+
+function initWorld() {
+  world = {};
+  chunks = {};
+  // generate terrain
+  const half = WORLD_SIZE / 2;
+  for (let x = -half; x < half; x++) {
+    for (let z = -half; z < half; z++) {
+      // get terrain height
+      const tHeight = Math.floor(30 + fbm(x * 0.03, z * 0.03, WORLD_SEED, 4, 2.0, 0.5) * 18);
+      for (let y = 0; y <= tHeight && y < CHUNK_MAX_HEIGHT; y++) {
+        if (y === 0) setBlock(x, y, z, BLOCK_TYPES.bedrock);
+        else if (y < tHeight - 3 && y < tHeight - 3) setBlock(x, y, z, BLOCK_TYPES.stone);
+        else if (y < tHeight) setBlock(x, y, z, BLOCK_TYPES.dirt);
+        else if (y === tHeight) setBlock(x, y, z, BLOCK_TYPES.grass);
+      }
+      // water
+      if (tHeight < WATER_LEVEL) {
+        for (let y = tHeight + 1; y <= WATER_LEVEL && y < CHUNK_MAX_HEIGHT; y++) {
+          if (y > tHeight) setBlock(x, y, z, BLOCK_TYPES.water);
+        }
+      }
+    }
+  }
+  // player safe spawn
+  let sx = 0, sz = 0, sy = 34;
+  for (let r = 0; r < half; r++) {
+    let found = false;
+    for (let deg = 0; deg < 360; deg += 10) {
+      const rad = deg * Math.PI / 180;
+      const tx = Math.round(Math.cos(rad) * r);
+      const tz = Math.round(Math.sin(rad) * r);
+      const by = Math.floor(30 + fbm(tx * 0.03, tz * 0.03, WORLD_SEED, 4, 2.0, 0.5) * 18);
+      if (by >= WATER_LEVEL + 2) {
+        sx = tx; sz = tz; sy = by + 2;
+        found = true;
+        break;
+      }
+    }
+    if (found) break;
+  }
+  player.x = sx + 0.5; player.y = sy + 0.5; player.z = sz + 0.5;
+}
+
+function init() {
+  container = document.getElementById('container');
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x87CEEB);
+  scene.fog = new THREE.Fog(0x87CEEB, 30, 120);
+
+  camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.05, 300);
+  camera.position.set(player.x, player.y + 1.6, player.z);
+
+  renderer = new THREE.WebGLRenderer({ antialias: false });
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+  renderer.domElement.style.display = 'block';
+  container.appendChild(renderer.domElement);
+
+  orbitControls = new OrbitControls(camera, renderer.domElement);
+  orbitControls.enableDamping = true;
+  orbitControls.target.set(camera.position.x, camera.position.y, camera.position.z + 4);
+  orbitControls.update();
+
+  const ambient = new THREE.AmbientLight(0xffffff, 0.55);
+  scene.add(ambient);
+  const directional = new THREE.DirectionalLight(0xffffff, 0.9);
+  directional.position.set(50, 80, 30);
+  scene.add(directional);
+
+  chunkGroup = new THREE.Group();
+  scene.add(chunkGroup);
+
+  highlightBox = new THREE.LineSegments(
+    new THREE.EdgesGeometry(new THREE.BoxGeometry(1.001, 1.001, 1.001)),
+    new THREE.LineBasicMaterial({ color: 0x000000 })
+  );
+  highlightBox.visible = false;
+  scene.add(highlightBox);
+
+  initWorld();
+  rebuildAllChunks();
+
+  window.addEventListener('resize', onResize);
+  document.addEventListener('keydown', onKeyDown);
+  document.addEventListener('keyup', onKeyUp);
+  renderer.domElement.addEventListener('mousedown', onMouseDown);
+  renderer.domElement.addEventListener('mousemove', onMouseMove);
+  document.addEventListener('mouseup', onMouseUp);
+
+  // fill inventory
+  for (let i = 0; i < 9; i++) {
+    const ids = [BLOCK_TYPES.grass, BLOCK_TYPES.dirt, BLOCK_TYPES.stone, BLOCK_TYPES.cobble, BLOCK_TYPES.oak_log,
+                 BLOCK_TYPES.oak_leaves, BLOCK_TYPES.glass, BLOCK_TYPES.torch, BLOCK_TYPES.crafting_table];
+    inventory[i] = { id: ids[i], count: 64 };
+  }
+
+  clock = new THREE.Clock();
+  requestAnimationFrame(animate);
+}
+
+function onResize() {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+}
+
+function onKeyDown(e) {
+  keys[e.code] = true;
+  if (e.key >= '1' && e.key <= '9') player.selectedSlot = parseInt(e.key) - 1;
+  if (e.code === 'KeyW') ctrls.moveForward = true;
+  if (e.code === 'KeyS') ctrls.moveBackward = true;
+  if (e.code === 'KeyA') ctrls.moveLeft = true;
+  if (e.code === 'KeyD') ctrls.moveRight = true;
+  if (e.code === 'Space') {
+    if (player.onGround) { player.vy = 10.0; player.onGround = false; }
+  }
+  if (e.code === 'KeyE') {
+    // toggle creative blocks inventory / crafting (placeholder)
+  }
+}
+function onKeyUp(e) {
+  keys[e.code] = false;
+  if (e.code === 'KeyW') ctrls.moveForward = false;
+  if (e.code === 'KeyS') ctrls.moveBackward = false;
+  if (e.code === 'KeyA') ctrls.moveLeft = false;
+  if (e.code === 'KeyD') ctrls.moveRight = false;
+}
+
+let lastMX = 0, lastMY = 0, mouseDown = false;
+function onMouseDown(e) {
+  mouseDown = true;
+  if (e.button === 0) handleBreak();
+  if (e.button === 2) handlePlace();
+}
+function onMouseUp(e) { mouseDown = false; }
+function onMouseMove(e) {
+  if (!isPointerLocked && mouseDown) {
+    const dx = e.movementX || e.clientX - lastMX;
+    const dy = e.movementY || e.clientY - lastMY;
+    player.yaw -= dx * 0.0025;
+    player.pitch -= dy * 0.0025;
+    player.pitch = Math.max(-Math.PI / 2 + 0.05, Math.min(Math.PI / 2 - 0.05, player.pitch));
+  }
+  lastMX = e.clientX; lastMY = e.clientY;
+}
+
+function handleBreak() {
+  const hit = raycastVoxel();
+  if (hit) {
+    const old = getBlock(hit.x, hit.y, hit.z);
+    if (old !== BLOCK_TYPES.air && old !== BLOCK_TYPES.bedrock) {
+      setBlock(hit.x, hit.y, hit.z, BLOCK_TYPES.air);
+      const cx = Math.floor(hit.x / CHUNK_SIZE);
+      const cz = Math.floor(hit.z / CHUNK_SIZE);
+      if (chunks[`${cx},${cz}`]) chunks[`${cx},${cz}`].dirty = true;
+    }
+  }
+}
+
+function handlePlace() {
+  const hit = raycastVoxel();
+  if (hit) {
+    const ex = hit.x + hit.nx;
+    const ey = hit.y + hit.ny;
+    const ez = hit.z + hit.nz;
+    if (ey < 0 || ey >= CHUNK_MAX_HEIGHT) return;
+    const hand = inventory[player.selectedSlot];
+    if (!hand || hand.count <= 0) return;
+    // block in player?
+    const px = Math.floor(player.x), py = Math.floor(player.y + 1), pz = Math.floor(player.z);
+    if (ex === px && ey === py && ez === pz) return;
+    // basic placement
+    const id = hand.id;
+    setBlock(ex, ey, ez, id);
+    const cx = Math.floor(ex / CHUNK_SIZE);
+    const cz = Math.floor(ez / CHUNK_SIZE);
+    if (chunks[`${cx},${cz}`]) chunks[`${cx},${cz}`].dirty = true;
+  }
+}
+
+// DDA Raycast to find targeted block from camera
+function raycastVoxel() {
+  const start = new THREE.Vector3(player.x, player.y + 1.6, player.z);
+  const dir = new THREE.Vector3(0, 0, -1);
+  dir.applyAxisAngle(new THREE.Vector3(0, 1, 0), player.yaw);
+  dir.applyAxisAngle(new THREE.Vector3(1, 0, 0), player.pitch);
+  dir.normalize();
+
+  let x = Math.floor(start.x), y = Math.floor(start.y), z = Math.floor(start.z);
+  const dx = dir.x, dy = dir.y, dz = dir.z;
+  const stepX = dx > 0 ? 1 : -1;
+  const stepY = dy > 0 ? 1 : -1;
+  const stepZ = dz > 0 ? 1 : -1;
+  const tDeltaX = dx !== 0 ? Math.abs(1.0 / dx) : Infinity;
+  const tDeltaY = dy !== 0 ? Math.abs(1.0 / dy) : Infinity;
+  const tDeltaZ = dz !== 0 ? Math.abs(1.0 / dz) : Infinity;
+
+  let tMaxX = tDeltaX * (dx > 0 ? (1 - (start.x - x)) : (start.x - x));
+  let tMaxY = tDeltaY * (dy > 0 ? (1 - (start.y - y)) : (start.y - y));
+  let tMaxZ = tDeltaZ * (dz > 0 ? (1 - (start.z - z)) : (start.z - z));
+
+  let nx = 0, ny = 0, nz = 0;
+  const maxDistance = 5.0;
+
+  while (true) {
+    if (tMaxX < tMaxY) {
+      if (tMaxX < tMaxZ) {
+        tMaxX += tDeltaX;
+        x += stepX;
+        nx = -stepX; ny = 0; nz = 0;
+      } else {
+        tMaxZ += tDeltaZ;
+        z += stepZ;
+        nx = 0; ny = 0; nz = -stepZ;
+      }
+    } else {
+      if (tMaxY < tMaxZ) {
+        tMaxY += tDeltaY;
+        y += stepY;
+        nx = 0; ny = -stepY; nz = 0;
+      } else {
+        tMaxZ += tDeltaZ;
+        z += stepZ;
+        nx = 0; ny = 0; nz = -stepZ;
+      }
+    }
+    const d = Math.min(tMaxX - tDeltaX, tMaxY - tDeltaY, tMaxZ - tDeltaZ);
+    if (d > maxDistance) break;
+
+    const bid = getBlock(x, y, z);
+    if (isSolid(bid)) {
+      return { x, y, z, nx, ny, nz, face: 0 };
+    }
+  }
+  return null;
+}
+
+function updatePhysics(dt) {
+  const speed = 5.0;
+  let dx = 0, dz = 0;
+  if (ctrls.moveForward) { dx += Math.sin(player.yaw); dz += Math.cos(player.yaw); }
+  if (ctrls.moveBackward) { dx -= Math.sin(player.yaw); dz -= Math.cos(player.yaw); }
+  if (ctrls.moveLeft) { dx += Math.cos(player.yaw); dz -= Math.sin(player.yaw); }
+  if (ctrls.moveRight) { dx -= Math.cos(player.yaw); dz += Math.sin(player.yaw); }
+
+  const len = Math.sqrt(dx*dx + dz*dz);
+  if (len > 1e-3) { dx /= len; dz /= len; }
+
+  player.vx = dx * speed;
+  player.vz = dz * speed;
+  // gravity
+  player.vy -= GRAVITY * dt;
+
+  // Move player via swept AABB - simplified per-axis resolution.
+  const playerHeight = 1.8;
+  const playerWidth = 0.6;
+  const halfW = playerWidth / 2;
+
+  // X move
+  let nx = player.x + player.vx * dt;
+  if (!collides(nx, player.y, player.z, halfW)) player.x = nx;
+  // Z move
+  let nz = player.z + player.vz * dt;
+  if (!collides(player.x, player.y, nz, halfW)) player.z = nz;
+  // Y move
+  let ny = player.y + player.vy * dt;
+  if (!collides(player.x, ny, player.z, halfW)) {
+    player.y = ny;
+    player.onGround = false;
+  } else {
+    if (player.vy < 0) player.onGround = true;
+    player.vy = 0;
+    // snap to top of block
+    const by = Math.floor(player.y + playerHeight);
+    if (getBlock(Math.floor(player.x), by, Math.floor(player.z)) !== BLOCK_TYPES.air) {
+      // push
+      player.y = by - playerHeight - 0.001;
+    }
+  }
+
+  // Clamp in world
+  const bound = WORLD_SIZE / 2 - 2;
+  if (player.x < -bound) player.x = -bound;
+  if (player.x > bound) player.x = bound;
+  if (player.z < -bound) player.z = -bound;
+  if (player.z > bound) player.z = bound;
+  if (player.y < -5) { player.y = 40; player.vy = 0; } // reset if fell
+}
+
+function collides(px, py, pz, hw) {
+  const minX = Math.floor(px - hw);
+  const maxX = Math.floor(px + hw);
+  const minY = Math.floor(py);
+  const maxY = Math.floor(py + 1.8);
+  const minZ = Math.floor(pz - hw);
+  const maxZ = Math.floor(pz + hw);
+  for (let x = minX; x <= maxX; x++) {
+    for (let y = minY; y <= maxY; y++) {
+      for (let z = minZ; z <= maxZ; z++) {
+        if (isSolid(getBlock(x, y, z))) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function updateCamera() {
+  camera.position.set(player.x, player.y + 1.6, player.z);
+  camera.rotation.set(0, 0, 0);
+  camera.rotateY(-player.yaw - Math.PI);
+  camera.rotateX(-player.pitch);
+}
+
+function updateChunks() {
+  // Rebuild dirty chunks only
+  const ks = Object.keys(chunks);
+  for (const k of ks) {
+    if (chunks[k].dirty) {
+      const [cx, cz] = k.split(',').map(Number);
+      genChunkMesh(cx, cz);
+    }
+  }
+}
+
+function drawHUD() {
+  // HTML HUD overlay
+  let hud = document.getElementById('mc_hud');
+  if (!hud) {
+    hud = document.createElement('div');
+    hud.id = 'mc_hud';
+    hud.style.cssText = 'position:fixed; bottom:10px; left:50%; transform:translateX(-50%); display:flex; background:rgba(0,0,0,0.4); padding:4px; border-radius:4px;';
+    document.body.appendChild(hud);
+    for (let i = 0; i < 9; i++) {
+      const slot = document.createElement('div');
+      slot.id = `slot_${i}`;
+      slot.style.cssText = 'width:40px; height:40px; margin:0 2px; background:rgba(255,255,255,0.15); border:2px solid rgba(255,255,255,0.3); display:flex; align-items:center; justify-content:center; font-size:12px; color:#fff; font-family:sans-serif; position:relative;';
+      hud.appendChild(slot);
+    }
+  }
+  for (let i = 0; i < 9; i++) {
+    const s = document.getElementById(`slot_${i}`);
+    const item = inventory[i];
+    if (player.selectedSlot === i) s.style.borderColor = '#ffff88';
+    else s.style.borderColor = 'rgba(255,255,255,0.3)';
+    if (!item) { s.textContent = ''; s.style.background = 'rgba(255,255,255,0.15)'; }
+    else {
+      s.textContent = item.count;
+      s.style.background = 'rgba(255,255,255,0.3)';
+    }
+  }
+  // crosshair
+  let ch = document.getElementById('mc_crosshair');
+  if (!ch) {
+    ch = document.createElement('div');
+    ch.id = 'mc_crosshair';
+    ch.style.cssText = 'position:fixed; top:50%; left:50%; width:12px; height:12px; transform:translate(-50%, -50%); pointer-events:none;';
+    ch.innerHTML = '<div style="position:absolute; top:5px; left:0; width:12px; height:2px; background:rgba(255,255,255,0.7);"></div><div style="position:absolute; top:0; left:5px; width:2px; height:12px; background:rgba(255,255,255,0.7);"></div>';
+    document.body.appendChild(ch);
+  }
+}
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  tickCounter += 1;
+  updatePhysics(dt);
+  updateCamera();
+  updateChunks();
+  drawHUD();
+
+  // highlight box
+  const hit = raycastVoxel();
+  if (hit) {
+    highlightBox.visible = true;
+    highlightBox.position.set(hit.x + 0.5, hit.y + 0.5, hit.z + 0.5);
+  } else {
+    highlightBox.visible = false;
+  }
+
+  renderer.render(scene, camera);
+}
+
+// expose MC_BENCH
+window.MC_BENCH = {
+  getState: () => {
+    const hit = raycastVoxel();
+    return {
+      mode,
+      pos: { x: player.x, y: player.y, z: player.z },
+      biome: 'mixed',
+      timeOfDay,
+      fps: Math.round(1 / (clock.getDelta() || 0.016)),
+      loadedChunks: Object.keys(chunks).length,
+      solidBlocks: Object.keys(world).length,
+      mobCount: 0,
+      health: player.health,
+      hunger: player.hunger
+    };
+  },
+  setTime: (t) => { timeOfDay = Math.max(0, Math.min(1, t)); },
+  setMode: (m) => { mode = m; },
+  teleport: (x, y, z) => { player.x = x; player.y = y; player.z = z; }
+};
+
+// start when DOM ready
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+else init();
+
+</script>
+</body>
+</html>
