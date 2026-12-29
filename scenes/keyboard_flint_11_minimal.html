@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>3D Keyboard Showcase</title>
+<style>
+html, body, #viewport { margin:0; padding:0; width:100%; height:100%; overflow:hidden; }
+body { font-family: Arial, sans-serif; background:#111; }
+#ui { position: fixed; top: 10px; left: 10px; color: #fff; z-index: 10; background: rgba(0,0,0,0.5); padding: 10px; border-radius: 5px; display: flex; gap: 10px; align-items: center; }
+#replayBtn, #muteBtn { padding: 5px 10px; }
+#hint { position: fixed; bottom: 10px; left: 50%; transform: translateX(-50%); color: #fff; background: rgba(0,0,0,0.5); padding: 5px 10px; border-radius: 5px; display: none; }
+</style>
+</head>
+<body>
+<div id="ui">
+  <h1>3D Keyboard</h1>
+  <button id="replayBtn">Replay</button>
+  <button id="muteBtn">Mute</button>
+</div>
+<div id="hint">Click to enable sound</div>
+<div id="viewport"></div>
+<script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+<script>
+// Scene setup
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(60, window.innerWidth/window.innerHeight, 0.1, 100);
+camera.position.set(0, 0, 8);
+camera.lookAt(0,0,0);
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(window.innerWidth, window.innerHeight);
+document.getElementById('viewport').appendChild(renderer.domElement);
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth/window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// Materials
+const matCase = new THREE.MeshStandardMaterial({color:0x2a2a2a, metalness:0.8, roughness:0.4});
+const matPCB = new THREE.MeshStandardMaterial({color:0x1a1a1a, metalness:0.2, roughness:0.6});
+const matFoam = new THREE.MeshStandardMaterial({color:0x444, roughness:0.9});
+const matPlate = new THREE.MeshStandardMaterial({color:0x555, metalness:0.5, roughness:0.5});
+const matSwitch = new THREE.MeshStandardMaterial({color:0x999});
+const matKeycap = new THREE.MeshStandardMaterial({color:0xeee});
+
+function addBox(geometry, material, position) {
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.position.set(position.x, position.y, position.z);
+  scene.add(mesh);
+  return mesh;
+}
+
+// Case, PCB, foam, plate
+const caseGeo = new THREE.BoxGeometry(4,1,0.4);
+const caseMesh = addBox(caseGeo, matCase, {x:0,y:0,z:0});
+const pcbGeo = new THREE.BoxGeometry(3.6,0.8,0.1);
+const pcbMesh = addBox(pcbGeo, matPCB, {x:0,y:0,z:0.3});
+const foamGeo = new THREE.BoxGeometry(3.4,0.6,0.2);
+const foamMesh = addBox(foamGeo, matFoam, {x:0,y:0,z:2.0});
+const plateGeo = new THREE.BoxGeometry(3.2,0.4,0.1);
+const plateMesh = addBox(plateGeo, matPlate, {x:0,y:0,z:4.0});
+
+// Key definitions
+const keyDefs = [
+  { label:'1', x:-1.5, y:0.2, w:1, code:'Digit1', sound:'letter' },
+  { label:'2', x:-0.5, y:0.2, w:1, code:'Digit2', sound:'letter' },
+  { label:'Space', x:0.5, y:0.2, w:2, code:'Space', sound:'space' },
+  { label:'Enter', x:1.5, y:0.2, w:1, code:'Enter', sound:'enter' },
+  { label:'Backspace', x:-1.5, y:-0.5, w:1, code:'Backspace', sound:'backspace' },
+  { label:'Shift', x:-0.5, y:-0.5, w:1, code:'ShiftLeft', sound:'shift' }
+];
+
+const switches = [];
+const keycaps = [];
+const NUM_KEYS = keyDefs.length;
+
+keyDefs.forEach((def, i) => {
+  // switch
+  const swGeo = new THREE.BoxGeometry(def.w*0.8, 0.2, 0.2);
+  const swMat = new THREE.MeshStandardMaterial({color:0x999});
+  const sw = new THREE.Mesh(swGeo, swMat);
+  sw.position.set(def.x, def.y, 6.0); // exploded initial
+  scene.add(sw);
+  sw.userData = { keyIndex: i };
+  switches.push(sw);
+  // keycap
+  const kcGeo = new THREE.BoxGeometry(def.w*0.9, 0.2, 0.1);
+  const kcMat = new THREE.MeshStandardMaterial({color:0xeee});
+  const kc = new THREE.Mesh(kcGeo, kcMat);
+  kc.position.set(def.x, def.y, 8.0); // exploded initial
+  scene.add(kc);
+  kc.userData = { keyIndex: i };
+  keycaps.push(kc);
+});
+
+// Animation constants
+const FOAM_INITIAL_Z = 2.0, FOAM_FINAL_Z = 0.5;
+const PLATE_INITIAL_Z = 4.0, PLATE_FINAL_Z = 0.8;
+const SWITCH_INITIAL_Z = 6.0, SWITCH_FINAL_Z = 1.0;
+const KEYCAP_INITIAL_Z = 8.0, KEYCAP_FINAL_Z = 1.2;
+const LAYER_DURATION = 1500; // ms
+const SWITCH_DURATION = 500;
+const KEYCAP_DURATION = 500;
+const t_switchStart = LAYER_DURATION * 2;
+const t_keyStart = t_switchStart + NUM_KEYS * SWITCH_DURATION;
+
+let startTime = null;
+let isAnimating = true;
+const prefersReduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+function lerp(a,b,t){ return a + (b-a)*t; }
+function ease(t){ return t*t*(3-2*t); }
+
+// Key press state
+const keyStates = Array(NUM_KEYS).fill(false);
+let currentlyPressedKey = null;
+
+// Audio
+let audioCtx = null;
+let muted = false;
+function initAudio() {
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  }
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+function playTone(freq, duration, type, gain) {
+  if (!audioCtx || muted) return;
+  const osc = audioCtx.createOscillator();
+  const gainNode = audioCtx.createGain();
+  osc.type = type;
+  osc.frequency.value = freq;
+  gainNode.gain.value = gain;
+  osc.connect(gainNode);
+  gainNode.connect(audioCtx.destination);
+  osc.start();
+  gainNode.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + duration);
+  osc.stop(audioCtx.currentTime + duration);
+}
+const SOUND_PRESETS = {
+  letter: { freq: 1000, duration: 0.05, type: 'square', gain: 0.2 },
+  space: { freq: 150, duration: 0.3, type: 'sine', gain: 0.5 },
+  enter: { freq: 800, duration: 0.08, type: 'triangle', gain: 0.3 },
+  backspace: { freq: 200, duration: 0.1, type: 'sawtooth', gain: 0.4 },
+  shift: { freq: 600, duration: 0.05, type: 'square', gain: 0.2 }
+};
+function playKeySound(label) {
+  let preset;
+  if (label === 'Space') preset = SOUND_PRESETS.space;
+  else if (label === 'Enter') preset = SOUND_PRESETS.enter;
+  else if (label === 'Backspace') preset = SOUND_PRESETS.backspace;
+  else if (label === 'Shift') preset = SOUND_PRESETS.shift;
+  else preset = SOUND_PRESETS.letter;
+  playTone(preset.freq, preset.duration, preset.type, preset.gain);
+}
+
+// Raycaster for clicks
+const raycaster = new THREE.Raycaster();
+const mouse = new THREE.Vector2();
+function onPointerDown(event) {
+  initAudio();
+  const rect = renderer.domElement.getBoundingClientRect();
+  mouse.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+  mouse.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(mouse, camera);
+  const intersects = raycaster.intersectObjects(keycaps);
+  if (intersects.length > 0) {
+    const obj = intersects[0].object;
+    const idx = obj.userData.keyIndex;
+    if (idx !== undefined && !keyStates[idx]) {
+      keyStates[idx] = true;
+      currentlyPressedKey = idx;
+      playKeySound(keyDefs[idx].label);
+    }
+  }
+}
+function onPointerUp(event) {
+  if (currentlyPressedKey !== null) {
+    keyStates[currentlyPressedKey] = false;
+    currentlyPressedKey = null;
+  }
+}
+renderer.domElement.addEventListener('pointerdown', onPointerDown);
+window.addEventListener('pointerup', onPointerUp);
+
+// Physical keyboard input
+const codeToKey = {};
+keyDefs.forEach((def, i) => {
+  codeToKey[def.code] = i;
+});
+window.addEventListener('keydown', (e) => {
+  initAudio();
+  if (e.code === 'Space') e.preventDefault();
+  if (codeToKey[e.code] !== undefined && !keyStates[codeToKey[e.code]]) {
+    const idx = codeToKey[e.code];
+    keyStates[idx] = true;
+    playKeySound(keyDefs[idx].label);
+  }
+});
+window.addEventListener('keyup', (e) => {
+  if (codeToKey[e.code] !== undefined) {
+    keyStates[codeToKey[e.code]] = false;
+  }
+});
+
+// Animation loop
+function animate() {
+  requestAnimationFrame(animate);
+  if (startTime === null) startTime = performance.now();
+  let t = (performance.now() - startTime) / 1000; // seconds
+
+  if (prefersReduced) {
+    // Set final positions immediately
+    foamMesh.position.z = FOAM_FINAL_Z;
+    plateMesh.position.z = PLATE_FINAL_Z;
+    switches.forEach((s,i) => s.position.z = SWITCH_FINAL_Z);
+    keycaps.forEach((k,i) => k.position.z = KEYCAP_FINAL_Z);
+  } else {
+    // Foam
+    if (t < LAYER_DURATION/1000) {
+      let progress = t / (LAYER_DURATION/1000);
+      foamMesh.position.z = lerp(FOAM_INITIAL_Z, FOAM_FINAL_Z, ease(progress));
+    } else {
+      foamMesh.position.z = FOAM_FINAL_Z;
+    }
+    // Plate
+    let plateStart = LAYER_DURATION/1000;
+    if (t < plateStart) {
+      plateMesh.position.z = PLATE_INITIAL_Z;
+    } else if (t < plateStart + LAYER_DURATION/1000) {
+      let progress = (t - plateStart) / (LAYER_DURATION/1000);
+      plateMesh.position.z = lerp(PLATE_INITIAL_Z, PLATE_FINAL_Z, ease(progress));
+    } else {
+      plateMesh.position.z = PLATE_FINAL_Z;
+    }
+    // Switches
+    for (let i=0; i<NUM_KEYS; i++) {
+      let delay = (t_switchStart/1000) + i * (SWITCH_DURATION/1000);
+      let duration = SWITCH_DURATION/1000;
+      if (t < delay) {
+        switches[i].position.z = SWITCH_INITIAL_Z;
+      } else if (t < delay + duration) {
+        let progress = (t - delay) / duration;
+        switches[i].position.z = lerp(SWITCH_INITIAL_Z, SWITCH_FINAL_Z, ease(progress));
+      } else {
+        switches[i].position.z = SWITCH_FINAL_Z;
+      }
+    }
+    // Keycaps
+    for (let i=0; i<NUM_KEYS; i++) {
+      let delay = (t_keyStart/1000) + i * (KEYCAP_DURATION/1000);
+      let duration = KEYCAP_DURATION/1000;
+      if (t < delay) {
+        keycaps[i].position.z = KEYCAP_INITIAL_Z;
+      } else if (t < delay + duration) {
+        let progress = (t - delay) / duration;
+        keycaps[i].position.z = lerp(KEYCAP_INITIAL_Z, KEYCAP_FINAL_Z, ease(progress));
+      } else {
+        keycaps[i].position.z = KEYCAP_FINAL_Z;
+      }
+    }
+  }
+
+  // Update key press visual (y offset)
+  keyDefs.forEach((def, i) => {
+    let targetY = def.y;
+    if (keyStates[i]) targetY = def.y - 0.1;
+    keycaps[i].position.y = targetY;
+    switches[i].position.y = def.y + (keyStates[i] ? 0.1 : 0);
+  });
+
+  renderer.render(scene, camera);
+}
+animate();
+
+// UI Buttons
+document.getElementById('replayBtn').addEventListener('click', () => {
+  startTime = null;
+  switches.forEach((s,i) => s.position.z = SWITCH_INITIAL_Z);
+  keycaps.forEach((k,i) => k.position.z = KEYCAP_INITIAL_Z);
+  foamMesh.position.z = FOAM_INITIAL_Z;
+  plateMesh.position.z = PLATE_INITIAL_Z;
+  keyStates.forEach((v,i) => keyStates[i] = false);
+  currentlyPressedKey = null;
+  startTime = null;
+});
+document.getElementById('muteBtn').addEventListener('click', () => {
+  muted = !muted;
+  document.getElementById('muteBtn').textContent = muted ? 'Unmute' : 'Mute';
+});
+
+// Show hint on first interaction
+window.addEventListener('pointerdown', () => {
+  const hint = document.getElementById('hint');
+  if (!hint.style.display) {
+    hint.style.display = 'block';
+  }
+}, {once: true});
+</script>
+</body>
+</html>
