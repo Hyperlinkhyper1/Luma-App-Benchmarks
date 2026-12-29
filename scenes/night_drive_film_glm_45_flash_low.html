@@ -1,0 +1,679 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Cyberpunk Night Drive</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; font-family: sans-serif; }
+        #canvas { width: 100vw; height: 100vh; display: block; }
+        #controls { position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%); background: rgba(0,0,0,0.7); padding: 10px; border-radius: 8px; display: none; align-items: center; gap: 15px; }
+        #controls button { background: #333; color: #fff; border: none; padding: 8px 16px; border-radius: 4px; cursor: pointer; }
+        #controls button:hover { background: #555; }
+        #timeline { width: 300px; height: 5px; -webkit-appearance: none; appearance: none; background: #333; outline: none; }
+        #timeline::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 15px; height: 15px; background: #0ff; border-radius: 50%; cursor: pointer; }
+        #time { color: #0ff; font-size: 14px; }
+        #sound { position: absolute; top: 20px; right: 20px; background: rgba(0,0,0,0.7); padding: 10px; border-radius: 8px; display: none; }
+        #sound button { background: #333; color: #fff; border: none; padding: 8px 16px; border-radius: 4px; cursor: pointer; }
+        #sound button:hover { background: #555; }
+        #replay { position: absolute; top: 20px; left: 20px; background: rgba(0,0,0,0.7); padding: 10px; border-radius: 8px; display: none; }
+        #replay button { background: #333; color: #fff; border: none; padding: 8px 16px; border-radius: 4px; cursor: pointer; }
+        #replay button:hover { background: #555; }
+    </style>
+</head>
+<body>
+    <canvas id="canvas"></canvas>
+    <div id="controls">
+        <button id="playPause">▶</button>
+        <input type="range" id="timeline" min="0" max="30" step="0.1">
+        <span id="time">0:00</span>
+        <button id="restart">↻</button>
+    </div>
+    <div id="sound">
+        <button id="soundToggle">🔇</button>
+    </div>
+    <div id="replay">
+        <button id="replayButton">REPLAY</button>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"></script>
+    <script>
+        // Film object
+        const FILM = {
+            duration: 30,
+            time: 0,
+            playing: false,
+            shots: [
+                { start: 0, end: 5, name: "street_start" },
+                { start: 5, end: 10, name: "noodle_bar" },
+                { start: 10, end: 15, name: "prosthetic_shop" },
+                { start: 15, end: 20, name: "laundrette" },
+                { start: 20, end: 25, name: "pharmacy" },
+                { start: 25, end: 30, name: "record_shop_stop" }
+            ],
+            play: () => { playing = true; },
+            pause: () => { playing = false; },
+            seek: (t) => { 
+                time = Math.max(0, Math.min(duration, t));
+                render();
+            }
+        };
+
+        // Global variables
+        const canvas = document.getElementById('canvas');
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.toneMappingExposure = 1.2;
+        renderer.shadowMap.enabled = true;
+
+        // Audio context
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        let soundEnabled = false;
+        let rainSound, thunderSound, engineSound, musicGain;
+
+        // Time control
+        let time = 0;
+        let playing = false;
+        const duration = 30;
+        const fps = 30;
+        const frameTime = 1000 / fps;
+
+        // Car position and movement
+        let carSpeed = 25; // km/h
+        let carPosition = 0;
+        let isStopped = false;
+        let stopTime = 0;
+
+        // Rain drops on window
+        const rainDrops = [];
+        const rainGeometry = new THREE.PlaneGeometry(0.8, 0.6, 100, 100);
+        const rainMaterial = new THREE.ShaderMaterial({
+            uniforms: {
+                time: { value: 0 },
+                drops: { value: [] }
+            },
+            vertexShader: `
+                varying vec2 vUv;
+                void main() {
+                    vUv = uv;
+                    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+                }
+            `,
+            fragmentShader: `
+                uniform float time;
+                uniform vec3 drops[100];
+                varying vec2 vUv;
+                
+                void main() {
+                    vec2 uv = vUv;
+                    vec3 color = vec3(0.05, 0.05, 0.1);
+                    
+                    for(int i = 0; i < 100; i++) {
+                        vec2 dropPos = drops[i].xy;
+                        float dropSize = drops[i].z;
+                        float dist = distance(uv, dropPos);
+                        
+                        if(dist < dropSize) {
+                            float alpha = 1.0 - dist / dropSize;
+                            color = mix(color, vec3(0.1, 0.1, 0.2), alpha);
+                        }
+                    }
+                    
+                    gl_FragColor = vec4(color, 1.0);
+                }
+            `,
+            transparent: true
+        });
+
+        // Initialize scene
+        function init() {
+            // Camera setup
+            camera.position.set(0, 1.2, 0.5);
+            camera.lookAt(0, 1.2, 5);
+
+            // Car interior
+            const carInterior = new THREE.Group();
+            
+            // Dashboard
+            const dashboardGeometry = new THREE.BoxGeometry(1.5, 0.3, 0.2);
+            const dashboardMaterial = new THREE.MeshStandardMaterial({ color: 0x222222 });
+            const dashboard = new THREE.Mesh(dashboardGeometry, dashboardMaterial);
+            dashboard.position.set(0, 0.3, -0.4);
+            dashboard.receiveShadow = true;
+            carInterior.add(dashboard);
+
+            // Door frame
+            const doorGeometry = new THREE.BoxGeometry(0.1, 1.5, 0.05);
+            const doorMaterial = new THREE.MeshStandardMaterial({ color: 0x111111 });
+            const door = new THREE.Mesh(doorGeometry, doorMaterial);
+            door.position.set(-0.4, 0.7, 0);
+            carInterior.add(door);
+
+            // Side window
+            const windowGeometry = new THREE.PlaneGeometry(0.8, 1.2);
+            const windowMaterial = new THREE.MeshStandardMaterial({ 
+                color: 0x111133, 
+                transparent: true, 
+                opacity: 0.1 
+            });
+            const windowPlane = new THREE.Mesh(windowGeometry, windowMaterial);
+            windowPlane.position.set(-0.4, 0.7, 0.05);
+            carInterior.add(windowPlane);
+
+            // Rain effect on window
+            const rainMesh = new THREE.Mesh(rainGeometry, rainMaterial);
+            rainMesh.position.copy(windowPlane.position);
+            rainMesh.rotation.y = Math.PI;
+            carInterior.add(rainMesh);
+
+            scene.add(carInterior);
+
+            // Street
+            const streetGeometry = new THREE.PlaneGeometry(100, 10);
+            const streetMaterial = new THREE.MeshStandardMaterial({ 
+                color: 0x111111,
+                roughness: 0.9,
+                metalness: 0.1
+            });
+            const street = new THREE.Mesh(streetGeometry, streetMaterial);
+            street.rotation.x = -Math.PI / 2;
+            street.position.y = 0;
+            street.receiveShadow = true;
+            scene.add(street);
+
+            // Shops
+            createShops();
+
+            // Environment
+            createEnvironment();
+
+            // Lights
+            createLights();
+
+            // Initialize rain drops
+            for (let i = 0; i < 100; i++) {
+                rainDrops.push({
+                    x: Math.random(),
+                    y: Math.random(),
+                    size: Math.random() * 0.02 + 0.01,
+                    speed: Math.random() * 0.5 + 0.5
+                });
+            }
+            rainMaterial.uniforms.drops.value = rainDrops;
+
+            // Initialize audio
+            initAudio();
+
+            // Start animation
+            animate();
+        }
+
+        function createShops() {
+            const shopTypes = [
+                { name: "NOODLE BAR", color: 0xff6600 },
+                { name: "PROSTHETIC REPAIR", color: 0x00ff00 },
+                { name: "LAUNDRETTE", color: 0x0099ff },
+                { name: "PHARMACY", color: 0xff00ff },
+                { name: "RECORD SHOP", color: 0xffff00 },
+                { name: "CYBER CLINIC", color: 0x00ffff }
+            ];
+
+            shopTypes.forEach((shop, index) => {
+                const shopGroup = new THREE.Group();
+                const shopX = index * 5 - 12.5;
+                
+                // Shop front
+                const frontGeometry = new THREE.BoxGeometry(4, 4, 0.1);
+                const frontMaterial = new THREE.MeshStandardMaterial({ 
+                    color: 0x222222,
+                    roughness: 0.8
+                });
+                const front = new THREE.Mesh(frontGeometry, frontMaterial);
+                front.position.set(shopX, 2, 0);
+                front.castShadow = true;
+                shopGroup.add(front);
+
+                // Shop sign
+                const signGeometry = new THREE.PlaneGeometry(3, 0.5);
+                const signMaterial = new THREE.MeshStandardMaterial({ 
+                    color: shop.color,
+                    emissive: shop.color,
+                    emissiveIntensity: 0.5
+                });
+                const sign = new THREE.Mesh(signGeometry, signMaterial);
+                sign.position.set(shopX, 3.5, 0.06);
+                shopGroup.add(sign);
+
+                // Shop interior
+                const interiorGroup = new THREE.Group();
+                interiorGroup.position.set(shopX, 0, -1);
+                
+                // Floor
+                const floorGeometry = new THREE.PlaneGeometry(3.8, 3.8);
+                const floorMaterial = new THREE.MeshStandardMaterial({ 
+                    color: 0x111111,
+                    roughness: 0.9
+                });
+                const floor = new THREE.Mesh(floorGeometry, floorMaterial);
+                floor.rotation.x = -Math.PI / 2;
+                floor.position.y = 0.1;
+                interiorGroup.add(floor);
+
+                // Back wall
+                const wallGeometry = new THREE.BoxGeometry(3.8, 3.8, 0.1);
+                const wallMaterial = new THREE.MeshStandardMaterial({ color: 0x333333 });
+                const wall = new THREE.Mesh(wallGeometry, wallMaterial);
+                wall.position.z = -1.9;
+                interiorGroup.add(wall);
+
+                // Shop-specific items
+                if (shop.name === "NOODLE BAR") {
+                    // Counter
+                    const counterGeometry = new THREE.BoxGeometry(3, 1, 0.5);
+                    const counterMaterial = new THREE.MeshStandardMaterial({ color: 0x8B4513 });
+                    const counter = new THREE.Mesh(counterGeometry, counterMaterial);
+                    counter.position.y = 0.5;
+                    interiorGroup.add(counter);
+
+                    // Noodles
+                    for (let i = 0; i < 5; i++) {
+                        const bowlGeometry = new THREE.CylinderGeometry(0.2, 0.2, 0.1, 16);
+                        const bowlMaterial = new THREE.MeshStandardMaterial({ color: 0xFFD700 });
+                        const bowl = new THREE.Mesh(bowlGeometry, bowlMaterial);
+                        bowl.position.set(-1 + i * 0.5, 0.55, 0);
+                        interiorGroup.add(bowl);
+                    }
+                } else if (shop.name === "PROSTHETIC REPAIR") {
+                    // Workbench
+                    const benchGeometry = new THREE.BoxGeometry(2, 1, 1);
+                    const benchMaterial = new THREE.MeshStandardMaterial({ color: 0x555555 });
+                    const bench = new THREE.Mesh(benchGeometry, benchMaterial);
+                    bench.position.y = 0.5;
+                    interiorGroup.add(bench);
+
+                    // Tools
+                    for (let i = 0; i < 3; i++) {
+                        const toolGeometry = new THREE.BoxGeometry(0.1, 0.5, 0.1);
+                        const toolMaterial = new THREE.MeshStandardMaterial({ color: 0x888888 });
+                        const tool = new THREE.Mesh(toolGeometry, toolMaterial);
+                        tool.position.set(-0.5 + i * 0.5, 0.75, 0);
+                        interiorGroup.add(tool);
+                    }
+                } else if (shop.name === "LAUNDRETTE") {
+                    // Washing machines
+                    for (let i = 0; i < 3; i++) {
+                        const machineGeometry = new THREE.BoxGeometry(0.8, 1, 0.8);
+                        const machineMaterial = new THREE.MeshStandardMaterial({ color: 0x444444 });
+                        const machine = new THREE.Mesh(machineGeometry, machineMaterial);
+                        machine.position.set(-0.8 + i * 0.8, 0.5, 0);
+                        interiorGroup.add(machine);
+                    }
+                } else if (shop.name === "PHARMACY") {
+                    // Shelves
+                    for (let i = 0; i < 3; i++) {
+                        const shelfGeometry = new THREE.BoxGeometry(3, 0.2, 0.5);
+                        const shelfMaterial = new THREE.MeshStandardMaterial({ color: 0x654321 });
+                        const shelf = new THREE.Mesh(shelfGeometry, shelfMaterial);
+                        shelf.position.y = 0.5 + i * 0.5;
+                        interiorGroup.add(shelf);
+                    }
+
+                    // Bottles
+                    for (let i = 0; i < 10; i++) {
+                        const bottleGeometry = new THREE.CylinderGeometry(0.05, 0.05, 0.2, 16);
+                        const bottleMaterial = new THREE.MeshStandardMaterial({ color: 0x00ff00 });
+                        const bottle = new THREE.Mesh(bottleGeometry, bottleMaterial);
+                        bottle.position.set(-1.4 + (i % 5) * 0.3, 0.6 + Math.floor(i / 5) * 0.3, 0);
+                        interiorGroup.add(bottle);
+                    }
+                } else if (shop.name === "RECORD SHOP") {
+                    // Racks
+                    for (let i = 0; i < 2; i++) {
+                        const rackGeometry = new THREE.BoxGeometry(0.1, 2, 1.5);
+                        const rackMaterial = new THREE.MeshStandardMaterial({ color: 0x333333 });
+                        const rack = new THREE.Mesh(rackGeometry, rackMaterial);
+                        rack.position.set(-1.5 + i * 1.5, 1, 0);
+                        interiorGroup.add(rack);
+                    }
+
+                    // Records
+                    for (let i = 0; i < 15; i++) {
+                        const recordGeometry = new THREE.CylinderGeometry(0.15, 0.15, 0.02, 32);
+                        const recordMaterial = new THREE.MeshStandardMaterial({ color: 0x0000ff });
+                        const record = new THREE.Mesh(recordGeometry, recordMaterial);
+                        record.position.set(-1.4 + (i % 5) * 0.3, 0.5 + Math.floor(i / 5) * 0.3, 0);
+                        interiorGroup.add(record);
+                    }
+                } else if (shop.name === "CYBER CLINIC") {
+                    // Bed
+                    const bedGeometry = new THREE.BoxGeometry(1.5, 0.5, 0.8);
+                    const bedMaterial = new THREE.MeshStandardMaterial({ color: 0x666666 });
+                    const bed = new THREE.Mesh(bedGeometry, bedMaterial);
+                    bed.position.y = 0.25;
+                    interiorGroup.add(bed);
+
+                    // Equipment
+                    const equipmentGeometry = new THREE.BoxGeometry(0.5, 0.5, 0.5);
+                    const equipmentMaterial = new THREE.MeshStandardMaterial({ 
+                        color: 0x00ffff,
+                        emissive: 0x00ffff,
+                        emissiveIntensity: 0.2
+                    });
+                    const equipment = new THREE.Mesh(equipmentGeometry, equipmentMaterial);
+                    equipment.position.set(0.5, 0.5, 0);
+                    interiorGroup.add(equipment);
+                }
+
+                shopGroup.add(interiorGroup);
+                scene.add(shopGroup);
+            });
+        }
+
+        function createEnvironment() {
+            // Buildings
+            for (let i = 0; i < 20; i++) {
+                const buildingGroup = new THREE.Group();
+                const buildingX = (i - 10) * 5;
+                const buildingHeight = Math.random() * 10 + 5;
+                
+                // Main building
+                const buildingGeometry = new THREE.BoxGeometry(4, buildingHeight, 4);
+                const buildingMaterial = new THREE.MeshStandardMaterial({ 
+                    color: new THREE.Color().setHSL(0.6, 0.1, Math.random() * 0.2 + 0.1),
+                    roughness: 0.9
+                });
+                const building = new THREE.Mesh(buildingGeometry, buildingMaterial);
+                building.position.y = buildingHeight / 2;
+                building.castShadow = true;
+                building.receiveShadow = true;
+                buildingGroup.add(building);
+
+                // Windows
+                for (let j = 0; j < 5; j++) {
+                    for (let k = 0; k < 3; k++) {
+                        const windowGeometry = new THREE.PlaneGeometry(0.8, 1);
+                        const windowMaterial = new THREE.MeshStandardMaterial({ 
+                            color: new THREE.Color().setHSL(Math.random(), 0.5, 0.5),
+                            emissive: new THREE.Color().setHSL(Math.random(), 0.5, 0.5),
+                            emissiveIntensity: 0.5,
+                            transparent: true,
+                            opacity: 0.8
+                        });
+                        const windowPlane = new THREE.Mesh(windowGeometry, windowMaterial);
+                        windowPlane.position.set(
+                            -1.5 + k * 1.5,
+                            1 + j * 2,
+                            2.01
+                        );
+                        buildingGroup.add(windowPlane);
+                    }
+                }
+
+                buildingGroup.position.x = buildingX;
+                scene.add(buildingGroup);
+            }
+
+            // Neon signs
+            const signGeometry = new THREE.BoxGeometry(3, 0.5, 0.1);
+            const signMaterial = new THREE.MeshStandardMaterial({ 
+                color: 0xff00ff,
+                emissive: 0xff00ff,
+                emissiveIntensity: 0.8
+            });
+            const neonSign = new THREE.Mesh(signGeometry, signMaterial);
+            neonSign.position.set(0, 4, -2);
+            scene.add(neonSign);
+
+            // Puddles
+            for (let i = 0; i < 10; i++) {
+                const puddleGeometry = new THREE.CircleGeometry(0.5, 32);
+                const puddleMaterial = new THREE.MeshStandardMaterial({ 
+                    color: 0x111133,
+                    metalness: 0.8,
+                    roughness: 0.2
+                });
+                const puddle = new THREE.Mesh(puddleGeometry, puddleMaterial);
+                puddle.rotation.x = -Math.PI / 2;
+                puddle.position.set((Math.random() - 0.5) * 20, 0.01, (Math.random() - 0.5) * 5);
+                scene.add(puddle);
+            }
+        }
+
+        function createLights() {
+            // Ambient light
+            const ambientLight = new THREE.AmbientLight(0x0a0a0a);
+            scene.add(ambientLight);
+
+            // Street lights
+            for (let i = -10; i <= 10; i++) {
+                const light = new THREE.PointLight(0xffaa00, 1, 10);
+                light.position.set(i * 5, 5, 0);
+                scene.add(light);
+
+                const lightGeometry = new THREE.SphereGeometry(0.2, 16, 16);
+                const lightMaterial = new THREE.MeshBasicMaterial({ color: 0xffaa00 });
+                const lightMesh = new THREE.Mesh(lightGeometry, lightMaterial);
+                lightMesh.position.copy(light.position);
+                scene.add(lightMesh);
+            }
+
+            // Shop lights
+            const shopLights = [
+                { pos: [-12.5, 4, 0], color: 0xff6600, intensity: 2 },
+                { pos: [-7.5, 4, 0], color: 0x00ff00, intensity: 1.5 },
+                { pos: [-2.5, 4, 0], color: 0x0099ff, intensity: 1.5 },
+                { pos: [2.5, 4, 0], color: 0xff00ff, intensity: 1.5 },
+                { pos: [7.5, 4, 0], color: 0xffff00, intensity: 2 },
+                { pos: [12.5, 4, 0], color: 0x00ffff, intensity: 1.5 }
+            ];
+
+            shopLights.forEach(light => {
+                const pointLight = new THREE.PointLight(light.color, light.intensity, 8);
+                pointLight.position.set(...light.pos);
+                scene.add(pointLight);
+            });
+
+            // Lightning
+            window.lightningTimer = 0;
+            window.lightningInterval = 8000; // 8 seconds between strikes
+        }
+
+        function initAudio() {
+            // Rain sound
+            const rainOsc = audioCtx.createOscillator();
+            const rainGain = audioCtx.createGain();
+            rainOsc.type = 'white';
+            rainOsc.frequency.value = 100;
+            rainGain.gain.value = 0.1;
+            rainOsc.connect(rainGain);
+            rainGain.connect(audioCtx.destination);
+            rainSound = { osc: rainOsc, gain: rainGain };
+
+            // Thunder sound
+            const thunderOsc = audioCtx.createOscillator();
+            const thunderGain = audioCtx.createGain();
+            thunderOsc.type = 'sawtooth';
+            thunderOsc.frequency.value = 50;
+            thunderGain.gain.value = 0;
+            thunderOsc.connect(thunderGain);
+            thunderGain.connect(audioCtx.destination);
+            thunderSound = { osc: thunderOsc, gain: thunderGain };
+
+            // Engine sound
+            const engineOsc = audioCtx.createOscillator();
+            const engineGain = audioCtx.createGain();
+            engineOsc.type = 'sine';
+            engineOsc.frequency.value = 100;
+            engineGain.gain.value = 0.05;
+            engineOsc.connect(engineGain);
+            engineGain.connect(audioCtx.destination);
+            engineSound = { osc: engineOsc, gain: engineGain };
+
+            // Music
+            musicGain = audioCtx.createGain();
+            musicGain.gain.value = 0;
+            musicGain.connect(audioCtx.destination);
+        }
+
+        function updateRain() {
+            // Update rain drops
+            rainDrops.forEach(drop => {
+                drop.y -= drop.speed * 0.01;
+                if (drop.y < 0) {
+                    drop.y = 1;
+                    drop.x = Math.random();
+                }
+            });
+            rainMaterial.uniforms.time.value = time;
+            rainMaterial.uniforms.drops.value = rainDrops;
+        }
+
+        function updateAudio() {
+            if (soundEnabled) {
+                // Rain
+                rainSound.osc.start();
+                rainSound.gain.gain.value = 0.1;
+
+                // Engine
+                engineSound.osc.start();
+                engineSound.gain.gain.value = isStopped ? 0 : 0.05;
+
+                // Thunder
+                if (window.lightningTimer > 0) {
+                    thunderSound.osc.start();
+                    thunderSound.gain.gain.value = 0.3;
+                    setTimeout(() => {
+                        thunderSound.gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 2);
+                    }, 100);
+                }
+            }
+        }
+
+        function updateLightning() {
+            window.lightningTimer -= frameTime;
+            if (window.lightningTimer <= 0) {
+                window.lightningTimer = window.lightningInterval + Math.random() * 5000;
+                
+                // Flash effect
+                renderer.toneMappingExposure = 3;
+                setTimeout(() => {
+                    renderer.toneMappingExposure = 1.2;
+                }, 100);
+            }
+        }
+
+        function updateCamera() {
+            // Car movement
+            if (!isStopped) {
+                carPosition += carSpeed * 0.001;
+            }
+
+            // Stop at record shop
+            if (time > 24 && time < 27) {
+                isStopped = true;
+                carSpeed = 0;
+                camera.lookAt(7.5, 1.2, -5);
+            } else {
+                isStopped = false;
+                carSpeed = 25;
+                camera.lookAt(carPosition, 1.2, 5);
+            }
+
+            // Update camera position
+            camera.position.x = carPosition;
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            if (playing) {
+                time += frameTime / 1000;
+                if (time >= duration) {
+                    time = duration;
+                    playing = false;
+                }
+            }
+
+            updateRain();
+            updateCamera();
+            updateLightning();
+            updateAudio();
+
+            // Update UI
+            document.getElementById('time').textContent = `${Math.floor(time / 60)}:${Math.floor(time % 60).toString().padStart(2, '0')}`;
+            document.getElementById('timeline').value = time;
+
+            renderer.render(scene, camera);
+        }
+
+        // Controls
+        document.addEventListener('pointermove', () => {
+            document.getElementById('controls').style.display = 'flex';
+            document.getElementById('sound').style.display = 'block';
+            document.getElementById('replay').style.display = 'block';
+        });
+
+        document.getElementById('playPause').addEventListener('click', () => {
+            playing = !playing;
+            document.getElementById('playPause').textContent = playing ? '⏸' : '▶';
+        });
+
+        document.getElementById('timeline').addEventListener('input', (e) => {
+            time = parseFloat(e.target.value);
+            render();
+        });
+
+        document.getElementById('restart').addEventListener('click', () => {
+            time = 0;
+            playing = false;
+            document.getElementById('playPause').textContent = '▶';
+            render();
+        });
+
+        document.getElementById('soundToggle').addEventListener('click', () => {
+            soundEnabled = !soundEnabled;
+            document.getElementById('soundToggle').textContent = soundEnabled ? '🔊' : '🔇';
+        });
+
+        document.getElementById('replayButton').addEventListener('click', () => {
+            time = 0;
+            playing = true;
+            document.getElementById('playPause').textContent = '⏸';
+        });
+
+        document.addEventListener('keydown', (e) => {
+            if (e.code === 'Space') {
+                e.preventDefault();
+                playing = !playing;
+                document.getElementById('playPause').textContent = playing ? '⏸' : '▶';
+            }
+        });
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        function render() {
+            updateRain();
+            updateCamera();
+            updateLightning();
+            renderer.render(scene, camera);
+        }
+
+        // Initialize
+        init();
+        render();
+
+        // Auto-play
+        setTimeout(() => {
+            playing = true;
+            document.getElementById('playPause').textContent = '⏸';
+        }, 2000);
+    </script>
+</body>
+</html>
