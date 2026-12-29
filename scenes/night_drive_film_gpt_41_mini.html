@@ -1,0 +1,2312 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Code-to-Video Benchmark: Cyberpunk Night Drive</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden; background: black;
+    font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    user-select: none;
+  }
+  #overlay {
+    position: absolute; bottom: 0; left: 0; right: 0; background: rgba(0,0,0,0.6);
+    color: #ccc; font-size: 14px; line-height: 1.3;
+    padding: 8px 12px; display: flex; align-items: center; gap: 12px;
+    opacity: 0; transition: opacity 0.3s ease;
+    pointer-events: none;
+    user-select: none;
+  }
+  #overlay.visible {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  #timeline {
+    flex-grow: 1;
+    -webkit-appearance: none;
+    appearance: none;
+    height: 6px;
+    border-radius: 3px;
+    background: #444;
+    cursor: pointer;
+  }
+  #timeline::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: #eee;
+    cursor: pointer;
+    border: 1.5px solid #ccc;
+    margin-top: -4px;
+  }
+  #playpause, #soundtoggle, #replay {
+    background: transparent;
+    border: none;
+    color: #ccc;
+    font-size: 18px;
+    cursor: pointer;
+    user-select: none;
+    padding: 4px 8px;
+    line-height: 1;
+  }
+  #timecode {
+    width: 48px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    font-family: monospace;
+  }
+  #soundtoggle.muted::after {
+    content: "🔇";
+  }
+  #soundtoggle.unmuted::after {
+    content: "🔈";
+  }
+  #playpause.playing::after {
+    content: "⏸";
+  }
+  #playpause.paused::after {
+    content: "▶";
+  }
+  #replay::after {
+    content: "↻";
+  }
+</style>
+</head>
+<body>
+<canvas id="glcanvas"></canvas>
+<div id="overlay" aria-label="Video controls" role="region">
+  <button id="playpause" aria-label="Play/Pause" class="paused" tabindex="0" title="Play/Pause"></button>
+  <input type="range" id="timeline" min="0" max="30" step="0.0333" value="0" aria-label="Timeline scrubber" tabindex="0" />
+  <button id="replay" aria-label="Replay video" tabindex="0" title="Replay"></button>
+  <button id="soundtoggle" aria-label="Toggle sound" class="muted" tabindex="0" title="Toggle sound"></button>
+  <div id="timecode" aria-live="off" aria-atomic="true">00:00</div>
+</div>
+
+<script type="module">
+
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+import { OrbitControls } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/controls/OrbitControls.js';
+import { EffectComposer } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/postprocessing/ShaderPass.js';
+
+// FILM API with required fields and methods
+window.FILM = {};
+
+(() => {
+
+  /*** CONSTANTS ***/
+  const WIDTH = window.innerWidth;
+  const HEIGHT = window.innerHeight;
+  const ASPECT = WIDTH / HEIGHT;
+  const DURATION = 29.9; // seconds
+  const FPS = 30;
+  const SPEED_KMH = 22; // roughly 20-30 km/h
+  const SPEED_MPS = SPEED_KMH / 3.6; // meters per second
+  const ROAD_LANE_WIDTH = 3.6; // typical
+  const CAM_HEIGHT = 1.2; // 1.2m above ground
+  const CAM_OFFSET_FROM_LEFT = 1.3; // passenger seat about 1.3m from center line
+  const STORM_INTENSITY = 1; // scaling for rain effects
+
+  const SEED = 123456789; // seed for all PRNG
+
+  /*** Utility seeded PRNG and shuffle ***/
+  class SeededRandom {
+    constructor(seed) {
+      this.seed = seed >>> 0;
+    }
+    next() {
+      // xorshift* 32-bit
+      let x = this.seed;
+      x ^= x << 13; x ^= x >>> 17; x ^= x << 5;
+      this.seed = x >>> 0;
+      return this.seed / 0xFFFFFFFF;
+    }
+    nextRange(min, max) {
+      return min + (max - min) * this.next();
+    }
+    nextInt(min, max) {
+      return Math.floor(this.nextRange(min, max));
+    }
+  }
+  const rndGlobal = new SeededRandom(SEED);
+
+  /*** Time to distance conversion along the route ***/
+  function timeToDistance(t) { return t * SPEED_MPS; }
+  function distanceToTime(d) { return d / SPEED_MPS; }
+
+  /*** Remove highs and lows from tone mapping with filmic exposure curve ***/
+  // Using ACES filmic tone mapping approximation for all PBR materials
+  // Note three.js supports ACESFilmicToneMapping natively
+  // and exposure adjustment done on renderer.exposure
+
+  /***** MAIN VARIABLES *****/
+  let renderer, scene, camera, composer;
+  let clock;
+  let width, height;
+  let canvas;
+  let container;
+
+  let cameraRig;
+  let carInteriorGroup;
+  let rainSystem;
+
+  // Shops along the street
+  let shops = [];
+  const SHOP_WINDOW_WIDTH = 4.5;
+  const SHOP_SPACING = 6.0; // space between shops center-to-center
+  // layout 10 shops for ~60m stretch
+
+  // Lighting
+  let thunderFlash = {active: false, startTime: 0, duration: 0.08, intensity: 0}; // timed flashes
+
+  // Camera animation tracking:
+  // The passenger camera is 1.3m right of centerline, 1.2m above road, 0.6m behind front of car,
+  // offset inside car by 0.8m to the rear seat back and 0.5m into window forward direction.
+  // We'll simulate body sway on brake/pull-away.
+
+  // Stores paused / playing state
+  let isPlaying = true;
+
+  // The main playback time, in seconds, between 0 and DURATION
+
+  /***** Rain drop system on passenger window *****/
+  /*
+  Rain drops are particles "stuck" on the window, with motion relative to car movement.
+  They grow, merge, run down vertically once stopped.
+  Drops produce inverse tiny lens distortion.
+  We implement drops with InstancedMesh and a shader for refraction + distortion.
+  */
+
+  /*** Sound System ***/
+  const soundCtx = new (window.AudioContext || window.webkitAudioContext)();
+  let soundNodes = {};
+  let soundEnabled = false; // start muted
+
+
+  /*** Core: a function that based on time (0 to DURATION) draws exact frame ***/
+
+  // ***************************
+  // ******** SETUP ************
+  // ***************************
+
+  function init() {
+    width = window.innerWidth;
+    height = window.innerHeight;
+
+    canvas = document.getElementById('glcanvas');
+
+    renderer = new THREE.WebGLRenderer({canvas, antialias: true, powerPreference: "high-performance"});
+    renderer.setSize(width, height);
+    renderer.setClearColor(0x0a0a0f);
+    renderer.physicallyCorrectLights = true;
+    renderer.outputEncoding = THREE.sRGBEncoding;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.2;
+    renderer.autoClear = false;
+
+    scene = new THREE.Scene();
+
+    camera = new THREE.PerspectiveCamera(44, width / height, 0.1, 350);
+    camera.position.set(CAM_OFFSET_FROM_LEFT, CAM_HEIGHT, 0);
+
+    // Camera rig helps us tip the body on braking etc
+    cameraRig = new THREE.Group();
+    cameraRig.position.set(0,0,0);
+    cameraRig.add(camera);
+    scene.add(cameraRig);
+
+    // Car interior group rendered close and softly lit
+    carInteriorGroup = new THREE.Group();
+    scene.add(carInteriorGroup);
+    createCarInterior();
+
+    // Create street
+    createStreet();
+
+    // Create shops along the sidewalk
+    createShops();
+
+    // Create rain system
+    rainSystem = new RainOnWindow(STORM_INTENSITY);
+
+    // Lights and ambient
+    createSceneLights();
+
+    // Effect composer for bloom and motion blur post
+    composer = new EffectComposer(renderer);
+    composer.setSize(width, height);
+
+    let renderPass = new RenderPass(scene, camera);
+    composer.addPass(renderPass);
+
+    // Bloom pass setup with threshold to bloom only very bright areas
+    const bloomParams = { strength: 0.6, radius: 0.5, threshold: 0.7 };
+    let bloomPass = new UnrealBloomPass(new THREE.Vector2(width, height), bloomParams.strength, bloomParams.radius, bloomParams.threshold);
+    composer.addPass(bloomPass);
+
+    // Simple shader pass for subtle film grain and vignette
+    let filmShaderPass = new ShaderPass({
+      uniforms: {
+        tDiffuse: { value: null },
+        time: { value: 0 }
+      },
+      vertexShader: `
+        varying vec2 vUv;
+        void main(){
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform sampler2D tDiffuse;
+        uniform float time;
+        varying vec2 vUv;
+
+        // Simple grain + vignette
+        float rand(vec2 co){
+          return fract(sin(dot(co.xy ,vec2(12.9898,78.233))) * 43758.5453);
+        }
+
+        void main(){
+          vec4 color = texture2D(tDiffuse, vUv);
+          float grain = rand(vUv * time) * 0.03;
+          float dist = distance(vUv, vec2(0.5));
+          float vignette = smoothstep(0.75, 0.5, dist);
+          color.rgb -= (0.05 * (1.0 - vignette));
+          color.rgb += grain;
+          gl_FragColor = color;
+        }
+      `
+    });
+    composer.addPass(filmShaderPass);
+
+    window.addEventListener('resize', onResize);
+
+    // Start audio context suspended.  It unlocks on user sound toggle.
+    soundCtx.suspend();
+
+    setupSound();
+
+    setupControls();
+
+    clock = new THREE.Clock(false);
+
+    // Start paused at 0
+    setTime(0);
+  }
+
+  function onResize() {
+    width = window.innerWidth;
+    height = window.innerHeight;
+    renderer.setSize(width, height);
+    composer.setSize(width, height);
+    camera.aspect = width / height;
+    camera.updateProjectionMatrix();
+  }
+
+  // ***********************
+  // *** SCENE CREATION *****
+  // ***********************
+
+  // Car interior: door frame left side, window edges,
+  // wing mirror, dashboard lit softly
+  function createCarInterior() {
+    const interior = carInteriorGroup;
+
+    // Door frame and frame edges with wear
+    let doorFrameMat = new THREE.MeshPhysicalMaterial({
+      color: 0x181818,
+      roughness: 0.8,
+      metalness: 0.3,
+      clearcoat: 0.1,
+      clearcoatRoughness: 0.2
+    });
+
+    // Basic door frame shape - a vertical rectangle with slight bevel
+    const doorFrameGeom = new THREE.BoxGeometry(0.08, 0.9, 0.6);
+    const doorFrame = new THREE.Mesh(doorFrameGeom, doorFrameMat);
+    doorFrame.position.set(-CAM_OFFSET_FROM_LEFT, CAM_HEIGHT - 0.4, -0.1);
+    // Slight rotation to approach window frame
+    doorFrame.rotation.y = 0.04;
+    interior.add(doorFrame);
+
+    // Window edge frame (soft metal + grime)
+    const windowEdgeGeom = new THREE.BoxGeometry(0.03, 0.8, 0.8);
+    const windowEdgeMat = new THREE.MeshPhysicalMaterial({
+      color: 0x222629,
+      roughness: 0.65,
+      metalness: 0.85,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.05,
+      reflectivity: 0.5
+    });
+    const windowEdge = new THREE.Mesh(windowEdgeGeom, windowEdgeMat);
+    windowEdge.position.set(-CAM_OFFSET_FROM_LEFT-0.055, CAM_HEIGHT - 0.4, 0.15);
+    interior.add(windowEdge);
+
+    // Rearview mirror (visible through window side)
+    // simple planar shape with blur
+
+    // Softly lit dashboard
+    const dashGeom = new THREE.BoxGeometry(1.2, 0.2, 0.7);
+    const dashMat = new THREE.MeshPhysicalMaterial({
+      color: 0x1c1e20,
+      roughness: 0.6,
+      metalness: 0.35,
+      clearcoat: 0.1,
+      clearcoatRoughness: 0.35
+    });
+    const dash = new THREE.Mesh(dashGeom, dashMat);
+    dash.position.set(-0.1, CAM_HEIGHT - 0.8, 0.8);
+    dash.rotation.x = -0.15;
+    interior.add(dash);
+
+    // Soft dashboard glow: subtle orange light behind dash controls
+    const dashLight = new THREE.PointLight(0xff6e33, 0.28, 1.25);
+    dashLight.position.set(-0.15, CAM_HEIGHT - 0.75, 0.68);
+    interior.add(dashLight);
+
+    // Side mirror outside the window - clearly visible, attached to door frame
+    const sideMirrorGroup = new THREE.Group();
+    sideMirrorGroup.position.set(-CAM_OFFSET_FROM_LEFT - 0.3, CAM_HEIGHT, 0.2);
+
+    const mirrorArmGeom = new THREE.CylinderGeometry(0.015, 0.015, 0.3, 6);
+    const mirrorArmMat = new THREE.MeshPhysicalMaterial({
+      color: 0x323232,
+      roughness: 0.4,
+      metalness: 0.85,
+      clearcoat: 0.2,
+      clearcoatRoughness: 0.2
+    });
+    const mirrorArm = new THREE.Mesh(mirrorArmGeom, mirrorArmMat);
+    mirrorArm.position.set(0, -0.15, 0);
+    mirrorArm.rotation.z = 0.15;
+    sideMirrorGroup.add(mirrorArm);
+
+    const mirrorGeom = new THREE.BoxGeometry(0.15, 0.1, 0.18);
+    const mirrorMat = new THREE.MeshPhysicalMaterial({
+      color: 0x080a0c,
+      roughness: 0.2,
+      metalness: 0.7,
+      clearcoat: 0.4,
+      clearcoatRoughness: 0.1,
+      envMapIntensity: 0.5
+    });
+    const mirrorGlass = new THREE.Mesh(mirrorGeom, mirrorMat);
+    mirrorGlass.position.set(0, -0.3, 0);
+    sideMirrorGroup.add(mirrorGlass);
+
+    // Add subtle curved glass reflection simulate by environment map with roughness
+    interior.add(sideMirrorGroup);
+
+    // Ambient volumetric light inside car - subtle dim
+    const ambientLightCar = new THREE.AmbientLight(0x19191e, 0.22);
+    interior.add(ambientLightCar);
+  }
+
+  // Ground plane and road
+  function createStreet() {
+    const roadGeom = new THREE.PlaneGeometry(70, ROAD_LANE_WIDTH * 2);
+    let roadTexture = generateRoadTexture();
+    roadTexture.anisotropy = 4;
+    roadTexture.encoding = THREE.sRGBEncoding;
+    let roadMat = new THREE.MeshPhysicalMaterial({
+      map: roadTexture,
+      roughness: 0.77,
+      metalness: 0.07,
+      clearcoat: 0.0,
+      clearcoatRoughness: 0.1,
+      envMapIntensity: 0.3
+    });
+    let road = new THREE.Mesh(roadGeom, roadMat);
+    road.rotation.x = - Math.PI / 2;
+    road.position.z = 0;
+    scene.add(road);
+
+    // Pavement strips on sides
+    const pavementGeom = new THREE.PlaneGeometry(70, 2.5);
+    let pavementTexture = generatePavementTexture();
+    pavementTexture.anisotropy = 4;
+    pavementTexture.encoding = THREE.sRGBEncoding;
+    let pavementMat = new THREE.MeshPhysicalMaterial({
+      map: pavementTexture,
+      roughness: 0.9,
+      metalness: 0.03,
+      clearcoat: 0.0,
+      clearcoatRoughness: 0.8,
+      envMapIntensity: 0.1
+    });
+    const leftPavement = new THREE.Mesh(pavementGeom, pavementMat);
+    leftPavement.rotation.x = - Math.PI / 2;
+    leftPavement.position.set(0, 0.01, ROAD_LANE_WIDTH + 1.4);
+    scene.add(leftPavement);
+
+    const rightPavement = leftPavement.clone();
+    rightPavement.position.z = -ROAD_LANE_WIDTH - 1.4;
+    scene.add(rightPavement);
+
+    // Road markings - dashed line center - painted and wet worn
+    const markingsGeom = new THREE.PlaneGeometry(70, 0.05 * 2);
+    const markingsMat = new THREE.MeshBasicMaterial({color: 0xffffee, opacity: 0.34, transparent: true});
+    const markings = new THREE.Mesh(markingsGeom, markingsMat);
+    markings.position.set(0, 0.02, 0);
+    markings.rotation.x = - Math.PI / 2;
+    scene.add(markings);
+  }
+
+  // Generate a rough road texture - grayscale rough noise with small normal map baked into texture
+  // Actually this simplified as programmatic texture approx later used in material
+  function generateRoadTexture(){
+    // Can simulate wet asphalt with slight spec map; but no images allowed
+    const size = 256;
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = size;
+    const ctx = canvas.getContext('2d');
+
+    // base dark gray with noise for asphalt grain & grime
+    ctx.fillStyle = '#222225';
+    ctx.fillRect(0, 0, size, size);
+
+    // Draw scattered black and light gray dots small ~3k points
+    for(let i=0;i<3000;i++) {
+      let x = Math.random()*size;
+      let y = Math.random()*size;
+      let scr = Math.random();
+      ctx.fillStyle = `rgba(${50+scr*40},${50+scr*40},${50+scr*40},${0.06+scr*0.1})`;
+      ctx.fillRect(x,y,1,1);
+    }
+    // Add faint lighter water reflections as vertical smears
+    // Use simple vertical linear gradient blurs
+    let gradient = ctx.createLinearGradient(0,0,size,0);
+    gradient.addColorStop(0, 'rgba(150,150,180,0)');
+    gradient.addColorStop(0.5, 'rgba(200,200,240,0.06)');
+    gradient.addColorStop(1, 'rgba(150,150,180,0)');
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0,0,size,size);
+    return new THREE.CanvasTexture(canvas);
+  }
+
+  function generatePavementTexture(){
+    // Cracked, rough gray pavement with subtle patterns
+    const size = 256;
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = size;
+    let ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#484848';
+    ctx.fillRect(0, 0, size, size);
+
+    // Draw cracks - lines, small randomly positioned
+    ctx.strokeStyle = 'rgba(80,80,80,0.18)';
+    ctx.lineWidth = 1.0;
+    for(let c=0;c<20;c++) {
+      ctx.beginPath();
+      let x0 = Math.random()*size;
+      let y0 = Math.random()*size;
+      let len = 20 + Math.random()*40;
+      let angle = Math.random()*Math.PI*2;
+      ctx.moveTo(x0, y0);
+      ctx.lineTo(x0 + Math.cos(angle)*len, y0 + Math.sin(angle)*len);
+      ctx.stroke();
+    }
+    // Light noise overlay
+    for (let i=0; i<2000; i++){
+      let x = Math.random()*size;
+      let y = Math.random()*size;
+      let alpha = 0.03 + Math.random()*0.05;
+      ctx.fillStyle = `rgba(70,70,70,${alpha})`;
+      ctx.fillRect(x,y,1,1);
+    }
+    return new THREE.CanvasTexture(canvas);
+  }
+
+  // Layer shops to the right sidewalk only for camera side window
+  function createShops() {
+    // The shops are positioned linearly along positive X axis, right side at z=ROAD_LANE_WIDTH+1.25
+    // We'll place ~9 shops spaced so camera passes them smoothly in 30s
+    // Store shops info for camera tracking and video shot divisions
+
+    /* Shop types:
+
+    1) Noodle bar
+    2) Prosthetics repair bench
+    3) Laundrette
+    4) Pharmacy
+    5) Record shop
+    6) Cybernetic tattoo parlor
+    7) Vintage electronics boutique
+    8) Flower shop
+    9) Juice bar (stop by this)
+    10) Arcade lounge view from distance (simpler facade)
+
+
+    */
+
+    const baseX = 0;
+    const zShop = ROAD_LANE_WIDTH + 1.24; // window aligned with pavement edge
+
+    // Make a simple alpha group for all shops
+    const shopRoot = new THREE.Group();
+    shopRoot.position.set(baseX, 0, 0);
+    scene.add(shopRoot);
+
+    // Shop data template: name, length meters, and a shop creation function
+    // Their interiors are fully 3D with multiple depths 
+
+    let seed = SEED + 9000;
+
+    // Create actual shops by model functions passing position
+
+    shops = [];
+
+    let curX = 5;
+
+    // Noodle bar
+    shops.push(createShopNoodleBar(curX, zShop));
+    curX += SHOP_SPACING;
+
+    // Prosthetics repair bench
+    shops.push(createShopProsthetics(curX, zShop));
+    curX += SHOP_SPACING;
+
+    // Laundrette
+    shops.push(createShopLaundrette(curX, zShop));
+    curX += SHOP_SPACING;
+
+    // Pharmacy
+    shops.push(createShopPharmacy(curX, zShop));
+    curX += SHOP_SPACING;
+
+    // Record shop
+    shops.push(createShopRecordShop(curX, zShop));
+    curX += SHOP_SPACING;
+
+    // Cybernetic tattoo parlor
+    shops.push(createShopTattooParlor(curX, zShop));
+    curX += SHOP_SPACING;
+
+    // Vintage electronics boutique
+    shops.push(createShopElectronics(curX, zShop));
+    curX += SHOP_SPACING;
+
+    // Flower shop
+    shops.push(createShopFlowerShop(curX, zShop));
+    curX += SHOP_SPACING;
+
+    // Juice bar (picked to stop beside)
+    shops.push(createShopJuiceBar(curX, zShop));
+    curX += SHOP_SPACING;
+
+    // Arcade lounge (simpler facade)
+    shops.push(createShopArcadeLounge(curX, zShop));
+    curX += SHOP_SPACING;
+
+    // Arrange shops in scene group
+    for(const shop of shops) {
+      shop.group.position.set(shop.positionX, 0, shop.positionZ);
+      shopRoot.add(shop.group);
+    }
+  }
+
+  // Shop base helper - creates floor, ceiling, back wall, glass window front with frame
+  function buildShopShell(width, height = 3, depth = 6, frameColor=0x2c2f31, glassOpacity=0.18, glassColor=0xddddee, floorColor=0x1f1f23) {
+    const shop = new THREE.Group();
+
+    // Floor
+    const floorGeom = new THREE.PlaneGeometry(width, depth);
+    const floorMat = new THREE.MeshPhysicalMaterial({
+      color: floorColor,
+      roughness: 0.76,
+      metalness: 0.03,
+    });
+    const floor = new THREE.Mesh(floorGeom, floorMat);
+    floor.rotation.x = -Math.PI/2;
+    floor.position.y = 0;
+    shop.add(floor);
+
+    // Ceiling
+    const ceilingGeom = new THREE.PlaneGeometry(width, depth);
+    const ceilingMat = new THREE.MeshPhysicalMaterial({
+      color: 0x222326,
+      roughness: 0.9,
+      metalness: 0,
+    });
+    const ceiling = new THREE.Mesh(ceilingGeom, ceilingMat);
+    ceiling.rotation.x = Math.PI / 2;
+    ceiling.position.y = height;
+    shop.add(ceiling);
+
+    // Back wall
+    const backGeom = new THREE.PlaneGeometry(width, height);
+    const backMat = new THREE.MeshPhysicalMaterial({
+      color: 0x292b2f,
+      roughness: 0.93,
+      metalness: 0.1,
+    });
+    const backWall = new THREE.Mesh(backGeom, backMat);
+    backWall.position.z = -depth * 0.5;
+    backWall.position.y = height / 2;
+    shop.add(backWall);
+
+    // Front frame (upside window frame + door frame with glass)
+    // Window-glass plane
+    const glassGeom = new THREE.PlaneGeometry(width * 0.98, height * 0.85);
+    const glassMat = new THREE.MeshPhysicalMaterial({
+      color: glassColor,
+      roughness: 0.06,
+      metalness: 0,
+      transparent: true,
+      opacity: glassOpacity,
+      transmission: 0.82, // glass transmission for thin glass look
+      ior: 1.4
+    });
+    const glass = new THREE.Mesh(glassGeom, glassMat);
+    glass.position.z = depth * 0.5;
+    glass.position.y = height * 0.43;
+    shop.add(glass);
+
+    // Window frame - dark metal edges box around glass
+    const frameThickness = 0.07;
+    const frameHeight = height * 0.85;
+    const frameWidth = width * 0.98;
+    const sideFrameGeom = new THREE.BoxGeometry(frameThickness, frameHeight, 0.05);
+    const sideFrameMat = new THREE.MeshPhysicalMaterial({
+      color: frameColor,
+      roughness: 0.83,
+      metalness: 0.81,
+    });
+    // Left frame
+    const leftFrame = new THREE.Mesh(sideFrameGeom, sideFrameMat);
+    leftFrame.position.set(-frameWidth / 2 + frameThickness / 2, frameHeight / 2, depth * 0.5 + 0.01);
+    shop.add(leftFrame);
+
+    // Right frame
+    const rightFrame = leftFrame.clone();
+    rightFrame.position.x = frameWidth / 2 - frameThickness / 2;
+    shop.add(rightFrame);
+
+    // Top frame
+    const topFrameGeom = new THREE.BoxGeometry(frameWidth, frameThickness, 0.05);
+    const topFrame = new THREE.Mesh(topFrameGeom, sideFrameMat);
+    topFrame.position.set(0, frameHeight - frameThickness / 2, depth * 0.5 + 0.01);
+    shop.add(topFrame);
+
+    // Bottom frame (window ledge with wear)
+    const bottomFrame = new THREE.Mesh(topFrameGeom, sideFrameMat);
+    bottomFrame.position.set(0, frameThickness / 2, depth * 0.5 + 0.01);
+    shop.add(bottomFrame);
+
+    // Door (single) on one side with transparent glass and handle
+    // Door width 1.2m, height full height
+    const doorWidth = 1.2;
+    const doorGeom = new THREE.PlaneGeometry(doorWidth * 0.95, height * 0.85);
+    const doorGlassMat = new THREE.MeshPhysicalMaterial({
+      color: 0xccddeeff,
+      roughness: 0.15,
+      transmission: 0.8,
+      transparent: true,
+      opacity: 0.85,
+      ior: 1.4
+    });
+    const doorGlass = new THREE.Mesh(doorGeom, doorGlassMat);
+    doorGlass.position.set(frameWidth * 0.5 - doorWidth * 0.5, height * 0.43, depth * 0.5 + 0.01);
+    shop.add(doorGlass);
+
+    // Door frame edges in same material as window frame
+    const doorSideFrameGeom = new THREE.BoxGeometry(frameThickness, height * 0.85, 0.05);
+    let doorLeftFrame = new THREE.Mesh(doorSideFrameGeom, sideFrameMat);
+    doorLeftFrame.position.set(frameWidth * 0.5 - doorWidth + frameThickness / 2, height * 0.43, depth * 0.5 + 0.02);
+    shop.add(doorLeftFrame);
+    let doorRightFrame = doorLeftFrame.clone();
+    doorRightFrame.position.x = frameWidth * 0.5 - frameThickness / 2;
+    shop.add(doorRightFrame);
+
+    // Door handle - metallic small bar
+    const handleGeom = new THREE.BoxGeometry(0.17, 0.023, 0.027);
+    const handleMat = new THREE.MeshPhysicalMaterial({
+      color: 0xb3b3b3,
+      roughness: 0.3,
+      metalness: 1.0,
+      clearcoat: 0.3,
+      clearcoatRoughness: 0.15
+    });
+    const handle = new THREE.Mesh(handleGeom, handleMat);
+    handle.position.set(frameWidth * 0.5 - doorWidth * 0.55, height * 0.45, depth * 0.52);
+    shop.add(handle);
+
+    return {group: shop, width, height, depth};
+  }
+
+  // Person helper geometry & animation
+  // A simple parametric humanoid shape with subtle motions encoded by time and seed
+  function createPerson(seedVal, baseY=0, scale=1.0, clothesWarmth=0.4) {
+    // Basic humanoid simplified mesh with 5 parts
+    // Materials with clothing color and warmth
+    const group = new THREE.Group();
+
+    const rnd = new SeededRandom(seedVal);
+
+    // Skin material
+    const skinMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(0.85, 0.65, 0.5),
+      roughness: 0.7,
+      metalness: 0.0
+    });
+    const clothMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color().setHSL(rnd.next(), 0.5 + clothesWarmth*0.5, 0.4 + clothesWarmth*0.3),
+      roughness: 0.75,
+      metalness: 0.05,
+      emissiveIntensity: 0.02
+    });
+
+    // Torso
+    const torsoGeom = new THREE.BoxGeometry(0.33*scale, 0.6*scale, 0.22*scale);
+    const torso = new THREE.Mesh(torsoGeom, clothMat);
+    torso.position.y = 1.0 * scale + baseY;
+    group.add(torso);
+
+    // Head
+    const headGeom = new THREE.SphereGeometry(0.12*scale, 12, 10);
+    const head = new THREE.Mesh(headGeom, skinMat);
+    head.position.set(0, 1.38*scale + baseY, 0);
+    group.add(head);
+
+    // Legs (as one box)
+    const legsGeom = new THREE.BoxGeometry(0.26*scale, 0.6*scale, 0.25*scale);
+    const legs = new THREE.Mesh(legsGeom, clothMat);
+    legs.position.set(0, 0.4*scale + baseY, 0);
+    group.add(legs);
+
+    // Arms (two boxes)
+    const armGeom = new THREE.BoxGeometry(0.12*scale, 0.45*scale, 0.13*scale);
+    const leftArm = new THREE.Mesh(armGeom, clothMat);
+    leftArm.position.set(-0.22*scale, 1.0*scale + baseY, 0);
+    leftArm.rotation.z = 0.05;
+    group.add(leftArm);
+
+    const rightArm = leftArm.clone();
+    rightArm.position.x = 0.22*scale;
+    rightArm.rotation.z = -0.05;
+    group.add(rightArm);
+
+    // Animate tiny natural movements - sway torso and arms, head nods.
+    // We pass time and seeded oscillations in personUpdate()
+
+    group.userData = { rnd, baseY, scale };
+
+    return group;
+  }
+
+  // Animate person subtle movement according to time; sway and breathing
+  function personUpdate(personGroup, time) {
+    const {rnd, scale, baseY} = personGroup.userData;
+    // Use sine oscillations with seed offsets
+    const sway = Math.sin(time*1.5 + rnd.seed) * 0.04 * scale;
+    const breath = Math.sin(time*3 + rnd.seed*7) * 0.02*scale;
+
+    // Torso blue sway
+    if(personGroup.children.length > 0) {
+      personGroup.children[0].rotation.y = sway; // torso
+      personGroup.children[3].rotation.x = sway*0.8; // left arm
+      personGroup.children[4].rotation.x = -sway*0.8; // right arm
+      // Head nodding slightly
+      personGroup.children[1].rotation.x = breath * 0.8;
+    }
+  }
+
+  // Each shop creates a group, interior items, lights & people in real 3D
+
+  // 1) Noodle bar
+  function createShopNoodleBar(x, z){
+    const group = new THREE.Group();
+    const w = SHOP_WINDOW_WIDTH;
+    const h = 3;
+    const d = 6;
+    // Base shell
+    const shell = buildShopShell(w, h, d, 0x3a3e44, 0.12, 0xc0c0cc);
+    group.add(shell.group);
+
+    // Interior warm lighting - warm bulbs over noodle counter
+    const light1 = new THREE.PointLight(0xffa94b, 0.76, 8);
+    light1.position.set(0, 2.5, -d*0.25);
+    group.add(light1);
+
+    // Long noodle counter
+    const counterGeom = new THREE.BoxGeometry(w*0.82, 0.65, 0.9);
+    const counterMat = new THREE.MeshPhysicalMaterial({
+      color: 0x342a21,
+      roughness: 0.7,
+      metalness: 0.05,
+    });
+    const counter = new THREE.Mesh(counterGeom, counterMat);
+    counter.position.set(0, 0.33, d*0.1);
+    group.add(counter);
+
+    // Bowls of noodles on counter (plates cylinder)
+    const bowlMat = new THREE.MeshPhysicalMaterial({
+      color: 0xf8ece0,
+      roughness: 0.25,
+      metalness: 0.0,
+      clearcoat: 0.6,
+      clearcoatRoughness: 0.3
+    });
+    for(let i= -1; i<=1; i++) {
+      const bowlGeom = new THREE.CylinderGeometry(0.15, 0.07, 0.1, 20, 1, true);
+      const bowl = new THREE.Mesh(bowlGeom, bowlMat);
+      bowl.rotation.x = Math.PI/2;
+      bowl.position.set(i*0.35, 0.6, d*0.1 + 0.1);
+      group.add(bowl);
+
+      // Soup inside bowl - a flat plane with slight yellow color
+      const soupGeo = new THREE.CircleGeometry(0.12, 24);
+      const soupMat = new THREE.MeshBasicMaterial({
+        color: 0xffcc6a,
+        transparent: true,
+        opacity: 0.6
+      });
+      const soup = new THREE.Mesh(soupGeo, soupMat);
+      soup.position.set(i*0.35, 0.605, d*0.1 + 0.1);
+      soup.rotation.x = -Math.PI/2;
+      group.add(soup);
+    }
+
+    // Shelves on back wall with chopped ingredients
+    const shelfGroup = new THREE.Group();
+    const shelfHeightBase = 1.1;
+    const shelfSpacing = 0.4;
+
+    for(let row = 0; row < 3; row++) {
+      const shelf = new THREE.Mesh(
+        new THREE.BoxGeometry(w*0.9, 0.07, 0.23),
+        new THREE.MeshPhysicalMaterial({color: 0x4c3e2e, roughness: 0.75})
+      );
+      shelf.position.set(0, shelfHeightBase + row * shelfSpacing, -d*0.48);
+      shelfGroup.add(shelf);
+
+      // Bowls and jars on shelf
+      for(let i=-2; i<=2; i++){
+        let container;
+        if(rndGlobal.next() < 0.6){
+          container = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.08, 0.07, 0.12, 12),
+            new THREE.MeshPhysicalMaterial({
+              color: 0xf3f0df,
+              roughness: 0.53,
+              metalness: 0.0,
+              clearcoat: 0.67,
+              clearcoatRoughness: 0.12
+            }));
+          container.position.set(i*0.27, shelf.position.y+0.06, -d*0.48 - 0.04);
+        } else {
+          container = new THREE.Mesh(
+            new THREE.BoxGeometry(0.1, 0.14, 0.1),
+            new THREE.MeshPhysicalMaterial({
+              color: 0xdab88c,
+              roughness: 0.72,
+              metalness: 0.0,
+              clearcoat: 0.37
+            }));
+          container.position.set(i*0.27, shelf.position.y+0.07, -d*0.48 - 0.04);
+        }
+        shelfGroup.add(container);
+      }
+    }
+    group.add(shelfGroup);
+
+    // Person ladling soup behind counter: torso + head positioned and animated
+    let person = createPerson(SEED+1, 0, 1.1, 0.62);
+    person.position.set(0, 0, d*0.02);
+    person.rotation.y = Math.PI + 0.15;
+    group.add(person);
+
+    // Ladle handle
+    const ladleGeom = new THREE.CylinderGeometry(0.01, 0.01, 0.25);
+    const ladleMat = new THREE.MeshStandardMaterial({color: 0x3e2f16, roughness: 0.7, metalness: 0.8});
+    const ladle = new THREE.Mesh(ladleGeom, ladleMat);
+    ladle.geometry.applyMatrix4( new THREE.Matrix4().makeTranslation(0,0.125,0));
+    ladle.position.set(0.16, 1.1, d*0.02 + 0.1);
+    ladle.rotation.z = -0.75;
+    group.add(ladle);
+
+    // Light spill from inside onto pavement
+    let windowLight = new THREE.RectAreaLight(0xffc692, 1.3, w * 0.95, h * 0.6);
+    windowLight.position.set(0, h*0.9, d*0.5 + 0.02);
+    windowLight.lookAt(0, h*0.9, d*0.4);
+    group.add(windowLight);
+
+    // Store for control
+    return {group, positionX: x, positionZ: z, width: w, height: h, depth: d, name: 'Noodle Bar', person};
+  }
+
+  // 2) Prosthetics repair bench
+  function createShopProsthetics(x, z){
+    const group = new THREE.Group();
+    const w = SHOP_WINDOW_WIDTH;
+    const h = 3;
+    const d = 6;
+
+    const shell = buildShopShell(w, h, d, 0x353844, 0.14, 0x1a1a1c);
+    group.add(shell.group);
+
+    // Interior lighting: cold fluorescents
+    const flLight = new THREE.RectAreaLight(0xc0d9ff, 1.2, w * 0.8, 0.22);
+    flLight.position.set(0, h * 0.95, -d*0.25);
+    flLight.lookAt(0, h*0.95, -d*0.3);
+    group.add(flLight);
+
+    // Repair bench - table and tools scattered
+    const benchGeom = new THREE.BoxGeometry(w * 0.84, 0.67, 1.2);
+    const benchMat = new THREE.MeshPhysicalMaterial({
+      color: 0x242729,
+      roughness: 0.81,
+      metalness: 0.62,
+      clearcoat: 0.35,
+      clearcoatRoughness: 0.52
+    });
+    const bench = new THREE.Mesh(benchGeom, benchMat);
+    bench.position.set(0, 0.33, -d * 0.1);
+    group.add(bench);
+
+    // On bench: prosthetic arms, tools
+    function makeProstheticArm() {
+      const armGroup = new THREE.Group();
+
+      const armMat = new THREE.MeshPhysicalMaterial({
+        color: 0xb6bcc2,
+        roughness: 0.2,
+        metalness: 1,
+        clearcoat: 0.6,
+        clearcoatRoughness: 0.2
+      });
+
+      const segments = 3;
+      let baseZ = 0;
+      for(let i=0; i<segments; i++){
+        let geom = new THREE.CylinderGeometry(0.07 - i * 0.015, 0.08 - i * 0.02, 0.4, 12);
+        let cylinder = new THREE.Mesh(geom, armMat);
+        cylinder.position.set(0, 0.2 + i*0.35, baseZ);
+        cylinder.rotation.x = 0.05 * i;
+        armGroup.add(cylinder);
+      }
+
+      // Hand with split fingers (simple proxy)
+      const handGeom = new THREE.BoxGeometry(0.12, 0.08, 0.16);
+      const hand = new THREE.Mesh(handGeom, armMat);
+      hand.position.set(0, 0.55 + 0.7, baseZ);
+      armGroup.add(hand);
+
+      return armGroup;
+    }
+
+    const arm1 = makeProstheticArm();
+    arm1.position.set(-0.4, 0.65, -d*0.02);
+    group.add(arm1);
+
+    const arm2 = makeProstheticArm();
+    arm2.position.set(0.2, 0.62, -d*0.12);
+    arm2.rotation.z = 0.3;
+    group.add(arm2);
+
+    // Person leaning on bench fixing hand
+    const person = createPerson(SEED + 1000, 0, 1.0, 0.52);
+    person.position.set(0.0, 0, -d*0.02);
+    person.rotation.y = Math.PI * 0.55;
+    group.add(person);
+
+    // Light spilling out letting precipitation near bench glow
+    const windowLight = new THREE.RectAreaLight(0x84b7ff, 1.1, w * 0.92, h * 0.6);
+    windowLight.position.set(0, h*0.9, d*0.5 + 0.02);
+    windowLight.lookAt(0, h*0.9, d*0.4);
+    group.add(windowLight);
+
+    return {group, positionX: x, positionZ: z, width: w, height: h, depth: d, name: 'Prosthetics Repair', person};
+  }
+
+  // 3) Laundrette - machines working, person waiting
+  function createShopLaundrette(x, z) {
+    const group = new THREE.Group();
+    const w = SHOP_WINDOW_WIDTH;
+    const h = 3;
+    const d = 6;
+
+    const shell = buildShopShell(w, h, d, 0x1f2431, 0.1, 0x1c1e26);
+    group.add(shell.group);
+
+    // Fluorescent long tube lighting with blue hues
+    const fluoroLight = new THREE.RectAreaLight(0xa0b8ff, 1.15, w * 0.88, 0.22);
+    fluoroLight.position.set(0, h * 0.95, -d*0.18);
+    fluoroLight.lookAt(0, h * 0.95, -d*0.25);
+    group.add(fluoroLight);
+
+    // Row of washing machines left to right
+    const machineGeom = new THREE.CylinderGeometry(0.5, 0.5, 0.75, 36);
+    const doorGlassMat = new THREE.MeshPhysicalMaterial({
+      color: 0x7997aa,
+      roughness: 0.19,
+      transmission: 0.8,
+      metalness: 0.2,
+      transparent: true,
+      opacity: 0.91,
+      ior: 1.35
+    });
+    const machineMetalMat = new THREE.MeshPhysicalMaterial({
+      color: 0x3f4450,
+      roughness: 0.6,
+      metalness: 0.8,
+      clearcoat: 0.3
+    });
+
+    let offsetXcenter = -1.1;
+    for(let i=0; i < 3; i++) {
+      const machineBody = new THREE.Mesh(new THREE.CylinderGeometry(0.53, 0.53, 0.8, 36), machineMetalMat);
+      machineBody.position.set(offsetXcenter + i*1.4, 0.38, -d*0.3);
+      group.add(machineBody);
+
+      const door = new THREE.Mesh(machineGeom, doorGlassMat);
+      door.position.set(offsetXcenter + i*1.4, 0.38, -d*0.12);
+      group.add(door);
+
+      // Subtle rotating inside drums with slightly moving reflections
+      // Simplified as rotation inside mesh. Not fully modelled for performance.
+    }
+
+    // Person waiting holding phone
+    let person = createPerson(SEED + 2000, 0, 1.0, 0.6);
+    person.position.set(1.4, 0, -d*0.2);
+    person.rotation.y = Math.PI * 1.08;
+    group.add(person);
+
+    // Small seating stool
+    const stoolGeom = new THREE.BoxGeometry(0.3,0.45,0.3);
+    const stoolMat = new THREE.MeshPhysicalMaterial({color: 0x554432, roughness: 0.9});
+    const stool = new THREE.Mesh(stoolGeom, stoolMat);
+    stool.position.set(1.3, 0.225, -d*0.2);
+    group.add(stool);
+
+    // Window light warm blended with fluorescent cold light
+    const warmLight = new THREE.RectAreaLight(0xffb067, 0.5, w * 0.9, h * 0.6);
+    warmLight.position.set(0, h*0.9, d*0.5 + 0.02);
+    warmLight.lookAt(0, h*0.9, d*0.4);
+    group.add(warmLight);
+    group.add(fluoroLight);
+
+    return {group, positionX: x, positionZ: z, width: w, height: h, depth: d, name:'Laundrette', person};
+  }
+
+  // 4) Pharmacy
+  function createShopPharmacy(x, z){
+    const group = new THREE.Group();
+    const w = SHOP_WINDOW_WIDTH;
+    const h = 3;
+    const d = 6;
+
+    const shell = buildShopShell(w, h, d, 0x424445, 0.07, 0x262a2d);
+    group.add(shell.group);
+
+    // Greenish pharmacy neon sign on side wall (not at window front)
+    const neonGeom = new THREE.BoxGeometry(0.8, 0.35, 0.12);
+    const neonMat = new THREE.MeshBasicMaterial({color: 0x1cd663});
+    const neon = new THREE.Mesh(neonGeom, neonMat);
+    neon.position.set(w*0.5 + 0.2, h*0.6, -d*0.4);
+    group.add(neon);
+
+    // Interior cold white fluorescents with LED info panels
+    const ledPanel = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.6, 0.9),
+      new THREE.MeshBasicMaterial({color: 0xa8dfbd})
+    );
+    ledPanel.position.set(0, 1.6, -d*0.48);
+    group.add(ledPanel);
+
+    // Pharmacy shelves wireframe - transparent containers
+    const shelfBaseY = 1;
+    for(let i=0; i <4; i++) {
+      const shelf = new THREE.Mesh(
+        new THREE.BoxGeometry(w*0.68, 0.08, 0.2),
+        new THREE.MeshPhysicalMaterial({color: 0xd3f9d8, roughness: 0.74, metalness: 0.01, transparent:true, opacity: 0.26})
+      );
+      shelf.position.set(0, shelfBaseY + i*0.4, -d*0.44);
+      group.add(shelf);
+
+      // On shelves small pharmacy bottles and boxes
+      for(let j = -2; j <=2; j++) {
+        let containerGeom = j%2 === 0 ? new THREE.BoxGeometry(0.12, 0.14, 0.07) : new THREE.CylinderGeometry(0.05, 0.05, 0.12, 9);
+        let containerMat = new THREE.MeshPhysicalMaterial({
+          color: 0xa6ffaf,
+          roughness: 0.58,
+          metalness: 0.07,
+          transparent: true,
+          opacity: 0.7
+        });
+        let container = new THREE.Mesh(containerGeom, containerMat);
+        container.position.set(j*0.3, shelf.position.y + 0.07, shelf.position.z + 0.03);
+        group.add(container);
+      }
+    }
+
+    // Person behind counter arranging bottles
+    let person = createPerson(SEED + 3000, 0, 1.05, 0.2);
+    person.position.set(0.3, 0, -d*0.1);
+    person.rotation.y = Math.PI * 1.0;
+    group.add(person);
+
+    // Counter
+    const counterGeom = new THREE.BoxGeometry(w * 0.84, 0.65, 0.7);
+    const counterMat = new THREE.MeshPhysicalMaterial({
+      color: 0x354332,
+      roughness: 0.8,
+      metalness: 0.07,
+      clearcoat: 0.1
+    });
+    const counter = new THREE.Mesh(counterGeom, counterMat);
+    counter.position.set(-0.14, 0.33, -d*0.08);
+    group.add(counter);
+
+    // Upper main bright fluorescent lights
+    const mainFluoro = new THREE.PointLight(0xc0dac5, 0.88, 7);
+    mainFluoro.position.set(0, h*0.9, -d*0.15);
+    group.add(mainFluoro);
+
+    // Window light - cold tint
+    const winLight = new THREE.RectAreaLight(0x9cdfb4, 1.15, w * 0.9, h * 0.6);
+    winLight.position.set(0, h * 0.9, d*0.5 + 0.04);
+    winLight.lookAt(0, h * 0.9, d*0.4);
+    group.add(winLight);
+
+    return {group, positionX: x, positionZ: z, width: w, height: h, depth: d, name:'Pharmacy', person};
+  }
+
+  // 5) Record Shop - walls filled with vinyl boxes and posters
+  function createShopRecordShop(x, z){
+    const group = new THREE.Group();
+    const w = SHOP_WINDOW_WIDTH;
+    const h = 3.1;
+    const d = 6;
+
+    const shell = buildShopShell(w, h, d, 0x321b19, 0.18, 0x180c0a);
+    group.add(shell.group);
+
+    // Dim warm tungsten bulbs
+    const bulbs = [];
+    for(let i=-1; i<2; i++){
+      const bulb = new THREE.PointLight(0xff6134, 0.42, 8);
+      bulb.position.set(i * 1.6, 2.4, -d*0.4);
+      group.add(bulb);
+      bulbs.push(bulb);
+    }
+
+    // Wide shelves with vinyl boxes, some tilted, deep
+    let shelfY = 0.9;
+    for(let shelf = 0; shelf <3; shelf++){
+      const shelfGroup = new THREE.Group();
+      shelfGroup.position.set(0, shelfY + shelf*0.5, -d*0.46);
+      group.add(shelfGroup);
+
+      // Shelf board
+      const board = new THREE.Mesh(new THREE.BoxGeometry(w*0.93, 0.07, 0.3), 
+        new THREE.MeshPhysicalMaterial({color: 0x401e1a, roughness:0.8}));
+      shelfGroup.add(board);
+
+      // Vinyl boxes - boxes leaning forwards at random angles
+      for(let i = -3; i <= 3; i++){
+        const boxGeom = new THREE.BoxGeometry(0.16, 0.19, 0.14);
+        const boxMat = new THREE.MeshPhysicalMaterial({
+          color: new THREE.Color().setHSL(0.04 * i + 0.1, 0.7, 0.25),
+          roughness: 0.8,
+          metalness: 0.03
+        });
+        const box = new THREE.Mesh(boxGeom, boxMat);
+        box.position.set(i*0.23, 0.12, 0.02);
+        box.rotation.y = Math.sin(i * 2 + shelf * 3) * 0.14;
+        shelfGroup.add(box);
+      }
+    }
+
+    // Posters on back wall - planar meshes with simulated paper texture
+    const poster1 = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.16, 1.8),
+      new THREE.MeshBasicMaterial({color: 0xd17852})
+    );
+    poster1.position.set(-w*0.44, 2.0, -d*0.49);
+    group.add(poster1);
+    const poster2 = poster1.clone();
+    poster2.position.set(w*0.43, 2.0, -d*0.49);
+    poster2.material = poster1.material.clone();
+    poster2.material.color.set(0x5aa17c);
+    group.add(poster2);
+
+    // Person kneeling looking through box
+    let person = createPerson(SEED + 4000, 0, 0.97, 0.38);
+    person.position.set(0.8, 0, -d*0.3);
+    person.rotation.y = Math.PI * 0.35;
+    group.add(person);
+
+    // Window warm lighting effect ambient + bulbs
+    const windowLight = new THREE.RectAreaLight(0xff9d6f, 0.85, w*0.95, h*0.7);
+    windowLight.position.set(0, h*0.9, d*0.5 + 0.03);
+    windowLight.lookAt(0, h*0.9, d*0.4);
+    group.add(windowLight);
+
+    return {group, positionX: x, positionZ: z, width: w, height: h, depth: d, name:'Record Shop', person};
+  }
+
+  // 6) Cybernetic tattoo parlor
+  function createShopTattooParlor(x, z){
+    const group = new THREE.Group();
+
+    const w = SHOP_WINDOW_WIDTH;
+    const h = 3.15;
+    const d = 6;
+
+    const shell = buildShopShell(w, h, d, 0x23242e, 0.11, 0x0f0f12);
+    group.add(shell.group);
+
+    // Neon green tattoo signage in window
+    const neonText = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.25, 1.2),
+      new THREE.MeshBasicMaterial({color: 0x2fffaf, transparent: true, opacity: 0.95})
+    );
+    neonText.position.set(0, h*0.78, d*0.5 + 0.012);
+    group.add(neonText);
+
+    // Tattoo chair and table centered
+    const chairBase = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.16, 0.3), 
+      new THREE.MeshPhysicalMaterial({color: 0x181a23, roughness: 0.95, metalness: 0.7, clearcoat: 0.35}));
+    chairBase.position.set(-0.12, 0.15, -d*0.10);
+    group.add(chairBase);
+    const chairBack = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.7, 0.13), 
+      new THREE.MeshPhysicalMaterial({color: 0x2c323d, roughness: 0.9, metalness: 0.45, clearcoat: 0.28}));
+    chairBack.position.set(-0.12, 0.63, -d*0.2);
+    group.add(chairBack);
+
+    const tray = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.02, 0.6), 
+      new THREE.MeshPhysicalMaterial({color: 0x34414e, roughness: 0.82, metalness: 0.7}));
+    tray.position.set(0.7, 0.45, -d*0.05);
+    tray.rotation.y = 0.12;
+    group.add(tray);
+
+    // Electronics box (tattoo machine)
+    const tatMachine = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.12, 0.12), 
+      new THREE.MeshStandardMaterial({color: 0x198c78, roughness: 0.15, metalness: 0.85}));
+    tatMachine.position.set(0.68, 0.52, -d*0.05);
+    group.add(tatMachine);
+
+    // Person sitting on chair receiving tattoo (partial body)
+    const person = createPerson(SEED + 5000, 0, 1.05, 0.43);
+    person.position.set(-0.12, 0, -d*0.10);
+    person.rotation.y = Math.PI + 0.15;
+    group.add(person);
+
+    // Ceiling warm strip light over chair
+    const stripLight = new THREE.RectAreaLight(0xff6c41, 0.92, 1.1, 0.27);
+    stripLight.position.set(-0.12, h - 0.20, -d*0.15);
+    stripLight.lookAt(-0.12, h - 0.50, -d*0.15);
+    group.add(stripLight);
+
+    // Window ambient light (green neon)
+    const winLight = new THREE.RectAreaLight(0x2bffbf, 1.0, w * 0.9, h * 0.6);
+    winLight.position.set(0, h * 0.9, d * 0.5 + 0.02);
+    winLight.lookAt(0, h * 0.9, d * 0.4);
+    group.add(winLight);
+
+    return {group, positionX:x, positionZ:z, width:w, height:h, depth:d, name: 'Tattoo Parlor', person};
+  }
+
+  // 7) Vintage electronics boutique
+  function createShopElectronics(x,z){
+    const group = new THREE.Group();
+
+    const w = SHOP_WINDOW_WIDTH * 1.03;
+    const h = 3.1;
+    const d = 6;
+
+    const shell = buildShopShell(w, h, d, 0x222730, 0.1, 0x070813);
+    group.add(shell.group);
+
+    // Dim blue neon light strip across top
+    const neonLine = new THREE.Mesh(
+      new THREE.BoxGeometry(w * 0.95, 0.12, 0.05),
+      new THREE.MeshBasicMaterial({color: 0x4bb4fe})
+    );
+    neonLine.position.set(0, h - 0.1, d*0.5 + 0.03);
+    group.add(neonLine);
+
+    // Shelves with old radios, cassette decks, keyboards
+    let shelfY = 1.1;
+    for(let s=0; s < 3; s++){
+      const shelf = new THREE.Mesh(
+        new THREE.BoxGeometry(w*0.85, 0.08, 0.3),
+        new THREE.MeshPhysicalMaterial({color: 0x121319, roughness: 0.9, metalness: 0.05})
+      );
+      shelf.position.set(0, shelfY + s * 0.45, -d*0.48);
+      group.add(shelf);
+
+      // Items sitting on shelves
+      for(let i=-2; i <=2; i++){
+        let item;
+        if(i % 3 === 0){
+          // Old keyboard
+          item = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.07, 0.2), new THREE.MeshPhysicalMaterial({color: 0x3d4b5d, roughness: 0.66}));
+          item.position.set(i*0.26, shelf.position.y + 0.06, shelf.position.z + 0.07);
+        } else if (i % 3 === 1){
+          // Cassette deck
+          item = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.07, 0.15), new THREE.MeshPhysicalMaterial({color: 0x2b2e39, roughness: 0.85}));
+          item.position.set(i*0.26, shelf.position.y + 0.06, shelf.position.z + 0.05);
+        } else {
+          // Vintage radio
+          item = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.2, 0.13), new THREE.MeshPhysicalMaterial({color: 0x5e5845, roughness: 0.9}));
+          item.position.set(i*0.26, shelf.position.y + 0.1, shelf.position.z + 0.08);
+        }
+        group.add(item);
+      }
+    }
+
+    // Person (young) inspecting items with glasses
+    let person = createPerson(SEED + 6018, 0, 1.0, 0.37);
+    person.position.set(1.15, 0, -d*0.3);
+    person.rotation.y = Math.PI * 1.1;
+    group.add(person);
+
+    // Window cool blue diffuse light
+    const winLight = new THREE.RectAreaLight(0x62a7ff, 1.1, w * 0.9, h * 0.6);
+    winLight.position.set(0, h * 0.9, d * 0.5 + 0.02);
+    winLight.lookAt(0, h * 0.9, d * 0.4);
+    group.add(winLight);
+
+    return {group, positionX:x, positionZ:z, width:w, height:h, depth:d, name:'Electronics Boutique', person};
+  }
+
+  // 8) Flower shop
+  function createShopFlowerShop(x,z){
+    const group = new THREE.Group();
+
+    const w = SHOP_WINDOW_WIDTH * 1.15;
+    const h = 3.1;
+    const d = 6;
+
+    const shell = buildShopShell(w, h, d, 0x323230, 0.15, 0x1a1613);
+    group.add(shell.group);
+
+    // Warm yellowish incandescent lamps hanging
+    const lamp1 = new THREE.PointLight(0xffc568, 0.92, 8);
+    lamp1.position.set(-1.2, 2.6, -d*0.25);
+    group.add(lamp1);
+    const lamp2 = new THREE.PointLight(0xffc568, 0.92, 8);
+    lamp2.position.set(1.1, 2.4, -d*0.23);
+    group.add(lamp2);
+
+    // Pots and flowers along window and inside
+    let flowersGroup = new THREE.Group();
+    flowersGroup.position.set(0, 0, -d*0.4);
+    // pots in different sizes
+    const potMat = new THREE.MeshPhysicalMaterial({color: 0x713a1d, roughness: 0.67});
+    for(let i=0; i<6; i++) {
+      let potGeom = new THREE.CylinderGeometry(0.18 + 0.02 * (i % 2), 0.22, 0.3, 16);
+      let pot = new THREE.Mesh(potGeom, potMat);
+      pot.position.set(-1.2 + i*0.5, 0.17, 0);
+      flowersGroup.add(pot);
+
+      // Fake flowers - thin cones + spherical tops
+      let stemGeom = new THREE.CylinderGeometry(0.01, 0.01, 0.35, 5);
+      let stemMat = new THREE.MeshBasicMaterial({color: 0x16721f});
+      let stem = new THREE.Mesh(stemGeom, stemMat);
+      stem.position.set(-1.2 + i*0.5, 0.38, -0.02);
+      flowersGroup.add(stem);
+
+      let flowerGeom = new THREE.SphereGeometry(0.07, 8, 6);
+      // Color cycling pink-red-orange
+      let fColors = [0xe81c50, 0xee683a, 0xf2888a];
+      let flowerMat = new THREE.MeshStandardMaterial({color: fColors[i % fColors.length], roughness: 0.42, metalness: 0.02});
+      let flower = new THREE.Mesh(flowerGeom, flowerMat);
+      flower.position.set(-1.2 + i*0.5, 0.54, -0.04);
+      flowersGroup.add(flower);
+    }
+    group.add(flowersGroup);
+
+    // Person inside prunes a plant
+    let person = createPerson(SEED + 7500, 0, 1.05, 0.59);
+    person.position.set(0.8, 0, -d*0.3);
+    person.rotation.y = Math.PI * 1.02;
+    group.add(person);
+
+    // Counter near door with cash register
+    const counterGeom = new THREE.BoxGeometry(w * 0.75, 0.7, 0.75);
+    const counterMat = new THREE.MeshPhysicalMaterial({
+      color: 0x63381f,
+      roughness: 0.85,
+      metalness: 0.13,
+      clearcoat: 0.07
+    });
+    const counter = new THREE.Mesh(counterGeom, counterMat);
+    counter.position.set(-0.15, 0.35, -d*0.17);
+    group.add(counter);
+
+    // Window warm flicker light (incandescent)
+    const winLight = new THREE.RectAreaLight(0xffb765, 1.1, w * 0.9, h * 0.6);
+    winLight.position.set(0, h * 0.9, d * 0.5 + 0.03);
+    winLight.lookAt(0, h * 0.9, d * 0.4);
+    group.add(winLight);
+
+    return {group, positionX: x, positionZ: z, width: w, height: h, depth: d, name:'Flower Shop', person};
+  }
+
+  // 9) Juice bar - stop point shop
+  function createShopJuiceBar(x, z){
+    const group = new THREE.Group();
+
+    const w = SHOP_WINDOW_WIDTH * 1.2;
+    const h = 3.1;
+    const d = 6.5;
+
+    const shell = buildShopShell(w, h, d, 0x352d21, 0.18, 0x1a1612);
+    group.add(shell.group);
+
+    // Warm yellowish incandescent bulbs & brewing appliances emitting steam
+    const lamp1 = new THREE.PointLight(0xffc16a, 1.25, 10);
+    lamp1.position.set(0, 2.7, -d*0.4);
+    group.add(lamp1);
+
+    // Juicer machines & dispensers (cylinders and boxes)
+    let juicerBaseMat = new THREE.MeshPhysicalMaterial({color: 0x562a10, roughness: 0.8, metalness: 0.17, clearcoat: 0.15});
+    let juicerGlassMat = new THREE.MeshPhysicalMaterial({color: 0xf1dcc5, roughness: 0.15, metalness: 0.1, clearcoat: 0.4, transmission: 0.8, transparent: true});
+    let juicer1 = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.5, 1.1, 20), juicerBaseMat);
+    juicer1.position.set(-0.9, 0.55, -d*0.3);
+    group.add(juicer1);
+
+    let juicer2 = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.85, 0.54), juicerGlassMat);
+    juicer2.position.set(-0.6, 0.48, -d*0.2);
+    group.add(juicer2);
+
+    // Steam rising from dispenser - simple animated transparent smoke planes
+    let steamMaterial = new THREE.MeshBasicMaterial({color: 0xfaf8f6, transparent: true, opacity: 0.24, blending: THREE.NormalBlending, depthWrite: false});
+    for(let i=0; i<3; i++) {
+      let steamPlane = new THREE.Mesh(new THREE.PlaneGeometry(0.25, 0.55), steamMaterial.clone());
+      steamPlane.position.set(-0.82 + 0.11 * i, 1.2 + 0.1 * i, -d*0.28);
+      steamPlane.rotation.y = -0.25;
+      group.add(steamPlane);
+    }
+
+    // Bar counter long rectangle
+    let counterMat = new THREE.MeshPhysicalMaterial({
+      color: 0xa84332,
+      roughness: 0.85,
+      metalness: 0.05
+    });
+    let counterGeom = new THREE.BoxGeometry(w * 0.82, 0.68, 1.0);
+    let counter = new THREE.Mesh(counterGeom, counterMat);
+    counter.position.set(0, 0.34, -d*0.1);
+    group.add(counter);
+
+    // Table clutter: glasses, paper menus, small fruits
+    let glassMat = new THREE.MeshPhysicalMaterial({color: 0xf7f9f8, roughness: 0.12, metalness: 0.05, transmission: 0.9, transparent: true});
+    for(let i=-1; i<=1; i++){
+      let glassGeom = new THREE.CylinderGeometry(0.07, 0.07, 0.22, 18, 1, true);
+      let glass = new THREE.Mesh(glassGeom, glassMat);
+      glass.position.set(i*0.45, 0.45, -d*0.14);
+      group.add(glass);
+    }
+
+    // Person behind bar pouring juice - subtle arm movement
+    let person = createPerson(SEED + 9001, 0, 1.0, 0.7);
+    person.position.set(-0.8, 0, -d*0.12);
+    person.rotation.y = Math.PI + 0.11;
+    group.add(person);
+
+    // Price list in window (handwritten style)
+    const priceList = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.2, 0.9),
+      new THREE.MeshBasicMaterial({color: 0xffe0b7, transparent: true, opacity: 0.46})
+    );
+    priceList.position.set(w*0.35, 1.9, d*0.5 + 0.02);
+    group.add(priceList);
+
+    // Window warm lighting flood
+    const windowLight = new THREE.RectAreaLight(0xffa86b, 1.2, w * 0.95, h * 0.6);
+    windowLight.position.set(0, h * 0.9, d * 0.5 + 0.04);
+    windowLight.lookAt(0, h * 0.9, d * 0.4);
+    group.add(windowLight);
+
+    return {group, positionX:x, positionZ:z, width:w, height:h, depth:d, name:'Juice Bar', person};
+  }
+
+  // 10) Arcade lounge facade (simpler, seen at distance)
+  function createShopArcadeLounge(x, z){
+    const group = new THREE.Group();
+
+    const w = SHOP_WINDOW_WIDTH * 1.2;
+    const h = 3.0;
+    const d = 4.8;
+
+    // Shell with slightly thicker frame and opaque window with glowing screens inside
+    const shell = buildShopShell(w, h, d, 0x202020, 0.3, 0x151515);
+    group.add(shell.group);
+
+    // Row of arcade cabinets - rectangles with glowing screens
+    const screenMat = new THREE.MeshBasicMaterial({color: 0x82d6ff});
+    for(let i = -1; i<2; i++){
+      const cabinet = new THREE.Mesh(
+        new THREE.BoxGeometry(0.7, 1.7, 0.8),
+        new THREE.MeshPhysicalMaterial({
+          color: 0x121f40,
+          roughness: 0.9,
+          metalness: 0.15,
+          clearcoat: 0.12
+        })
+      );
+      cabinet.position.set(i*0.9, 0.95, -d*0.25);
+      group.add(cabinet);
+
+      // Screen rectangle facing forward - emissive material
+      const screen = new THREE.Mesh(
+        new THREE.PlaneGeometry(0.4, 0.7),
+        new THREE.MeshBasicMaterial({color: 0x4baff9, emissive: new THREE.Color(0x4baff9), transparent:true, opacity:0.9})
+      );
+      screen.position.set(i*0.9, 1.12, -d*0.15);
+      group.add(screen);
+    }
+
+    // Warm ambient floor lamp with diffuse glow
+    const floorLamp = new THREE.PointLight(0xf4cc7e, 0.78, 7);
+    floorLamp.position.set(1.6, 1.7, -d*0.38);
+    group.add(floorLamp);
+
+    // Neon Arcade sign above door (simple rectangular bright)
+    const neonSign = new THREE.Mesh(
+      new THREE.PlaneGeometry(2.4, 0.4),
+      new THREE.MeshBasicMaterial({color: 0x43c0ff, transparent:true, opacity: 0.72, emissive: new THREE.Color(0x43c0ff)})
+    );
+    neonSign.position.set(0, h - 0.4, d*0.5 + 0.05);
+    group.add(neonSign);
+
+    return {group, positionX:x, positionZ:z, width:w, height:h, depth:d, name:'Arcade Lounge', person:null};
+  }
+
+
+  // *********************************
+  // *** RAIN SYSTEM ON WINDOW ******
+  // *********************************
+
+  class RainOnWindow {
+    constructor(intensity = 1){
+      this.intensity = intensity;
+      this.drops = [];
+      this.dropCount = 100 + Math.floor(200 * intensity);
+
+      // For deterministic generation drops across time, each drop instance has a fixed seed + parametric functions of time
+
+      // Drops: Each drop has creation offset X,Y on window, size, speed of growth and drop, flow speed X progress, state (stable, merging, running)
+
+      // Our window coordinate system for drops: X from -1 to 1, Y from 0 to 1 (top to bottom)
+      this.dropsData = [];
+
+      // Generate fixed seeds for drops
+      const rng = new SeededRandom(SEED + 8888);
+      for(let i=0; i < this.dropCount; i++){
+        this.dropsData.push({
+          x: rng.nextRange(-0.99, 0.99),
+          y0: rng.nextRange(0.5, 1.0), // initial vertical position (relative top), drops start in top half of window
+          sizeMax: rng.nextRange(0.03, 0.055),
+          growthTime: rng.nextRange(0.4, 1.3),
+          runSpeed: rng.nextRange(0.25, 0.7),
+          runDelay: rng.nextRange(0, 0.4),
+          mergeTarget: null,
+          // unique seed per drop for oscillation
+          seed: rng.next()
+        });
+      }
+
+      // Geometry for single drop: simple elongated sphere (capsule) with shader shapes
+      this.dropGeometry = new THREE.PlaneGeometry(0.15, 0.3);
+
+      // Shader material for raindrop with distortion and chromatic aberration simulating water lensing
+      this.dropMaterial = new THREE.ShaderMaterial({
+        transparent: true,
+        depthTest: false,
+        depthWrite: false,
+        uniforms: {
+          time: {value: 0},
+          resolution: {value: new THREE.Vector2(200, 400)},
+          dropPos: {value: new THREE.Vector2(0,0)},
+          dropSize: {value: 0.1},
+          focusBlend: {value: 0.0},
+          lightMap: {value:null},
+          mapTexture: {value:null}
+        },
+        vertexShader: `
+          varying vec2 vUv;
+          void main(){
+            vUv = uv;
+            vec4 mvPosition = modelViewMatrix * vec4(position,1.0);
+            gl_Position = projectionMatrix * mvPosition;
+          }
+        `,
+        fragmentShader: `
+          varying vec2 vUv;
+          uniform vec2 dropPos;
+          uniform float dropSize;
+          uniform float focusBlend;
+          uniform float time;
+
+          // Simple circular drop shape with lens distortion
+          void main(){
+            // Distance from center of drop
+            vec2 p = (vUv - 0.5) * 2.0;
+            float r = length(p);
+            // drop silhouette shape
+            float alpha = smoothstep(1.0, 0.85, r);
+
+            // Simple chromatic aberration shift on edges by radius
+            float edge = smoothstep(0.9, 1.0, r);
+            vec3 col = vec3(0.8,0.9,1.0) * (1.0 - edge) * 0.95;
+            col *= alpha;
+
+            gl_FragColor = vec4(col, alpha*0.4);
+          }
+        `
+      });
+
+      // Instanced mesh for draws
+      this.mesh = new THREE.InstancedMesh(this.dropGeometry, this.dropMaterial, this.dropCount);
+      this.mesh.frustumCulled = false;
+
+      // Add mesh to transparent container near the passenger window on camera rig
+      cameraRig.add(this.mesh);
+      this.mesh.position.set(-CAM_OFFSET_FROM_LEFT - 0.1, CAM_HEIGHT - 0.1, 0.3);
+      this.mesh.rotation.y = 0.03;
+      this.mesh.scale.set(1.9, 3.0, 1);
+
+      this.tmpMatrix = new THREE.Matrix4();
+
+    }
+
+    update(time, stopped){
+      // stopped: boolean indicating if car is stopped (vertical drops run down, else crawl backwards)
+
+      for(let i=0; i < this.dropCount; i++) {
+        const d = this.dropsData[i];
+        // Each drop base y position moves backward with car speed if driving, else vertical running slow down
+
+        let y;
+        if(!stopped) {
+          // Drops slowly move left-to-right simulating crawl backward (by sliding X offset)
+          const speedX = 0.45; // units per second - horizontal movement of drops opposite drive forward
+          // y position slightly oscillates but generally fixed to y0
+          y = d.y0;
+          d.x -= speedX * (1/FPS);
+          if(d.x < -1.0) d.x = 1.0;
+        } else {
+          // Drops vertically move down slowly on stopped windshield
+          const speedY = 0.2; // slow vertical drop speed down window
+          d.y0 -= speedY * (1/FPS);
+          if(d.y0 < 0) d.y0 = 1.0; // loops at top
+          y = d.y0;
+        }
+
+        // Drops grow / shrink times
+        // For simplicity, each drop size oscillates by time with delay + seed offset + merge dynamics (not fully modelled)
+        const sizeOsc = 0.5 + 0.45 * Math.sin(time * 10 + d.seed * 37);
+        const size = Math.min(d.sizeMax, sizeOsc * d.sizeMax);
+
+        // Position the instance on window plane
+        this.tmpMatrix.identity();
+        this.tmpMatrix.makeTranslation(d.x, y, 0);
+        // Scale instance by size
+        this.tmpMatrix.scale(new THREE.Vector3(size * 1.1, size * 1.4, 1));
+        this.mesh.setMatrixAt(i, this.tmpMatrix);
+        this.mesh.instanceMatrix.needsUpdate = true;
+      }
+    }
+  }
+
+  // *******************************
+  // ********** LIGHTING ***********
+  // *******************************
+
+  let ambientSceneLight;
+  let directionalThunderLight;
+  let thunderCloudLight;
+
+  function createSceneLights(){
+    // Main street ambient very dim
+    ambientSceneLight = new THREE.AmbientLight(0x0c0c0f, 0.2);
+    scene.add(ambientSceneLight);
+
+    directionalThunderLight = new THREE.DirectionalLight(0xadc8ff, 0.0);
+    directionalThunderLight.position.set(1,4,-1);
+    directionalThunderLight.castShadow = false;
+    scene.add(directionalThunderLight);
+
+    thunderCloudLight = new THREE.PointLight(0xbbdffd, 0, 25, 2);
+    thunderCloudLight.position.set(20, 80, -10);
+    scene.add(thunderCloudLight);
+  }
+
+  // *********************************
+  // ****** CAMERA & ANIMATIONS *******
+  // *********************************
+
+  // Returns position and rotation for camera's passenger view at time
+  // Following rules:
+  // - H1: camera is 1.2 m above road, 1.3m offset right from centerline inside car
+  // - moves steadily 20-30 km/h
+  // - pauses once near juice bar (~24s in), body tips on brake and pull-away with tremors
+  // - gaze starts on road forward on windshield (first 9s), then side window and shops
+  // - gaze shifts from one shop to next gently, focusing shops for at least ~3s, including stop
+
+  const STOP_TIME = 24.1;
+  const STOP_DURATION = 5.2;
+
+  // Camera internal offsets
+  const cameraForwardOffset = 0.48; // approx distance from passenger's eye to front windshield
+  const cameraSideOffset = CAM_OFFSET_FROM_LEFT;
+  const cameraHeight = CAM_HEIGHT;
+
+  function getCameraTransformAtTime(t) {
+    // global longitudinal car position
+    let dist = timeToDistance(t);
+
+    // Calculate lean on brake/pullaway (start at STOP_TIME, last STOP_DURATION seconds)
+    let brakeProgress = 0;
+    if (t >= STOP_TIME && t <= STOP_TIME + STOP_DURATION) {
+      if (t <= STOP_TIME + STOP_DURATION/2) {
+        // braking lean forward
+        brakeProgress = (t - STOP_TIME) / (STOP_DURATION / 2);
+      } else {
+        // pull away lean back
+        brakeProgress = 1 - (t - (STOP_TIME + STOP_DURATION / 2)) / (STOP_DURATION / 2);
+      }
+    }
+
+    // Small vertical trembling of car body during move
+    let tremor = (Math.sin(t * 42 + 7) + Math.sin(t * 63 + 4)) * 0.002;
+
+    // Position along X axis to simulate car movement forward
+    // The camera is fixed X relative to car body around -0.48m forward of passenger eye
+    // We'll move cameraRig along X axis backwards so world appears to flow forward
+    cameraRig.position.x = -dist;
+
+    // Camera rig rotation
+    // Body tips forwards on braking slightly (max 3 deg), backwards on pull away
+    cameraRig.rotation.x = -0.05 * Math.min(brakeProgress, 1.0) + (Math.min(brakeProgress, 1.0) > 0.5 ? +0.025 * (2 * (brakeProgress - 0.5)) : 0);
+
+    // Slight vertical tremor (up/down)
+    cameraRig.position.y = tremor;
+
+    // Camera inside car (passenger eye location)
+    camera.position.set(cameraSideOffset, cameraHeight, cameraForwardOffset);
+
+    // Calculate camera gaze direction:
+
+    // Gaze start: look forward through windshield (first 9 seconds, long steady track)
+    if (t < 9) {
+      // Look slightly downward toward road center lane
+      camera.rotation.set(-0.12, -0.01, 0, 'YXZ');
+    } else {
+      // After 9s, turn gaze mostly through right car window along shops
+
+      // Determine which shop to focus on based on longitudinal distance
+      // We know shops positionX, find 6 near current distance + some margin to transition gaze between them
+
+      // We want to keep gaze tracking one shop for about 4-5 seconds, blending to next
+
+      const focusDuration = 4.4;
+      let focusIndex = 0;
+      const nShops = shops.length;
+
+      let walkingTime = t - 9;
+      // Put the shop index based on distance (shop positionX relative to dist)
+      for(let i=0; i < nShops; i++) {
+        let shopDist = shops[i].positionX;
+        if(dist < shopDist + 3) {
+          focusIndex = i;
+          break;
+        }
+        if(i == nShops-1) focusIndex = nShops -1;
+      }
+
+      // Handle stop and hold beside juice bar (#8, index 8)
+      if(t > STOP_TIME && t <= STOP_TIME + STOP_DURATION){
+        focusIndex = 8;
+      }
+
+      // Gaze blends focus between shops (interpolated using smoothstep)
+      let nextIndex = (focusIndex + 1) % nShops;
+
+      // Calculate mixed focus factor: how far blend toward next shop
+      /*
+      To time gaze smoothly:
+      Gaze duration per shop = approx (DURATION - 9) / nShops = ~2.2 seconds
+      We'll actually assign 4.4s per for longer focusing; so gaze shifts slower than travel
+      We'll blend focus when passing roughly halfway between shops positionX
+
+      We'll approximate by positionX distance:
+      
+      */
+      const shopPos = shops[focusIndex].positionX;
+      const nextPos = shops[nextIndex].positionX;
+
+      // Blend factor alpha from 0-1 as camera moves between shopPos and nextPos
+      let alpha = THREE.MathUtils.clamp((dist - shopPos) / (nextPos - shopPos), 0, 1);
+
+      // Blend alpha eased for smooth head motion (sinusoidal easing)
+      alpha = THREE.MathUtils.smoothstep(alpha, 0,1);
+
+      // Yaw angles for two shops (camera turns toward shop center window)
+      const yawForShop = (shopZoffset) => {
+        // Window is at z offset ROAD_LANE_WIDTH + 1.25
+        // Camera looks through window edge - aiming roughly to shopX center and window horizontally:
+
+        // camera at x = carRig.x + camera.x
+        // Shops are on sidewalk line at z = shopZoffset
+
+        // Compute relative vector from camera to shop center window
+        const camX = dist;
+        let toShopX = shopZoffset ? shops[shopZoffset].positionX : shops[focusIndex].positionX;
+        let vecX = toShopX - camX;
+
+        // Lateral offset between camera and shop windows: camera at at z=CAM_OFFSET_FROM_LEFT (right in car),
+        // shops at sidewalk line = ROAD_LANE_WIDTH+1.25
+        const zCam = 0;
+        const zShopWindow = ROAD_LANE_WIDTH + 1.25;
+
+        // Angle yaw from camera forward to shop
+        return Math.atan2(zShopWindow - zCam, vecX);
+      };
+
+      // Instead of complexity, linear interpolation of yaw between two shops
+      // Compute yaw to shops:
+      const zShop = ROAD_LANE_WIDTH + 1.25;
+      let yaw1 = Math.atan2(zShop - 0, shops[focusIndex].positionX - dist);
+      let yaw2 = Math.atan2(zShop - 0, shops[nextIndex].positionX - dist);
+
+      let yaw = THREE.MathUtils.lerp(yaw1, yaw2, alpha);
+
+      // Pitch: look slightly downward -0.1 to -0.15 radians
+      const pitch = -0.11;
+
+      camera.rotation.set(pitch, yaw - Math.PI/2, 0, 'YXZ'); // Because camera is inside car, rotate Y by -90 deg to face window
+
+    }
+  }
+
+  // ******************************
+  // *** PLAYBACK & RENDER LOOP ***
+  // ******************************
+
+  let time = 0;
+  let lastRenderTime = 0;
+
+  function render(timeElapsed){
+    // timeElapsed is seconds
+
+    // Draw exact frame at time time
+
+    // Update camera rig transform and gaze
+    getCameraTransformAtTime(time);
+
+    // Update rain system
+    rainSystem.update(time, time > STOP_TIME && time < STOP_TIME + STOP_DURATION);
+
+    // Animate shop interiors people subtley
+    for(const s of shops){
+      if(s.person) personUpdate(s.person, time);
+    }
+
+    // Thunder flashes and lighting
+
+    // Schedule 2-3 randomized lightning strikes between 5 and 25 seconds
+    // The display intensity decays exponentially after flash start
+
+    let thunderStrikes = [8.12, 13.84, 18.92];
+    let thunderIntensity = 0;
+    for(let strike of thunderStrikes){
+      let dtime = time - strike;
+      if(dtime > 0 && dtime < 0.12) {
+        thunderIntensity = Math.max(thunderIntensity, smoothStep(1.0 - dtime*8, 0, 1));
+      }
+    }
+    directionalThunderLight.intensity = thunderIntensity * 1.7;
+    directionalThunderLight.color.setHSL(0.6, 0.65, 0.99);
+    directionalThunderLight.position.set(1,3,-2);
+
+    ambientSceneLight.intensity = 0.22 + thunderIntensity * 0.6;
+    thunderCloudLight.intensity = thunderIntensity * 1.1;
+
+    // Exposure slightly changes briefly on lightning flash
+    const baseExposure = 1.15;
+    renderer.toneMappingExposure = baseExposure + thunderIntensity * 1.2;
+
+    // Render scene with postprocessing
+    composer.render();
+  }
+
+  function smoothStep(x, edge0, edge1) {
+    const t = THREE.MathUtils.clamp((x - edge0) / (edge1 - edge0), 0, 1);
+    return t * t * (3 - 2 * t);
+  }
+
+  // ***************************
+  // ******* USER UI ************
+  // ***************************
+
+  const overlay = document.getElementById('overlay');
+  const playpauseBtn = document.getElementById('playpause');
+  const timelineInput = document.getElementById('timeline');
+  const replayBtn = document.getElementById('replay');
+  const soundToggleBtn = document.getElementById('soundtoggle');
+  const timecodeDiv = document.getElementById('timecode');
+
+  function formatTime(seconds) {
+    const m = Math.floor(seconds / 60);
+    const s = Math.floor(seconds % 60);
+    return (m < 10 ? '0'+m : ''+m) + ':' + (s < 10 ? '0'+s : ''+s);
+  }
+
+  function setTime(t) {
+    time = THREE.MathUtils.clamp(t, 0, DURATION);
+    timelineInput.value = time;
+    timecodeDiv.textContent = formatTime(time);
+    render(time);
+  }
+
+  function play() {
+    isPlaying = true;
+    playpauseBtn.classList.remove('paused');
+    playpauseBtn.classList.add('playing');
+    clock.start();
+  }
+
+  function pause() {
+    isPlaying = false;
+    playpauseBtn.classList.remove('playing');
+    playpauseBtn.classList.add('paused');
+    clock.stop();
+  }
+
+  function togglePlayPause() {
+    if(isPlaying) pause();
+    else play();
+  }
+
+  function replay() {
+    pause();
+    setTime(0);
+    play();
+  }
+
+  // Overlay hide/show on mouse move
+  let overlayTimeout = null;
+  function showOverlay() {
+    overlay.classList.add('visible');
+    if(overlayTimeout) clearTimeout(overlayTimeout);
+    overlayTimeout = setTimeout(() => {
+      overlay.classList.remove('visible');
+    }, 3500);
+  }
+
+  // Timeline input event
+  timelineInput.addEventListener('input', (e) => {
+    pause();
+    setTime(parseFloat(e.target.value));
+    showOverlay();
+  });
+
+  playpauseBtn.addEventListener('click', () => {
+    togglePlayPause();
+    showOverlay();
+  });
+
+  replayBtn.addEventListener('click', () => {
+    replay();
+    showOverlay();
+  });
+
+  soundToggleBtn.addEventListener('click', () => {
+    toggleSound();
+    showOverlay();
+  });
+
+  // Keyboard space to play/pause
+  window.addEventListener('keydown', (e) => {
+    if(e.code === 'Space' || e.key === ' ') {
+      e.preventDefault();
+      togglePlayPause();
+      showOverlay();
+    }
+  });
+
+  document.body.addEventListener('mousemove', showOverlay);
+
+  // ***************************
+  // ****** SOUND SETUP *********
+  // ***************************
+
+  function setupSound(){
+    // Use Web Audio API to create rain, tire sound, wipers and thunder with ambient drone soft music
+    // Sound is muted by default. Toggled by user.
+    const ctx = soundCtx;
+    const masterGain = ctx.createGain();
+    masterGain.gain.value = 0;
+    masterGain.connect(ctx.destination);
+    soundNodes.masterGain = masterGain;
+
+    // Rain sound - white noise filtered & modulated
+    const rainNoise = ctx.createBufferSource();
+    rainNoise.buffer = createWhiteNoiseBuffer(ctx, 3);
+    rainNoise.loop = true;
+
+    const rainFilter = ctx.createBiquadFilter();
+    rainFilter.type = "bandpass";
+    rainFilter.frequency.value = 5000;
+    rainFilter.Q.value = 2.5;
+
+    const rainGain = ctx.createGain();
+    rainGain.gain.value = 0.3;
+
+    rainNoise.connect(rainFilter);
+    rainFilter.connect(rainGain);
+    rainGain.connect(masterGain);
+
+    rainNoise.start();
+
+    soundNodes.rainNoise = rainNoise;
+    soundNodes.rainFilter = rainFilter;
+    soundNodes.rainGain = rainGain;
+
+    // Tires sound - low freq rumble noise modulated
+    const tiresGain = ctx.createGain();
+    tiresGain.gain.value = 0;
+    tiresGain.connect(masterGain);
+
+    const tireOsc = ctx.createOscillator();
+    tireOsc.frequency.value = 85;
+    tireOsc.type = 'sine';
+
+    const tireGainOsc = ctx.createGain();
+    tireGainOsc.gain.value = 0.06;
+
+    tireOsc.connect(tireGainOsc);
+    tireGainOsc.connect(tiresGain.gain);
+    tireOsc.start();
+
+    soundNodes.tireOsc = tireOsc;
+    soundNodes.tiresGain = tiresGain;
+
+    // Wiper sound: periodic clicks synced to drive and stop
+    const wiperOsc = ctx.createOscillator();
+    wiperOsc.frequency.value = 8.5;
+    wiperOsc.type = 'triangle';
+
+    const wiperGain = ctx.createGain();
+    wiperGain.gain.value = 0;
+    wiperGain.connect(masterGain);
+
+    wiperOsc.connect(wiperGain.gain);
+    wiperOsc.start();
+
+    soundNodes.wiperOsc = wiperOsc;
+    soundNodes.wiperGain = wiperGain;
+
+    // Thunder impact: occasional low bass rumble + distant roll (triggered by strike timing)
+    const thunderGain = ctx.createGain();
+    thunderGain.gain.value = 0;
+    thunderGain.connect(masterGain);
+
+    const thunderOsc = ctx.createOscillator();
+    thunderOsc.frequency.value = 65;
+    thunderOsc.type = 'triangle';
+
+    const thunderGainEnv = ctx.createGain();
+    thunderGainEnv.gain.value = 0;
+
+    thunderOsc.connect(thunderGainEnv);
+    thunderGainEnv.connect(thunderGain);
+    thunderOsc.start();
+
+    soundNodes.thunderOsc = thunderOsc;
+    soundNodes.thunderGain = thunderGain;
+    soundNodes.thunderGainEnv = thunderGainEnv;
+
+    // Music synth ambient soft drone setup
+    const musicOsc1 = ctx.createOscillator();
+    musicOsc1.type = 'sine';
+    musicOsc1.frequency.value = 125;
+
+    const musicOsc2 = ctx.createOscillator();
+    musicOsc2.type = 'triangle';
+    musicOsc2.frequency.value = 95;
+
+    const musicGain = ctx.createGain();
+    musicGain.gain.value = 0.04;
+    musicGain.connect(masterGain);
+
+    musicOsc1.connect(musicGain);
+    musicOsc2.connect(musicGain);
+
+    musicOsc1.start();
+    musicOsc2.start();
+
+    soundNodes.musicGain = musicGain;
+
+    updateSoundVolume();
+  }
+
+  function createWhiteNoiseBuffer(ctx, duration) {
+    const sampleRate = ctx.sampleRate;
+    const frameCount = sampleRate * duration;
+    const buffer = ctx.createBuffer(1, frameCount, sampleRate);
+    const data = buffer.getChannelData(0);
+    for(let i = 0; i < frameCount; i++) {
+      data[i] = Math.random() * 2 - 1;
+    }
+    return buffer;
+  }
+
+  // Sound volume controls and toggling mute
+  function toggleSound() {
+    soundEnabled = !soundEnabled;
+    if(soundEnabled){
+      soundCtx.resume();
+      soundNodes.masterGain.gain.setTargetAtTime(1, soundCtx.currentTime, 0.2);
+      soundToggleBtn.classList.remove('muted');
+      soundToggleBtn.classList.add('unmuted');
+    } else {
+      soundNodes.masterGain.gain.setTargetAtTime(0, soundCtx.currentTime, 0.2);
+      soundToggleBtn.classList.remove('unmuted');
+      soundToggleBtn.classList.add('muted');
+    }
+  }
+
+  // Update sounds according to time
+  function updateSoundVolume() {
+    const t = time;
+
+    // Tires volume peaks while moving, subtle drop around stop time
+    let tiresVol = (t < STOP_TIME) ? 0.45 : (t > STOP_TIME + STOP_DURATION) ? 0.45 : 0.1;
+    tiresVol += Math.sin(t*30)*0.02; // slight shaking
+    soundNodes.tiresGain.gain.setTargetAtTime(tiresVol, soundCtx.currentTime, 0.3);
+
+    // Wiper volume synced (roughly 2 wiper strokes per second while raining)
+    let wiperVol = (t < STOP_TIME || t > STOP_TIME + STOP_DURATION) ? 0.2 : 0.08;
+    soundNodes.wiperGain.gain.setTargetAtTime(wiperVol, soundCtx.currentTime, 0.3);
+
+    // Thunder - fade in/out around thunder strike times
+    let thVol = 0;
+    let strikes = [8.1, 13.8, 18.9];
+    strikes.forEach(st => {
+      let dt = t - st;
+      if(dt >= 0 && dt < 0.3){
+        thVol = Math.max(thVol, Math.sin(Math.PI * dt * 3)*0.6);
+      }
+    });
+    soundNodes.thunderGain.gain.setTargetAtTime(thVol, soundCtx.currentTime, 0.05);
+  }
+
+  // *******************************
+  // ******* FILM API EXPORT *******
+  // *******************************
+
+  function update(timeDelta) {
+    if(isPlaying){
+      setTime(time + timeDelta);
+    }
+    updateSoundVolume();
+  }
+
+  function loop(){
+    const now = clock.getElapsedTime();
+    const delta = now - lastRenderTime;
+    lastRenderTime = now;
+
+    update(delta);
+
+    if(time >= DURATION) {
+      pause();
+      setTime(DURATION);
+    }
+    if(isPlaying){
+      requestAnimationFrame(loop);
+    }
+  }
+
+  window.FILM.duration = DURATION;
+  Object.defineProperty(window.FILM, 'time', {
+    get() { return time; },
+    set(t) { setTime(t); }
+  });
+  window.FILM.play = () => {
+    if (!isPlaying) {
+      play();
+      clock.start();
+      lastRenderTime = clock.getElapsedTime();
+      requestAnimationFrame(loop);
+    }
+  };
+  window.FILM.pause = () => {
+    pause();
+  };
+  window.FILM.seek = (t) => {
+    pause();
+    setTime(t);
+  };
+  window.FILM.shots = [];
+
+  // Derive shots for sections: each shop's time approx from positionX / SPEED_MPS, plus stop segment
+  // segment from when the camera passes near each shop +/- margin of 3 seconds
+
+  function computeShots() {
+    let shots = [];
+
+    // Start shot - drive forward (first 9s) looking ahead
+    shots.push({start:0,end:9,name:'Drive Start - Windshield'});
+
+    for(let i=0; i < shops.length; i++) {
+      let shop = shops[i];
+      // shop time = shop.positionX / SPEED_MPS
+      let startTime = Math.max(9, shop.positionX / SPEED_MPS - 3.0);
+      let endTime = startTime + 4.5;
+      if (shop.name === 'Juice Bar'){
+        // Extend stop duration on juice bar
+        endTime = STOP_TIME + STOP_DURATION + 2.5;
+        startTime = STOP_TIME - 2.5;
+      }
+      shots.push({start:startTime, end:endTime, name:'Passing ' + shop.name});
+    }
+
+    // Final shot hold at end
+    shots.push({start:DURATION-3,end:DURATION,name:'Final Frame'});
+
+    // Sort shots and clip boundaries
+    shots = shots.sort((a,b)=>a.start - b.start);
+
+    // Remove overlaps by narrowing
+    for(let i=1; i< shots.length; i++){
+      if(shots[i].start < shots[i-1].end) shots[i].start = shots[i-1].end;
+    }
+
+    window.FILM.shots = shots;
+  }
+
+  computeShots();
+
+  // ******************************
+  // ****** STARTUP ***************
+  // ******************************
+
+  init();
+  setTime(0);
+  showOverlay();
+  loop();
+
+})();
+
+</script>
+
+</body>
+</html>
