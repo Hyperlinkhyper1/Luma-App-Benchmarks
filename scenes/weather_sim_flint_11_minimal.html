@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Weather Simulation</title>
+<style>
+html, body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; background:#000; font-family: Arial, sans-serif; }
+#hud { position:fixed; top:0; left:0; width:100%; height:100%; pointer-events:none; z-index:10; }
+#top-left { position:absolute; top:10px; left:10px; color:#fff; text-shadow:0 0 5px #000; background:rgba(0,0,0,0.5); padding:10px; border-radius:5px; }
+#top-right { position:absolute; top:10px; right:10px; display:flex; flex-wrap:wrap; gap:5px; justify-content:flex-end; }
+#top-right button { pointer-events:auto; background:rgba(0,0,0,0.7); color:#fff; border:none; padding:5px 10px; border-radius:3px; cursor:pointer; }
+#bottom-left { position:absolute; bottom:10px; left:10px; color:#fff; text-shadow:0 0 5px #000; background:rgba(0,0,0,0.5); padding:10px; border-radius:5px; font-size:12px; }
+#bottom-right { position:absolute; bottom:10px; right:10px; display:flex; gap:5px; }
+#bottom-right button { pointer-events:auto; background:rgba(0,0,0,0.7); color:#fff; border:none; padding:5px 10px; border-radius:3px; cursor:pointer; }
+#radarView { position:fixed; top:0; left:0; width:100%; height:100%; pointer-events:none; z-index:5; }
+#timeline { position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); width:300px; background:rgba(0,0,0,0.7); color:#fff; padding:10px; border-radius:5px; display:none; }
+#timeline input { width:100%; }
+#canvas-container { position:fixed; top:0; left:0; width:100%; height:100%; }
+#canvas-container canvas { display:block; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <div id="top-left">WEATHER SIMULATION BENCHMARK</div>
+  <div id="top-right">
+    <button id="presetFair">Fair</button>
+    <button id="presetCool">Cool/Damp</button>
+    <button id="presetConvective">Convective</button>
+    <button id="presetTropical">Tropical</button>
+    <button id="presetWinter">Winter</button>
+    <button id="presetDry">Dry/Windy</button>
+    <button id="presetTransition">Transitions</button>
+    <button id="presetSupercell">Supercell</button>
+    <button id="presetTornado">Tornado Supercell</button>
+    <button id="btnPause">Pause</button>
+    <button id="btnReplay">Replay</button>
+    <button id="btnSpeed">Speed: 1x</button>
+    <button id="btnTime">Time: 12:00</button>
+    <button id="btnCamera">Camera: Ground</button>
+    <button id="btnRadar">Radar</button>
+    <button id="btnView">View: Reflectivity</button>
+  </div>
+  <div id="bottom-left">Readings: ...</div>
+  <div id="bottom-right">
+    <button id="btnAerial">Aerial</button>
+    <button id="btnGround">Ground</button>
+    <button id="btnForceRadar">Force Radar</button>
+  </div>
+  <div id="timeline">
+    <label>Phase Timeline (Supercell/Tornado)</label>
+    <input type="range" id="phaseSlider" min="0" max="4" step="0.1" value="2">
+    <div id="phaseLabel">Mature</div>
+  </div>
+</div>
+<div id="radarView"></div>
+<div id="canvas-container"><canvas id="canvas"></canvas></div>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+import { OrbitControls } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/controls/OrbitControls.js';
+
+// ===================== STATE =====================
+const state = {
+  time: 0,
+  speed: 1,
+  paused: false,
+  timeOfDay: 12,
+  preset: 'tornado', // initial signature tornadic supercell
+  phase: 2, // for supercell/tornado phases: 0 building,1 mature,2 tornado,3 dissipation
+  cameraType: 'ground', // ground, aerial, radar
+  viewMode: 'reflectivity', // reflectivity, radial
+  windSpeed: 20,
+  windDir: 0.5,
+  temp: 25,
+  humidity: 80,
+  pressure: 1013,
+  visibility: 10,
+  precipAmount: 0
+};
+
+// Preset definitions
+const PRESETS = {
+  fair: { name: "Fair Weather", temp:25, humidity:40, wind:5, precip:null, cloudiness:0.2, tornado:false, type:'none' },
+  cool: { name: "Cool / Damp", temp:15, humidity:90, wind:10, precip:'drizzle', cloudiness:0.6, tornado:false, type:'frontal' },
+  convective: { name: "Convective", temp:28, humidity:80, wind:20, precip:'thunderstorm', cloudiness:0.8, tornado:false, type:'pulse' },
+  tropical: { name: "Tropical Cyclone", temp:28, humidity:85, wind:30, precip:'rain', cloudiness:0.7, tornado:false, type:'cyclone' },
+  winter: { name: "Winter Storm", temp:0, humidity:95, wind:15, precip:'snow', cloudiness:0.9, tornado:false, type:'blizzard' },
+  dry: { name: "Dry / Windy", temp:40, humidity:20, wind:25, precip:null, cloudiness:0.1, tornado:false, type:'dust' },
+  transition: { name: "Transitions / Aftermath", temp:20, humidity:70, wind:10, precip:'rain', cloudiness:0.5, tornado:false, type:'front' },
+  supercell: { name: "Supercell (Mature, non-tornadic)", temp:25, humidity:80, wind:20, precip:'hail', cloudiness:0.8, tornado:false, type:'supercell' },
+  tornado: { name: "Tornado Supercell (Signature)", temp:25, humidity:80, wind:20, precip:'hail', cloudiness:0.8, tornado:true, type:'tornado' }
+};
+
+// ===================== UTILS =====================
+function rand() { return Math.random(); }
+function clamp(v, min, max) { return Math.max(min, Math.min(max, v)); }
+function lerp(a,b,t) { return a + (b-a)*t; }
+
+// ===================== SCENE SETUP =====================
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(60, window.innerWidth/window.innerHeight, 0.1, 1000);
+const renderer = new THREE.WebGLRenderer({canvas: document.getElementById('canvas'), antialias:true});
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+scene.add(new THREE.AmbientLight(0x404040, 0.6));
+const sunLight = new THREE.DirectionalLight(0xffffff, 1);
+sunLight.position.set(100,200,100);
+sunLight.castShadow = true;
+scene.add(sunLight);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+
+// Sky dome with gradient shader
+function createSky() {
+  const geo = new THREE.SphereGeometry(500, 32, 32);
+  const mat = new THREE.ShaderMaterial({
+    vertexShader: `attribute vec3 position; varying vec3 vDir; void main(){ vDir = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
+    fragmentShader: `varying vec3 vDir; uniform vec3 sunDir; uniform vec3 topColor; uniform vec3 horizonColor; void main(){ float h = normalize(vDir).y; vec3 col = mix(horizonColor, topColor, pow(max(h,0.0), 0.5)); gl_FragColor = vec4(col,1.0); }`,
+    side: THREE.BackSide,
+    blending: THREE.AdditiveBlending
+  });
+  const sky = new THREE.Mesh(geo, mat);
+  sky.frustumCulled = false;
+  scene.add(sky);
+  return sky;
+}
+const sky = createSky();
+
+// Ground plane with procedural texture
+function createGroundTexture() {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512; canvas.height = 512;
+  const ctx = canvas.getContext('2d');
+  // default green
+  for (let y=0; y<512; y++) {
+    for (let x=0; x<512; x++) {
+      const c = `rgb(${Math.floor(40+rand()*20)}, ${Math.floor(100+rand()*20)}, ${Math.floor(40+rand()*20)})`;
+      ctx.fillStyle = c;
+      ctx.fillRect(x,y,1,1);
+    }
+  }
+  // add some variation
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  return tex;
+}
+const groundTex = createGroundTexture();
+const groundGeo = new THREE.PlaneGeometry(1000, 1000);
+const groundMat = new THREE.MeshLambertMaterial({ map: groundTex });
+const ground = new THREE.Mesh(groundGeo, groundMat);
+ground.rotation.x = -Math.PI/2;
+ground.position.y = 0;
+ground.receiveShadow = true;
+scene.add(ground);
+
+// Helper to create cloud sprite from canvas
+function createCloudTexture() {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256; canvas.height = 128;
+  const ctx = canvas.getContext('2d');
+  const grad = ctx.createRadialGradient(128,64,0,128,64,128);
+  grad.addColorStop(0, 'rgba(255,255,255,1)');
+  grad.addColorStop(0.5, 'rgba(200,220,255,0.6)');
+  grad.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0,0,256,128);
+  return canvas;
+}
+const cloudTex = createCloudTexture();
+
+// Arrays to hold dynamic objects
+const clouds = [];
+const precipObjects = []; // for rain, hail, snow
+const debris = []; // tornado debris
+const funnelMeshes = [];
+const vortexMeshes = [];
+
+// Function to spawn a cloud
+function spawnCloud(x,y,z,scale) {
+  const mat = new THREE.SpriteMaterial({ map: cloudTex, transparent: true, opacity: 0.8, depthWrite: false });
+  const sprite = new THREE.Sprite(mat, new THREE.TextureLoader().load(cloudTex));
+  sprite.position.set(x,y,z);
+  sprite.scale.set(scale, scale*0.5, 1);
+  scene.add(sprite);
+  clouds.push(sprite);
+}
+
+// Function to update time and sun direction
+function updateTime() {
+  if (!state.paused) {
+    state.time += delta * state.speed;
+    state.timeOfDay = (12 + state.time * 0.01) % 24;
+  }
+  // Update sun direction based on timeOfDay
+  const hour = state.timeOfDay;
+  const sunAngle = (hour - 6) / 24 * Math.PI * 2;
+  sunLight.position.set(Math.cos(sunAngle)*100, Math.sin(sunAngle)*100+50, Math.sin(sunAngle)*100);
+  sunLight.target.position.set(0,0,0);
+  // Update sky sun direction
+  sky.material.uniforms.sunDir.value.set(0.5, 0.5, 0.5).normalize();
+  // Update time display
+  document.getElementById('btnTime').textContent = 'Time: ' + Math.floor(state.timeOfDay)+':00';
+}
+
+// ===================== PRESET SELECTION =====================
+function setPreset(name) {
+  if (PRESETS[name]) {
+    const p = PRESETS[name];
+    state.preset = name;
+    state.temp = p.temp;
+    state.humidity = p.humidity;
+    state.windSpeed = p.wind;
+    state.visibility = p.cloudiness * 10;
+    state.precipAmount = p.precip ? 1 : 0;
+    // Update ground texture based on preset type
+    if (p.type === 'blizzard') {
+      // change ground to white
+      groundMat.map = createGroundTexture(); // simple
+    } else if (p.type === 'dust') {
+      // change ground to brown
+    }
+  }
+}
+
+// Preset buttons
+document.getElementById('presetFair').addEventListener('click', ()=>setPreset('fair'));
+document.getElementById('presetCool').addEventListener('click', ()=>setPreset('cool'));
+document.getElementById('presetConvective').addEventListener('click', ()=>setPreset('convective'));
+document.getElementById('presetTropical').addEventListener('click', ()=>setPreset('tropical'));
+document.getElementById('presetWinter').addEventListener('click', ()=>setPreset('winter'));
+document.getElementById('presetDry').addEventListener('click', ()=>setPreset('dry'));
+document.getElementById('presetTransition').addEventListener('click', ()=>setPreset('transition'));
+document.getElementById('presetSupercell').addEventListener('click', ()=>setPreset('supercell'));
+document.getElementById('presetTornado').addEventListener('click', ()=>setPreset('tornado'));
+
+// ===================== CONTROLS =====================
+document.getElementById('btnPause').addEventListener('click', ()=>state.paused = !state.paused);
+document.getElementById('btnReplay').addEventListener('click', ()=>location.reload());
+document.getElementById('btnSpeed').addEventListener('click', ()=> {
+  state.speed = state.speed === 1 ? 2 : state.speed === 2 ? 4 : 1;
+  document.getElementById('btnSpeed').textContent = 'Speed: ' + state.speed + 'x';
+});
+document.getElementById('btnTime').addEventListener('click', ()=>{});
+
+// Phase slider
+const phaseSlider = document.getElementById('phaseSlider');
+phaseSlider.addEventListener('input', ()=> {
+  state.phase = parseFloat(phaseSlider.value);
+  document.getElementById('phaseLabel').textContent = ['Building','Mature','Tornado','Dissipating'][Math.floor(state.phase)] || 'Mature';
+  if (state.preset === 'tornado' || state.preset === 'supercell') {
+    // update tornado/funnel visibility based on phase
+  }
+});
+
+// Camera controls
+document.getElementById('btnCamera').addEventListener('click', ()=> {
+  if (state.cameraType === 'ground') state.cameraType = 'aerial';
+  else if (state.cameraType === 'aerial') state.cameraType = 'radar';
+  else state.cameraType = 'ground';
+  document.getElementById('btnCamera').textContent = 'Camera: ' + state.cameraType;
+});
+document.getElementById('btnAerial').addEventListener('click', ()=> { state.cameraType='aerial'; document.getElementById('btnCamera').textContent='Camera: Aerial'; });
+document.getElementById('btnGround').addEventListener('click', ()=> { state.cameraType='ground'; document.getElementById('btnCamera').textContent='Camera: Ground'; });
+document.getElementById('btnForceRadar').addEventListener('click', ()=> { state.cameraType='radar'; document.getElementById('btnCamera').textContent='Camera: Radar'; });
+document.getElementById('btnRadar').addEventListener('click', ()=> {
+  if (state.cameraType !== 'radar') {
+    state.cameraType = 'radar';
+    document.getElementById('btnCamera').textContent = 'Camera: Radar';
+  }
+});
+document.getElementById('btnView').addEventListener('click', ()=> {
+  if (state.viewMode === 'reflectivity') state.viewMode = 'radial';
+  else state.viewMode = 'reflectivity';
+  document.getElementById('btnView').textContent = 'View: ' + state.viewMode;
+});
+
+// ===================== SIMULATION =====================
+let delta = 0;
+let lastTime = performance.now();
+
+function updateSimulation(dt) {
+  if (state.paused) return;
+  // Update state from preset
+  if (PRESETS[state.preset]) {
+    const p = PRESETS[state.preset];
+    state.temp = p.temp;
+    state.humidity = p.humidity;
+    state.windSpeed = p.wind;
+    state.visibility = p.cloudiness * 10;
+    state.precipAmount = p.precip ? 1 : 0;
+  }
+  // Wind by height (simple shear)
+  const wind = state.windSpeed;
+  // Create clouds based on preset type
+  if (state.preset === 'tornado' || state.preset === 'supercell') {
+    createSupercell();
+  } else if (state.preset === 'fair') {
+    // clear or fair cumulus
+    for (let i=0; i<clouds.length; i++) { scene.remove(clouds[i]); clouds[i].geometry?.dispose?.(); clouds[i].material?.dispose?.(); clouds.splice(i,1); }
+  } else if (state.preset === 'winter') {
+    // create snow clouds
+    for (let i=0; i<3; i++) {
+      spawnCloud(rand()*100-50, rand()*20+5, rand()*100-50, 2+rand()*2);
+    }
+  } else if (state.preset === 'tropical') {
+    // create cyclone clouds
+    for (let i=0; i<5; i++) {
+      spawnCloud(rand()*100-50, 10+rand()*10, rand()*100-50, 2+rand()*2);
+    }
+  } else if (state.preset === 'convective') {
+    // pulse thunderstorms
+    for (let i=0; i<4; i++) {
+      spawnCloud(rand()*100-50, 5+rand()*15, rand()*100-50, 2+rand()*2);
+    }
+  } else if (state.preset === 'cool') {
+    // frontal rain clouds
+    for (let i=0; i<3; i++) spawnCloud(rand()*100-50, 3+rand()*5, rand()*100-50, 1+rand());
+  } else if (state.preset === 'transition') {
+    // passing front
+    for (let i=0; i<2; i++) spawnCloud(rand()*100-50, 2+rand()*3, rand()*100-50, 1+rand());
+  }
+  // Precipitation based on preset
+  updatePrecipitation(dt);
+  // Update tornado/funnel based on phase
+  if (state.preset === 'tornado' || state.preset === 'supercell') {
+    updateSupercellPhase(dt);
+  }
+  // Update readings
+  updateReadings();
+}
+
+// Create supercell structure (once per preset switch)
+let supercellCreated = false;
+function createSupercell() {
+  if (supercellCreated) return;
+  supercellCreated = true;
+  // Create a central updraft (cone)
+  const upMat = new THREE.MeshLambertMaterial({ color: 0x8888ff, transparent: true, opacity: 0.6, side: THREE.DoubleSide });
+  const upGeom = new THREE.ConeGeometry(2, 10, 8);
+  const up = new THREE.Mesh(upGeom, upMat);
+  up.position.set(0, 5, 0);
+  up.scale.set(1,1,1);
+  scene.add(up);
+  // Wall cloud (rotating disc)
+  const wallMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.3, side: THREE.DoubleSide });
+  const wallGeom = new THREE.CylinderGeometry(3, 3, 1, 16);
+  const wall = new THREE.Mesh(wallGeom, wallMat);
+  wall.position.set(0, 8, 0);
+  wall.rotation.z = 0.5; // rotation
+  scene.add(wall);
+  // Vortex (low pressure)
+  const vortexMat = new THREE.MeshBasicMaterial({ color: 0xff0000, transparent: true, opacity: 0.5, side: THREE.DoubleSide });
+  const vortex = new THREE.Mesh(new THREE.SphereGeometry(1, 8, 8), vortexMat);
+  vortex.position.set(0, 2, 0);
+  scene.add(vortex);
+  vortexMeshes.push(vortex);
+  // Funnel (for tornado)
+  const funnelMat = new THREE.MeshBasicMaterial({ color: 0x00ffff, transparent: true, opacity: 0.8, side: THREE.DoubleSide });
+  const funnel = new THREE.Mesh(new THREE.ConeGeometry(0.5, 5, 4), funnelMat);
+  funnel.position.set(0, 0, 0);
+  scene.add(funnel);
+  funnelMeshes.push(funnel);
+  // Debris (dust)
+  for (let i=0; i<20; i++) {
+    const d = new THREE.Mesh(new THREE.SphereGeometry(0.1, 4, 4), new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.8 }));
+    d.position.set(rand()*5-2.5, rand()*2, rand()*5-2.5);
+    scene.add(d);
+    debris.push(d);
+  }
+}
+
+// Update supercell phase: move funnel, debris, etc.
+function updateSupercellPhase(dt) {
+  if (state.phase < 2) return; // only tornado phase
+  // Animate funnel descending
+  for (let i=0; i<funnelMeshes.length; i++) {
+    const f = funnelMeshes[i];
+    f.position.y = lerp(f.position.y, -1, dt*0.5);
+    f.rotation.z = state.time * 2;
+  }
+  // Animate debris swirling
+  for (let i=0; i<debris.length; i++) {
+    const d = debris[i];
+    d.position.x += Math.sin(state.time + i) * dt * 0.5;
+    d.position.z += Math.cos(state.time + i) * dt * 0.5;
+  }
+}
+
+// Precipitation update
+function updatePrecipitation(dt) {
+  // Simple: spawn rain drops from clouds if preset convective/tornado
+  if (state.precipAmount) {
+    // create a few drops at random positions
+    for (let i=0; i<5; i++) {
+      const drop = new THREE.Mesh(new THREE.SphereGeometry(0.1, 4, 4), new THREE.MeshBasicMaterial({ color: state.preset==='winter'?0xffffff:0x00ff00 }));
+      drop.position.set(rand()*100-50, rand()*20+5, rand()*100-50);
+      scene.add(drop);
+      precipObjects.push(drop);
+    }
+  }
+}
+
+// Update readings
+function updateReadings() {
+  const temp = state.temp ? state.temp.toFixed(1) : '--';
+  const wind = state.windSpeed ? state.windSpeed + ' m/s' : '--';
+  const press = state.pressure ? state.pressure.toFixed(0) + ' hPa' : '--';
+  const vis = state.visibility ? state.visibility.toFixed(1) + ' km' : '--';
+  const prec = state.precipAmount ? (state.preset==='winter'?'Snow':'Rain') : 'None';
+  document.getElementById('bottom-left').innerHTML = `Temp: ${temp} °C | Wind: ${wind} | Press: ${press} | Vis: ${vis} | Precip: ${prec}`;
+}
+
+// ===================== MAIN LOOP =====================
+function animate() {
+  requestAnimationFrame(animate);
+  const now = performance.now();
+  delta = (now - lastTime) / 1000;
+  lastTime = now;
+  if (!state.paused) {
+    updateSimulation(delta);
+  }
+  // Update sky sun direction
+  // Update controls
+  controls.update();
+  renderer.render(scene, camera);
+  // Radar view if active: could switch camera or draw overlay
+  // For simplicity, we toggle camera position
+  if (state.cameraType === 'radar') {
+    // Set camera to top-down orthographic
+    camera.position.set(0, 200, 0);
+    camera.lookAt(0,0,0);
+    camera.updateProjectionMatrix();
+    // Could also render radar sprites
+  } else if (state.cameraType === 'aerial') {
+    camera.position.set(50, 80, 50);
+    camera.lookAt(0,0,0);
+  }
+  // Handle window resize
+  window.addEventListener('resize', ()=> {
+    camera.aspect = window.innerWidth/window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  });
+}
+animate();
+
+// Initial set preset to tornado (signature)
+setPreset('tornado');
+createSupercell(); // create once
+updateReadings();
+</script>
+</body>
+</html>
