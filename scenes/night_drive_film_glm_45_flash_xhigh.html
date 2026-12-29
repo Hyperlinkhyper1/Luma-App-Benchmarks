@@ -62,15 +62,11 @@
     <div id="replay">↻ REPLAY</div>
     
     <script type="importmap">
-        {
-            "imports": {
-                "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"
-            }
-        }
-    </script>
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
     <script type="module">
         import * as THREE from 'three';
-        import { OrbitControls } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/controls/OrbitControls.js';
+        import { OrbitControls } from 'https://unpkg.com/three@0.160.0/examples/jsm/controls/OrbitControls.js';
 
         // Global state
         const scene = new THREE.Scene();
@@ -81,16 +77,20 @@
         renderer.toneMappingExposure = 1.2;
         renderer.shadowMap.enabled = true;
 
-        // Camera setup (inside car)
-        camera.position.set(0, 1.2, 0.5);
-        camera.lookAt(0, 1.2, 5);
+        // Camera setup (inside car looking forward along -Z down the neon street)
+        camera.position.set(0, 1.35, 0.5);
+        camera.lookAt(0, 1.5, -20);
 
         // Lighting
-        const ambientLight = new THREE.AmbientLight(0x111133);
+        const ambientLight = new THREE.AmbientLight(0x2a3355, 1.6);
         scene.add(ambientLight);
-        const moonLight = new THREE.DirectionalLight(0x4455ff, 0.3);
+        const hemiLight = new THREE.HemisphereLight(0x3a4a88, 0x1a1026, 0.9);
+        scene.add(hemiLight);
+        const moonLight = new THREE.DirectionalLight(0x6688ff, 1.0);
         moonLight.position.set(0, 50, 50);
         scene.add(moonLight);
+        scene.background = new THREE.Color(0x090b18);
+        scene.fog = new THREE.FogExp2(0x090b18, 0.012);
 
         // Car interior
         const carGroup = new THREE.Group();
@@ -257,8 +257,27 @@
         rain.position.y = 20;
         streetGroup.add(rain);
 
-        // Window rain drops
+        // Window rain drops (pre-allocated once)
         const windowRain = new THREE.Group();
+        const dropGeo = new THREE.SphereGeometry(0.03, 6, 6);
+        const dropMat = new THREE.MeshStandardMaterial({
+            color: 0x6688ff,
+            emissive: 0x2233aa,
+            transparent: true,
+            opacity: 0.7
+        });
+        for (let i = 0; i < 50; i++) {
+            const drop = new THREE.Mesh(dropGeo, dropMat);
+            drop.position.set(
+                -1.35 + Math.random() * 2.7,
+                1.0 + Math.random() * 0.9,
+                -0.35 + Math.random() * 0.1
+            );
+            drop.userData.baseY = drop.position.y;
+            drop.userData.speed = 0.25 + Math.random() * 0.35;
+            windowRain.add(drop);
+        }
+        windowRain.visible = false;
         carGroup.add(windowRain);
 
         // Lightning
@@ -268,19 +287,31 @@
         scene.add(lightningLight);
 
         // Sound system
-        const audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        let audioContext = null;
         let soundEnabled = false;
         let rainSound, engineSound, wiperSound;
         let rainGain, engineGain, wiperGain;
 
         function initSounds() {
-            // Rain sound
-            rainSound = audioContext.createOscillator();
+            if (rainSound) return;
+            if (!audioContext) {
+                audioContext = new (window.AudioContext || window.webkitAudioContext)();
+            }
+            // Rain sound (filtered noise buffer)
+            const bufSize = audioContext.sampleRate * 2;
+            const noiseBuf = audioContext.createBuffer(1, bufSize, audioContext.sampleRate);
+            const data = noiseBuf.getChannelData(0);
+            for (let i = 0; i < bufSize; i++) data[i] = Math.random() * 2 - 1;
+            rainSound = audioContext.createBufferSource();
+            rainSound.buffer = noiseBuf;
+            rainSound.loop = true;
+            const rainFilter = audioContext.createBiquadFilter();
+            rainFilter.type = 'lowpass';
+            rainFilter.frequency.value = 900;
             rainGain = audioContext.createGain();
-            rainSound.type = 'noise';
-            rainSound.frequency.value = 100;
             rainGain.gain.value = 0;
-            rainSound.connect(rainGain);
+            rainSound.connect(rainFilter);
+            rainFilter.connect(rainGain);
             rainGain.connect(audioContext.destination);
             rainSound.start();
 
@@ -327,27 +358,27 @@
 
         timeline.addEventListener('input', (e) => {
             time = parseFloat(e.target.value);
-            updateScene();
+            updateScene(0);
         });
 
         soundBtn.addEventListener('click', () => {
             if (!soundEnabled) {
-                if (audioContext.state === 'suspended') audioContext.resume();
                 initSounds();
+                if (audioContext && audioContext.state === 'suspended') audioContext.resume();
                 soundEnabled = true;
                 soundBtn.textContent = '🔊';
             } else {
                 soundEnabled = false;
-                rainGain.gain.value = 0;
-                engineGain.gain.value = 0;
-                wiperGain.gain.value = 0;
+                if (rainGain) rainGain.gain.value = 0;
+                if (engineGain) engineGain.gain.value = 0;
+                if (wiperGain) wiperGain.gain.value = 0;
                 soundBtn.textContent = '🔇';
             }
         });
 
         replayBtn.addEventListener('click', () => {
             time = 0;
-            updateScene();
+            updateScene(0);
             replayBtn.style.display = 'none';
         });
 
@@ -356,18 +387,31 @@
             requestAnimationFrame(animate);
 
             const currentTime = performance.now();
-            const deltaTime = (currentTime - lastTime) / 1000;
+            const deltaTime = Math.min(0.05, (currentTime - lastTime) / 1000);
             lastTime = currentTime;
 
             if (isPlaying && time < 30) {
                 time += deltaTime;
-                updateScene();
+                updateScene(deltaTime);
             }
 
             renderer.render(scene, camera);
         }
 
-        function updateScene() {
+        function computeCarPos(t) {
+            const k = 1 / 3.6;
+            if (t <= stopTime) return 25 * t * k;
+            if (t <= 21) {
+                const u = t - stopTime;
+                return (25 * stopTime + 25 * (u - 0.5 * u * u)) * k;
+            }
+            const stopDist = (25 * stopTime + 12.5) * k;
+            if (t <= 24) return stopDist;
+            const u = t - 24;
+            return stopDist + 12.5 * u * u * k;
+        }
+
+        function updateScene(deltaTime = 0) {
             // Update UI
             timeline.value = time;
             timeDisplay.textContent = time.toFixed(1) + 's';
@@ -384,14 +428,12 @@
                 carSpeed = 25 * (time - 24);
             }
 
-            carPosition += carSpeed * deltaTime / 3.6; // Convert km/h to m/s
-            streetGroup.position.z = carPosition;
+            carPosition = computeCarPos(time);
+            streetGroup.position.z = carPosition % 120;
 
             // Camera movement
-            if (time > 10) {
-                camera.position.x = Math.sin(time * 0.1) * 0.2;
-                camera.lookAt(0, 1.2, 5);
-            }
+            camera.position.x = time > 10 ? Math.sin(time * 0.1) * 0.25 : 0;
+            camera.lookAt(0, 1.5, -20);
 
             // Rain movement
             const positions = rain.geometry.attributes.position.array;
@@ -405,23 +447,11 @@
             rain.geometry.attributes.position.needsUpdate = true;
 
             // Window rain drops
-            windowRain.clear();
-            if (time > 5) {
-                for (let i = 0; i < 50; i++) {
-                    const dropGeometry = new THREE.SphereGeometry(0.05, 8, 8);
-                    const dropMaterial = new THREE.MeshStandardMaterial({
-                        color: 0x4444ff,
-                        transparent: true,
-                        opacity: 0.7
-                    });
-                    const drop = new THREE.Mesh(dropGeometry, dropMaterial);
-                    drop.position.set(
-                        -1.2 + Math.random() * 0.2,
-                        1.2 - Math.random() * 1.5,
-                        0.1 + Math.random() * 0.1
-                    );
-                    windowRain.add(drop);
-                }
+            windowRain.visible = time > 5;
+            if (windowRain.visible) {
+                windowRain.children.forEach((drop, idx) => {
+                    drop.position.y = 1.0 + ((drop.userData.baseY - time * drop.userData.speed + idx * 0.03) % 0.9 + 0.9) % 0.9;
+                });
             }
 
             // Lightning
@@ -443,8 +473,8 @@
 
             // Update shop visibility
             shops.forEach(shop => {
-                const distance = Math.abs(shop.position.z + carPosition);
-                shop.visible = distance < 50;
+                const distance = Math.abs(shop.position.z + streetGroup.position.z);
+                shop.visible = distance < 140;
             });
         }
 
@@ -456,8 +486,8 @@
         });
 
         // Start animation
+        updateScene(0);
         animate();
-        updateScene();
 
         // Expose FILM API
         window.FILM = {
@@ -465,7 +495,7 @@
             get time() { return time; },
             play: () => { isPlaying = true; playBtn.textContent = '⏸'; },
             pause: () => { isPlaying = false; playBtn.textContent = '▶'; },
-            seek: (seconds) => { time = Math.max(0, Math.min(30, seconds)); updateScene(); },
+            seek: (seconds) => { time = Math.max(0, Math.min(30, seconds)); updateScene(0); renderer.render(scene, camera); },
             shots: [
                 { start: 0, end: 10, name: "Initial Drive" },
                 { start: 10, end: 20, name: "Shop Approach" },

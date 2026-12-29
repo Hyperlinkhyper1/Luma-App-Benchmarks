@@ -64,7 +64,7 @@
         #brand-mark .brand-name { font-size: 1.4rem; font-weight: 200; letter-spacing: .25em; text-transform: uppercase; opacity: .6; }
         #brand-mark .brand-sub { font-size: .55rem; letter-spacing: .3em; text-transform: uppercase; color: #666; margin-top: 2px; }
 
-        .reveal-overlay { position: fixed; inset: 0; background: #000; z-index: 300; pointer-events: none; opacity: 1; transition: opacity 2s ease-out; }
+        .reveal-overlay { position: fixed; inset: 0; background: #000; z-index: 300; pointer-events: none; opacity: 1; transition: opacity 0.35s ease-out; }
         .reveal-overlay.done { opacity: 0; }
     </style>
 </head>
@@ -166,7 +166,7 @@ let mode = 'showroom'; // 'showroom' | 'drive'
 let carGroup, carBodyMesh, wheels = [], wheelRefs = [];
 let doorLeft, doorRight, spoilerGroup;
 let headLights = [], tailLights = [], indicatorLights = [];
-let studioFloor, envMap;
+let studioFloor, backdrop, envMap;
 let audioCtx, engineOsc, engineGain, engineDist;
 let audioEnabled = false;
 let muted = false;
@@ -202,7 +202,9 @@ let carState = {
     bestLap: Infinity,
     lapStarted: false,
     checkpoints: [],
-    totalLaps: 3
+    totalLaps: 3,
+    yaw: 0, x: 0, z: 0, pitch: 0, roll: 0,
+    spoilerTarget: 0, skidTimer: 0, lapStart: 0, lastLap: 0, laps: 0, lastT: 0
 };
 
 // Track
@@ -275,29 +277,31 @@ function init() {
     controls.dampingFactor = 0.05;
     controls.minDistance = 2;
     controls.maxDistance = 15;
-    controls.maxPolarAngle = Math.PI / 2 + 0.1;
-    setCameraPreset('front3q');
+    controls.maxPolarAngle = Math.PI / 2 - 0.02;
+    camera.position.set(3.8, 1.5, 4.8);
+    controls.target.set(0, 0.5, 0);
+    controls.update();
 
     window.addEventListener('resize', onResize);
     window.addEventListener('keydown', e => {
         keys[e.code] = true;
-        if (e.code === 'KeyC' && mode === 'drive') cycleCamera();
+        if (e.code === 'KeyC' && mode === 'drive') {
+            const cams = ['chase', 'hood', 'cockpit', 'tv'];
+            driveCamMode = cams[(cams.indexOf(driveCamMode) + 1) % 4];
+        }
         if (e.code === 'KeyR' && mode === 'drive') resetCar();
         if (e.code === 'KeyM') toggleMute();
         if (e.code === 'KeyU') toggleUI();
     });
     window.addEventListener('keyup', e => keys[e.code] = false);
 
-    // UI bindings
-    setupUI();
+    wireUI();
 
     loadProgress(1.0);
-    setTimeout(() => {
-        document.getElementById('loading').style.opacity = '0';
-        setTimeout(() => document.getElementById('loading').remove(), 800);
-        document.getElementById('reveal').classList.add('done');
-        setTimeout(() => document.getElementById('reveal').remove(), 2000);
-    }, 500);
+    const ld = document.getElementById('loading');
+    if (ld) { ld.style.opacity = '0'; ld.style.display = 'none'; }
+    const rv = document.getElementById('reveal');
+    if (rv) { rv.classList.add('done'); setTimeout(() => rv.remove(), 400); }
 
     animate();
 }
@@ -413,7 +417,7 @@ function buildShowroom() {
     const pts = curve.getPoints(64);
     const shape = new THREE.Shape(pts);
     const backdropGeo = new THREE.ShapeGeometry(shape);
-    const backdrop = new THREE.Mesh(backdropGeo, new THREE.MeshStandardMaterial({
+    backdrop = new THREE.Mesh(backdropGeo, new THREE.MeshStandardMaterial({
         color: 0x0a0a0a, metalness: 0, roughness: 0.95, side: THREE.DoubleSide
     }));
     backdrop.position.z = -8;
@@ -1637,9 +1641,9 @@ function presetCamera(name) {
     const startTarget = controls.target.clone();
     let endPos, endTarget;
     switch (name) {
-        case 'front': endPos = new THREE.Vector3(3.5, 1.4, 4.5); endTarget = new THREE.Vector3(0, 0.5, 0); break;
+        case 'front': case 'front3q': endPos = new THREE.Vector3(3.5, 1.4, 4.5); endTarget = new THREE.Vector3(0, 0.5, 0); break;
         case 'side': endPos = new THREE.Vector3(5.5, 1.0, 0); endTarget = new THREE.Vector3(0, 0.4, 0); break;
-        case 'rear': endPos = new THREE.Vector3(-3.5, 1.4, -4.5); endTarget = new THREE.Vector3(0, 0.5, 0); break;
+        case 'rear': case 'rear3q': endPos = new THREE.Vector3(-3.5, 1.4, -4.5); endTarget = new THREE.Vector3(0, 0.5, 0); break;
         case 'top': endPos = new THREE.Vector3(0, 6, 0); endTarget = new THREE.Vector3(0, 0, 0); break;
         case 'interior': endPos = new THREE.Vector3(0, 1.2, 0.6); endTarget = new THREE.Vector3(0, 0.9, 0); break;
         case 'wheel': endPos = new THREE.Vector3(2.2, 0.5, 1.4); endTarget = new THREE.Vector3(1.0, 0.35, 1.0); break;
@@ -1702,9 +1706,22 @@ function enterDrive() {
     if (!audioEnabled) initAudio();
 }
 
+function toggleMute() {
+    muted = !muted;
+    const muteBtn = document.getElementById('mute-btn');
+    if (muteBtn) muteBtn.textContent = muted ? 'Unmute' : 'Mute';
+    if (engineGain) engineGain.gain.value = muted ? 0 : 0.15;
+}
+function toggleUI() {
+    uiVisible = !uiVisible;
+    const sc = document.getElementById('showroom-controls');
+    if (sc) sc.style.opacity = uiVisible ? '1' : '0';
+    const hud = document.getElementById('hud');
+    if (hud) hud.style.opacity = uiVisible ? '1' : '0';
+}
 function wireUI() {
-    document.querySelectorAll('[data-preset]').forEach(btn => {
-        btn.addEventListener('click', () => presetCamera(btn.dataset.preset));
+    document.querySelectorAll('[data-preset],[data-cam]').forEach(btn => {
+        btn.addEventListener('click', () => presetCamera(btn.dataset.preset || btn.dataset.cam));
     });
     const driveBtn = document.getElementById('drive-btn');
     if (driveBtn) driveBtn.addEventListener('click', enterDrive);
@@ -1799,7 +1816,6 @@ function wireUI() {
     });
 }
 
-window.addEventListener('resize', onResize);
 window.addEventListener('pointermove', e => {
     pointer.x = (e.clientX / window.innerWidth) * 2 - 1;
     pointer.y = -(e.clientY / window.innerHeight) * 2 + 1;
@@ -1807,10 +1823,8 @@ window.addEventListener('pointermove', e => {
 window.addEventListener('pointerdown', () => {
     if (!audioEnabled) initAudio();
 });
-window.addEventListener('keydown', e => { keys[e.code] = true; });
-window.addEventListener('keyup', e => { keys[e.code] = false; });
 
-wireUI();
+init();
 </script>
 </body>
 </html>

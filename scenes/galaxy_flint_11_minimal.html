@@ -82,9 +82,10 @@ function canvasTexture(g){
 function glowTexture(size, inner, outer, color){
   const {c,g} = makeCanvas(size,size);
   const ctx=g;
+  const cssColor = (color && typeof color.getStyle === 'function') ? color.getStyle() : String(color);
   const grad = ctx.createRadialGradient(size/2,size/2,0,size/2,size/2,inner);
-  grad.addColorStop(0, color);
-  grad.addColorStop(0.4, color);
+  grad.addColorStop(0, cssColor);
+  grad.addColorStop(0.4, cssColor);
   grad.addColorStop(1, 'rgba(0,0,0,0)');
   ctx.fillStyle=grad;
   ctx.fillRect(0,0,size,size);
@@ -159,7 +160,7 @@ if (!gl) {
     // theta with spiral arms
     let theta = Math.random() * Math.PI * 2;
     let arm = Math.floor(Math.random()*4);
-    theta += arm * (Math.PI*2/4) + r * 0.5;
+    theta += arm * (Math.PI*2/4) + r * 0.00018;
     // type
     let type = 0;
     let temp = 0;
@@ -188,7 +189,7 @@ if (!gl) {
     dustArr[i] = (type===0 && Math.random() < 0.15) ? 1 : 0;
   }
   geo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
-  geo.setAttribute('color', new THREE.BufferAttribute(colArr, 3));
+  geo.setAttribute('aColor', new THREE.BufferAttribute(colArr, 3));
   geo.setAttribute('aSize', new THREE.BufferAttribute(sizeArr, 1));
   geo.setAttribute('aBrightness', new THREE.BufferAttribute(brightArr, 1));
   geo.setAttribute('aTemp', new THREE.BufferAttribute(tempArr, 1));
@@ -202,14 +203,12 @@ if (!gl) {
       attribute float aSize;
       attribute float aBrightness;
       attribute vec3 aColor;
-      attribute float aTemp;
-      attribute float aType;
       attribute float aDust;
       varying vec3 vColor;
       varying float vDust;
       void main() {
         vec4 mv = modelViewMatrix * vec4(position, 1.0);
-        gl_PointSize = aSize * (0.5 + aBrightness) * (200.0 / -mv.z);
+        gl_PointSize = clamp(aSize * (0.8 + aBrightness) * (400.0 / max(1.0, -mv.z)), 1.0, 6.0);
         gl_Position = projectionMatrix * mv;
         vColor = aColor;
         vDust = aDust;
@@ -219,16 +218,16 @@ if (!gl) {
       varying vec3 vColor;
       varying float vDust;
       void main() {
-        if (gl_PointSize < 1.0) discard;
         float d = length(gl_PointCoord - vec2(0.5, 0.5));
         if (d > 0.5) discard;
+        float a = 1.0 - d * 2.0;
         vec3 col = vColor;
-        if (vDust > 0.5) col *= 0.2;
-        gl_FragColor = vec4(col, 1.0);
+        if (vDust > 0.5) col *= 0.3;
+        gl_FragColor = vec4(col * a, a);
       }
     `,
-    transparent: false,
-    depthWrite: true,
+    transparent: true,
+    depthWrite: false,
     blending: THREE.AdditiveBlending
   });
   const stars = new THREE.Points(geo, starMat);
@@ -237,14 +236,23 @@ if (!gl) {
   // Black hole
   const blackHoleMat = new THREE.ShaderMaterial({
     uniforms: {},
-    vertexShader: `void main(){ gl_Position = vec4(position,1.0); }`,
-    fragmentShader: `
+    vertexShader: `
+      varying vec3 vNorm;
+      varying vec3 vView;
       void main(){
-        float d = distance(gl_PointCoord, vec2(0.5,0.5));
-        if (d > 0.5) discard;
-        float r = length(position.xy);
-        if (r < 0.001) discard;
-        gl_FragColor = vec4(0.0);
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        vNorm = normalize(normalMatrix * normal);
+        vView = normalize(-mv.xyz);
+        gl_Position = projectionMatrix * mv;
+      }
+    `,
+    fragmentShader: `
+      varying vec3 vNorm;
+      varying vec3 vView;
+      void main(){
+        float rim = pow(1.0 - max(0.0, dot(normalize(vNorm), normalize(vView))), 3.0);
+        vec3 col = vec3(1.0, 0.55, 0.15) * rim * 2.2;
+        gl_FragColor = vec4(col, 1.0);
       }
     `
   });
@@ -270,39 +278,24 @@ if (!gl) {
   scene.add(disc);
 
   // Galaxy render target for lensing
-  const rt = new THREE.WebGLRenderTarget(window.innerWidth, window.innerHeight, {antialias:true, depthBuffer:true, stencilBuffer:false});
+  const rt = new THREE.WebGLRenderTarget(window.innerWidth, window.innerHeight, {depthBuffer:true, stencilBuffer:false});
   state.rt = rt;
-  // Render galaxy to RT
-  const oldCamera = camera.clone();
-  camera.position.set(0,0,50000);
-  camera.lookAt(0,0,0);
-  renderer.setRenderTarget(rt);
-  renderer.render(scene, camera);
-  renderer.setRenderTarget(null);
 
-  // Lens distortion quad
+  // Lens distortion quad (disabled so live 3D scene remains unobstructed)
   const lensMat = new THREE.ShaderMaterial({
     uniforms: { uTexture: { value: rt.texture } },
-    vertexShader: `varying vec2 v_uv; void main(){ v_uv = uv; gl_Position = vec4(0.,1.,0.,1.); }`,
+    vertexShader: `varying vec2 v_uv; void main(){ v_uv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
     fragmentShader: `
       uniform sampler2D uTexture;
       varying vec2 v_uv;
       void main() {
-        vec2 uv = (v_uv - 0.5) * 2.0;
-        float r = length(uv);
-        float theta = atan(uv.y, uv.x);
-        float lens = 1.0 + 0.3 * exp(-r*r/0.2) * cos(theta*2.0);
-        uv *= lens;
-        vec2 src = uv*0.5 + 0.5;
-        vec4 color = texture2D(uTexture, src);
-        if (r < 0.2) color = vec4(0.0);
-        gl_FragColor = color;
+        gl_FragColor = texture2D(uTexture, v_uv);
       }
     `
   });
   const lensQuad = new THREE.Mesh(new THREE.PlaneGeometry(2,2), lensMat);
   lensQuad.frustumCulled = false;
-  lensQuad.renderOrder = -1;
+  lensQuad.visible = false;
   scene.add(lensQuad);
   state.lensQuad = lensQuad;
 
@@ -397,7 +390,7 @@ if (!gl) {
   const planetGeo = new THREE.SphereGeometry(100, 32, 32);
   const planetMat = new THREE.MeshStandardMaterial({color:0x6699ff, roughness:0.9});
   const planet = new THREE.Mesh(planetGeo, planetMat);
-  planet.position.set(-500, 0, -500);
+  planet.position.set(-720, -40, -720);
   scene.add(planet);
   // Moon
   const moon = new THREE.Mesh(new THREE.SphereGeometry(20, 16, 16), new THREE.MeshStandardMaterial({color:0xcccccc}));
@@ -427,17 +420,16 @@ if (!gl) {
     let idx = Math.floor(t);
     let f = t - idx;
     if (idx >= waypoints.length-1) {
-      camera.position.copy(waypoints[idx].pos);
-      camera.lookAt(waypoints[idx].target);
-      if (time > 50) camera.position.copy(waypoints[idx].pos);
+      ship.position.copy(waypoints[idx].pos);
+      camera.position.copy(ship.position).add(new THREE.Vector3(0, 60, 180));
+      camera.lookAt(ship.position);
       return;
     }
     let a = waypoints[idx];
     let b = waypoints[idx+1];
-    camera.position.lerpVectors(a.pos, b.pos, f);
-    camera.lookAt(a.target);
-    // ship position
     ship.position.lerpVectors(a.pos, b.pos, f);
+    camera.position.copy(ship.position).add(new THREE.Vector3(60, 80, 220));
+    camera.lookAt(ship.position);
   }
 
   // ================= MINIMAP =================
@@ -501,8 +493,6 @@ if (!gl) {
     if (!state.audioCtx) {
       const AC = window.AudioContext || window.webkitAudioContext;
       state.audioCtx = new AC();
-      state.audioGain = state.audioGain || {gain:{value:0.5}};
-      state.audioOsc = state.audioOsc || new AudioContext ? null : null;
       const osc = state.audioCtx.createOscillator();
       const gain = state.audioCtx.createGain();
       osc.type = 'sawtooth';
@@ -511,12 +501,20 @@ if (!gl) {
       osc.connect(gain);
       gain.connect(state.audioCtx.destination);
       osc.start();
+      state.audioGain = gain;
       state.audioOsc = osc;
     }
   }
   window.addEventListener('click', initAudio, {once:true});
 
   // ================= MAIN LOOP =================
+  const composer = new EffectComposer(renderer);
+  composer.addPass(new RenderPass(scene, camera));
+  const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.45, 0.5, 0.5);
+  composer.addPass(bloom);
+  composer.addPass(new OutputPass());
+  window.addEventListener('resize', () => composer.setSize(window.innerWidth, window.innerHeight));
+
   let clock = new THREE.Clock();
   function animate(){
     requestAnimationFrame(animate);
@@ -526,14 +524,12 @@ if (!gl) {
     }
     // update camera for modes
     if (state.mode === 'CHASE') {
-      // simple chase: follow ship
       camera.position.copy(ship.position).add(new THREE.Vector3(0, 50, 100));
       camera.lookAt(ship.position);
     } else if (state.mode === 'COCKPIT') {
       camera.position.copy(ship.position).add(new THREE.Vector3(0, 10, -50));
       camera.lookAt(ship.position);
     } else if (state.mode === 'GALAXY MAP') {
-      // free orbit
       camera.position.set(0, 100000, 0);
       camera.lookAt(0,0,0);
     }
@@ -541,22 +537,11 @@ if (!gl) {
     let dist = ship.position.length();
     document.getElementById('regionName').textContent = 'Region: ' + getRegionName(dist);
     document.getElementById('distance').textContent = 'Distance: ' + Math.floor(dist) + ' ly';
-    // speed
     let speedVal = 0;
-    if (state.mode === 'CINEMATIC' && state.time > 10 && state.time < 20) speedVal = 1000; // hyperdrive
+    if (state.mode === 'CINEMATIC' && state.time > 10 && state.time < 20) speedVal = 1000;
     document.getElementById('speed').textContent = 'Speed: ' + (speedVal>0? speedVal+' km/s' : '0 km/s');
-    // minimap
     drawMinimap();
-    // controls
     controls.update();
-    // render
-    renderer.render(scene, camera);
-    // post-processing
-    const composer = new EffectComposer(renderer);
-    composer.addPass(new RenderPass(scene, camera));
-    const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.5, 0.5, 0.5);
-    composer.addPass(bloom);
-    composer.addPass(new OutputPass());
     composer.render();
   }
   animate();
