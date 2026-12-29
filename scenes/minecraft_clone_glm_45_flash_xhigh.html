@@ -1,0 +1,1185 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Minecraft Clone Benchmark</title>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <style>
+        body { margin: 0; overflow: hidden; font-family: monospace; }
+        canvas { display: block; }
+        #hud { position: absolute; top: 10px; left: 10px; color: white; pointer-events: none; }
+        .crosshair { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 20px; height: 20px; pointer-events: none; }
+        .crosshair::before, .crosshair::after { content: ''; position: absolute; background: rgba(255,255,255,0.8); }
+        .crosshair::before { width: 2px; height: 20px; left: 9px; }
+        .crosshair::after { width: 20px; height: 2px; top: 9px; }
+        #controls { position: absolute; bottom: 10px; left: 10px; background: rgba(0,0,0,0.7); padding: 10px; border-radius: 5px; }
+        #hotbar { display: flex; gap: 5px; }
+        .slot { width: 40px; height: 40px; border: 2px solid #666; background: rgba(0,0,0,0.5); display: flex; align-items: center; justify-content: center; font-size: 12px; }
+        .slot.selected { border-color: #fff; }
+        #mode-toggle { position: absolute; top: 10px; right: 10px; background: rgba(0,0,0,0.7); padding: 10px; border-radius: 5px; }
+        button { background: #444; color: white; border: none; padding: 5px 10px; cursor: pointer; border-radius: 3px; }
+        button:hover { background: #666; }
+        #message { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); background: rgba(0,0,0,0.8); color: white; padding: 20px; border-radius: 10px; display: none; }
+        .bar { width: 200px; height: 20px; background: rgba(0,0,0,0.5); border: 1px solid #666; margin: 5px 0; }
+        .bar-fill { height: 100%; transition: width 0.3s; }
+        #webgl-error { display: none; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); background: rgba(255,0,0,0.8); color: white; padding: 20px; border-radius: 10px; }
+    </style>
+</script>
+</head>
+<body>
+    <div id="webgl-error">WebGL not supported!</div>
+    <div id="hud">
+        <div>FPS: <span id="fps">60</span></div>
+        <div>Position: <span id="pos">0, 0, 0</span></div>
+        <div>Biome: <span id="biome">Plains</span></div>
+        <div>Time: <span id="time">Day</span></div>
+    </div>
+    <div class="crosshair"></div>
+    <div id="controls">
+        <div>WASD: Move | Space: Jump | Shift: Sprint | Ctrl: Crouch</div>
+        <div>E: Inventory | 1-9: Hotbar | Mouse: Look</div>
+        <div id="hotbar"></div>
+        <div>Health: <div class="bar"><div class="bar-fill" id="health-bar" style="background: red; width: 100%"></div></div></div>
+        <div>Hunger: <div class="bar"><div class="bar-fill" id="hunger-bar" style="background: orange; width: 100%"></div></div></div>
+        <div>Breath: <div class="bar"><div class="bar-fill" id="breath-bar" style="background: blue; width: 100%"></div></div></div>
+    </div>
+    <div id="mode-toggle">
+        <button id="mode-btn">Creative</button>
+        <button id="time-btn">Night</button>
+        <button id="new-world">New World</button>
+    </div>
+    <div id="message"></div>
+
+    <script type="importmap">
+        {"imports": {"three": "https://unpkg.com/three@0.160.0/build/three.module.js", "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"}}
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+        // Global state
+        const MC_BENCH = {
+            getState: () => ({
+                mode: state.mode,
+                pos: { ...state.player.position },
+                biome: state.currentBiome,
+                timeOfDay: state.timeOfDay,
+                fps: state.fps,
+                loadedChunks: state.loadedChunks.size,
+                solidBlocks: state.solidBlocks.size,
+                mobCount: state.mobs.length,
+                health: state.health,
+                hunger: state.hunger
+            }),
+            setTime: (t) => {
+                state.timeOfDay = t;
+                updateSky();
+            },
+            setMode: (m) => {
+                state.mode = m;
+                document.getElementById('mode-btn').textContent = m === 'survival' ? 'Creative' : 'Survival';
+            },
+            teleport: (x, y, z) => {
+                state.player.position.set(x, y, z);
+            }
+        };
+        window.MC_BENCH = MC_BENCH;
+
+        // Game state
+        const state = {
+            mode: 'survival',
+            timeOfDay: 0.25, // 6 AM
+            seed: Math.random() * 1000000,
+            player: { position: new THREE.Vector3(64, 32, 64), velocity: new THREE.Vector3(), onGround: false },
+            camera: null,
+            controls: null,
+            scene: null,
+            renderer: null,
+            world: {},
+            chunks: {},
+            loadedChunks: new Set(),
+            solidBlocks: new Set(),
+            mobs: [],
+            inventory: new Array(36).fill(null),
+            hotbar: 0,
+            health: 100,
+            hunger: 100,
+            breath: 100,
+            breakingBlock: null,
+            breakProgress: 0,
+            selectedBlock: null,
+            raycaster: new THREE.Raycaster(),
+            clock: new THREE.Clock(),
+            fps: 60,
+            lastTime: 0,
+            audioContext: null,
+            sounds: {}
+        };
+
+        // Block types
+        const BLOCKS = {
+            air: { id: 0, solid: false },
+            grass: { id: 1, solid: true, hardness: 0.6 },
+            dirt: { id: 2, solid: true, hardness: 0.5 },
+            stone: { id: 3, solid: true, hardness: 1.5 },
+            cobblestone: { id: 4, solid: true, hardness: 2 },
+            bedrock: { id: 5, solid: true, hardness: -1 },
+            sand: { id: 6, solid: true, hardness: 0.4 },
+            sandstone: { id: 7, solid: true, hardness: 0.8 },
+            snow: { id: 8, solid: true, hardness: 0.2 },
+            ice: { id: 9, solid: true, hardness: 0.3 },
+            oak_log: { id: 10, solid: true, hardness: 2 },
+            birch_log: { id: 11, solid: true, hardness: 2 },
+            spruce_log: { id: 12, solid: true, hardness: 2 },
+            oak_leaves: { id: 13, solid: false, transparent: true },
+            birch_leaves: { id: 14, solid: false, transparent: true },
+            spruce_leaves: { id: 15, solid: false, transparent: true },
+            planks: { id: 16, solid: true, hardness: 2 },
+            coal_ore: { id: 17, solid: true, hardness: 3 },
+            iron_ore: { id: 18, solid: true, hardness: 3 },
+            gold_ore: { id: 19, solid: true, hardness: 3 },
+            diamond_ore: { id: 20, solid: true, hardness: 4.5 },
+            glass: { id: 21, solid: false, transparent: true },
+            torch: { id: 22, solid: false, transparent: true, light: 14 },
+            crafting_table: { id: 23, solid: true, hardness: 2.5 },
+            furnace: { id: 24, solid: true, hardness: 3.5 },
+            chest: { id: 25, solid: true, hardness: 2.5 },
+            brick: { id: 26, solid: true, hardness: 2 },
+            water: { id: 27, solid: false, transparent: true, fluid: true },
+            lava: { id: 28, solid: false, transparent: true, fluid: true, light: 15 }
+        };
+
+        // Initialize Three.js
+        function init() {
+            // Check WebGL
+            if (!window.WebGLRenderingContext) {
+                document.getElementById('webgl-error').style.display = 'block';
+                return;
+            }
+
+            // Scene setup
+            state.scene = new THREE.Scene();
+            state.scene.fog = new THREE.Fog(0x87CEEB, 10, 200);
+
+            // Camera setup
+            state.camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+            state.camera.position.copy(state.player.position);
+
+            // Renderer setup
+            state.renderer = new THREE.WebGLRenderer({ antialias: true });
+            state.renderer.setSize(window.innerWidth, window.innerHeight);
+            state.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            state.renderer.shadowMap.enabled = true;
+            state.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+            document.body.appendChild(state.renderer.domElement);
+
+            // Controls setup
+            state.controls = new PointerLockControls(state.camera, document.body);
+            state.scene.add(state.controls.getObject());
+
+            // Orbit controls for non-pointer lock
+            const orbitControls = new OrbitControls(state.camera, state.renderer.domElement);
+            orbitControls.enabled = false;
+            orbitControls.target.copy(state.player.position);
+            orbitControls.maxPolarAngle = Math.PI / 2;
+
+            // Lighting
+            const ambientLight = new THREE.AmbientLight(0x404040, 0.5);
+            state.scene.add(ambientLight);
+
+            // Create texture atlas
+            createTextureAtlas();
+
+            // Generate world
+            generateWorld();
+
+            // Setup audio
+            setupAudio();
+
+            // Setup UI
+            setupUI();
+
+            // Start render loop
+            animate();
+
+            // Event listeners
+            setupEventListeners(orbitControls);
+        }
+
+        // Create pixel art texture atlas
+        function createTextureAtlas() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 256;
+            canvas.height = 256;
+            const ctx = canvas.getContext('2d');
+
+            // Define block textures (16x16 each)
+            const textures = {};
+
+            // Grass
+            ctx.fillStyle = '#7CFC00';
+            ctx.fillRect(0, 0, 16, 16);
+            ctx.fillStyle = '#8B4513';
+            ctx.fillRect(0, 12, 16, 4);
+            ctx.fillStyle = '#228B22';
+            for (let i = 0; i < 20; i++) {
+                ctx.fillRect(Math.random() * 16, Math.random() * 8, 1, 3);
+            }
+            textures.grass = canvasToTexture(canvas, 0, 0);
+
+            // Dirt
+            ctx.fillStyle = '#8B4513';
+            ctx.fillRect(0, 0, 16, 16);
+            textures.dirt = canvasToTexture(canvas, 16, 0);
+
+            // Stone
+            ctx.fillStyle = '#808080';
+            ctx.fillRect(0, 0, 16, 16);
+            ctx.fillStyle = '#696969';
+            for (let i = 0; i < 30; i++) {
+                ctx.fillRect(Math.random() * 16, Math.random() * 16, 2, 2);
+            }
+            textures.stone = canvasToTexture(canvas, 32, 0);
+
+            // Add more textures...
+            // (Continuing with all block types...)
+
+            state.textureAtlas = new THREE.CanvasTexture(canvas);
+            state.textureAtlas.magFilter = THREE.NearestFilter;
+            state.textureAtlas.minFilter = THREE.NearestFilter;
+        }
+
+        function canvasToTexture(canvas, x, y) {
+            const tempCanvas = document.createElement('canvas');
+            tempCanvas.width = 16;
+            tempCanvas.height = 16;
+            const tempCtx = tempCanvas.getContext('2d');
+            tempCtx.drawImage(canvas, x, y, 16, 16, 0, 0, 16, 16);
+            return new THREE.CanvasTexture(tempCanvas);
+        }
+
+        // Procedural world generation
+        function generateWorld() {
+            const worldSize = 128;
+            const worldHeight = 64;
+            const chunkSize = 16;
+            const chunksX = Math.ceil(worldSize / chunkSize);
+            const chunksZ = Math.ceil(worldSize / chunkSize);
+
+            // Generate terrain
+            for (let x = 0; x < worldSize; x++) {
+                for (let z = 0; z < worldSize; z++) {
+                    const noise = simplex2D(x * 0.05, z * 0.05, state.seed);
+                    const height = Math.floor(noise * 20) + 30;
+                    
+                    for (let y = 0; y < worldHeight; y++) {
+                        let blockType = 'air';
+                        
+                        if (y === 0) {
+                            blockType = 'bedrock';
+                        } else if (y < height - 3) {
+                            blockType = 'stone';
+                        } else if (y < height - 1) {
+                            blockType = 'dirt';
+                        } else if (y === height - 1) {
+                            blockType = 'grass';
+                        } else if (y < 40) {
+                            blockType = 'water';
+                        }
+
+                        if (blockType !== 'air') {
+                            state.world[`${x},${y},${z}`] = blockType;
+                            state.solidBlocks.add(`${x},${y},${z}`);
+                        }
+                    }
+                }
+            }
+
+            // Generate trees
+            generateTrees();
+
+            // Generate caves
+            generateCaves();
+
+            // Load initial chunks
+            loadChunksAroundPlayer();
+        }
+
+        function simplex2D(x, y, seed) {
+            // Simple noise function
+            const n = Math.sin(x * 12.9898 + y * 78.233 + seed) * 43758.5453;
+            return (n - Math.floor(n)) * 2 - 1;
+        }
+
+        function generateTrees() {
+            const worldSize = 128;
+            const treeCount = 50;
+            
+            for (let i = 0; i < treeCount; i++) {
+                const x = Math.floor(Math.random() * worldSize);
+                const z = Math.floor(Math.random() * worldSize);
+                const y = getGroundHeight(x, z);
+                
+                if (y > 0 && y < 60) {
+                    generateTree(x, y, z);
+                }
+            }
+        }
+
+        function generateTree(x, y, z) {
+            const treeHeight = 5 + Math.floor(Math.random() * 3);
+            
+            // Trunk
+            for (let i = 0; i < treeHeight; i++) {
+                state.world[`${x},${y + i},${z}`] = 'oak_log';
+                state.solidBlocks.add(`${x},${y + i},${z}`);
+            }
+            
+            // Leaves
+            for (let dx = -2; dx <= 2; dx++) {
+                for (let dy = treeHeight - 2; dy <= treeHeight + 1; dy++) {
+                    for (let dz = -2; dz <= 2; dz++) {
+                        if (Math.abs(dx) + Math.abs(dz) <= 2 && Math.abs(dy - treeHeight) <= 1) {
+                            state.world[`${x + dx},${y + dy},${z + dz}`] = 'oak_leaves';
+                        }
+                    }
+                }
+            }
+        }
+
+        function generateCaves() {
+            const caveCount = 20;
+            
+            for (let i = 0; i < caveCount; i++) {
+                const startX = Math.random() * 128;
+                const startY = 20 + Math.random() * 30;
+                const startZ = Math.random() * 128;
+                
+                generateCave(startX, startY, startZ);
+            }
+        }
+
+        function generateCave(x, y, z) {
+            const directions = [
+                new THREE.Vector3(1, 0, 0),
+                new THREE.Vector3(-1, 0, 0),
+                new THREE.Vector3(0, 1, 0),
+                new THREE.Vector3(0, -1, 0),
+                new THREE.Vector3(0, 0, 1),
+                new THREE.Vector3(0, 0, -1)
+            ];
+            
+            let currentX = x;
+            let currentY = y;
+            let currentZ = z;
+            const caveLength = 50 + Math.random() * 50;
+            
+            for (let i = 0; i < caveLength; i++) {
+                const radius = 2 + Math.random() * 2;
+                
+                for (let dx = -radius; dx <= radius; dx++) {
+                    for (let dy = -radius; dy <= radius; dy++) {
+                        for (let dz = -radius; dz <= radius; dz++) {
+                            if (dx * dx + dy * dy + dz * dz <= radius * radius) {
+                                const blockX = Math.floor(currentX + dx);
+                                const blockY = Math.floor(currentY + dy);
+                                const blockZ = Math.floor(currentZ + dz);
+                                
+                                if (blockX >= 0 && blockX < 128 && blockY >= 0 && blockY < 64 && blockZ >= 0 && blockZ < 128) {
+                                    delete state.world[`${blockX},${blockY},${blockZ}`];
+                                    state.solidBlocks.delete(`${blockX},${blockY},${blockZ}`);
+                                }
+                            }
+                        }
+                    }
+                }
+                
+                // Move cave
+                const dir = directions[Math.floor(Math.random() * directions.length)];
+                currentX += dir.x * (1 + Math.random());
+                currentY += dir.y * (1 + Math.random());
+                currentZ += dir.z * (1 + Math.random);
+            }
+        }
+
+        function getGroundHeight(x, z) {
+            for (let y = 63; y >= 0; y--) {
+                if (state.world[`${x},${y},${z}`] && state.world[`${x},${y},${z}`] !== 'air') {
+                    return y;
+                }
+            }
+            return 0;
+        }
+
+        // Chunk loading and meshing
+        function loadChunksAroundPlayer() {
+            const playerPos = state.camera.position;
+            const chunkSize = 16;
+            const viewDistance = 4;
+            
+            for (let x = -viewDistance; x <= viewDistance; x++) {
+                for (let z = -viewDistance; z <= viewDistance; z++) {
+                    const chunkX = Math.floor((playerPos.x + x * chunkSize) / chunkSize);
+                    const chunkZ = Math.floor((playerPos.z + z * chunkSize) / chunkSize);
+                    const chunkKey = `${chunkX},${chunkZ}`;
+                    
+                    if (!state.loadedChunks.has(chunkKey)) {
+                        loadChunk(chunkX, chunkZ);
+                        state.loadedChunks.add(chunkKey);
+                    }
+                }
+            }
+        }
+
+        function loadChunk(chunkX, chunkZ) {
+            const chunkSize = 16;
+            const geometry = new THREE.BufferGeometry();
+            const vertices = [];
+            const normals = [];
+            const uvs = [];
+            const indices = [];
+            const materials = [];
+            
+            // Generate chunk mesh with face culling
+            for (let x = 0; x < chunkSize; x++) {
+                for (let y = 0; y < 64; y++) {
+                    for (let z = 0; z < chunkSize; z++) {
+                        const blockX = chunkX * chunkSize + x;
+                        const blockZ = chunkZ * chunkSize + z;
+                        const blockKey = `${blockX},${y},${blockZ}`;
+                        const blockType = state.world[blockKey];
+                        
+                        if (blockType && BLOCKS[blockType] && BLOCKS[blockType].solid) {
+                            addBlockToMesh(vertices, normals, uvs, indices, materials, 
+                                          x, y, z, blockType, blockKey);
+                        }
+                    }
+                }
+            }
+            
+            // Create mesh
+            geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+            geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+            geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+            geometry.setIndex(indices);
+            
+            const chunkMesh = new THREE.Mesh(geometry, materials);
+            chunkMesh.position.set(chunkX * chunkSize, 0, chunkZ * chunkSize);
+            chunkMesh.castShadow = true;
+            chunkMesh.receiveShadow = true;
+            state.scene.add(chunkMesh);
+            
+            state.chunks[`${chunkX},${chunkZ}`] = chunkMesh;
+        }
+
+        function addBlockToMesh(vertices, normals, uvs, indices, materials, x, y, z, blockType, blockKey) {
+            const block = BLOCKS[blockType];
+            const materialIndex = materials.findIndex(m => m.map === state.textureAtlas);
+            
+            if (materialIndex === -1) {
+                materials.push(new THREE.MeshLambertMaterial({ 
+                    map: state.textureAtlas,
+                    transparent: block.transparent || false,
+                    opacity: block.transparent ? 0.8 : 1
+                }));
+            }
+            
+            const localMaterialIndex = materials.findIndex(m => m.map === state.textureAtlas);
+            
+            // Add faces (only visible ones)
+            const faces = getBlockFaces(x, y, z, blockKey);
+            
+            faces.forEach(face => {
+                const faceVertices = face.vertices;
+                const faceUVs = face.uvs;
+                
+                const baseIndex = vertices.length / 3;
+                
+                faceVertices.forEach(v => {
+                    vertices.push(v.x, v.y, v.z);
+                    normals.push(face.normal.x, face.normal.y, face.normal.z);
+                });
+                
+                faceUVs.forEach(uv => {
+                    uvs.push(uv.x, uv.y);
+                });
+                
+                indices.push(baseIndex, baseIndex + 1, baseIndex + 2);
+                indices.push(baseIndex + 2, baseIndex + 1, baseIndex + 3);
+            });
+        }
+
+        function getBlockFaces(x, y, z, blockKey) {
+            const faces = [];
+            const block = BLOCKS[state.world[blockKey]];
+            
+            // Check each face for visibility
+            const directions = [
+                { dir: new THREE.Vector3(1, 0, 0), normal: new THREE.Vector3(1, 0, 0), uv: [[0,0],[0,1],[1,1],[1,0]] },
+                { dir: new THREE.Vector3(-1, 0, 0), normal: new THREE.Vector3(-1, 0, 0), uv: [[1,0],[1,1],[0,1],[0,0]] },
+                { dir: new THREE.Vector3(0, 1, 0), normal: new THREE.Vector3(0, 1, 0), uv: [[0,0],[1,0],[1,1],[0,1]] },
+                { dir: new THREE.Vector3(0, -1, 0), normal: new THREE.Vector3(0, -1, 0), uv: [[0,1],[0,0],[1,0],[1,1]] },
+                { dir: new THREE.Vector3(0, 0, 1), normal: new THREE.Vector3(0, 0, 1), uv: [[0,0],[0,1],[1,1],[1,0]] },
+                { dir: new THREE.Vector3(0, 0, -1), normal: new THREE.Vector3(0, 0, -1), uv: [[1,0],[1,1],[0,1],[0,0]] }
+            ];
+            
+            directions.forEach(face => {
+                const neighborX = x + face.dir.x;
+                const neighborY = y + face.dir.y;
+                const neighborZ = z + face.dir.z;
+                const neighborKey = `${neighborX},${neighborY},${neighborZ}`;
+                
+                if (!state.world[neighborKey] || !BLOCKS[state.world[neighborKey]].solid) {
+                    const vertices = [
+                        new THREE.Vector3(x, y, z),
+                        new THREE.Vector3(x + 1, y, z),
+                        new THREE.Vector3(x + 1, y + 1, z),
+                        new THREE.Vector3(x, y + 1, z)
+                    ];
+                    
+                    if (face.dir.z !== 0) {
+                        vertices[0].z = z + face.dir.z;
+                        vertices[1].z = z + face.dir.z;
+                        vertices[2].z = z + face.dir.z;
+                        vertices[3].z = z + face.dir.z;
+                    } else if (face.dir.y !== 0) {
+                        vertices[2].y = y + face.dir.y;
+                        vertices[3].y = y + face.dir.y;
+                    } else if (face.dir.x !== 0) {
+                        vertices[1].x = x + face.dir.x;
+                        vertices[2].x = x + face.dir.x;
+                        vertices[3].x = x + face.dir.x;
+                    }
+                    
+                    faces.push({
+                        vertices: vertices,
+                        normal: face.normal,
+                        uvs: face.uv
+                    });
+                }
+            });
+            
+            return faces;
+        }
+
+        // Player physics and controls
+        function updatePlayer(delta) {
+            const player = state.player;
+            const camera = state.camera;
+            
+            // Movement
+            const moveVector = new THREE.Vector3();
+            const speed = state.controls.isLocked ? (state.mode === 'creative' ? 20 : 5) : 3;
+            
+            if (state.keys.w) moveVector.z -= 1;
+            if (state.keys.s) moveVector.z += 1;
+            if (state.keys.a) moveVector.x -= 1;
+            if (state.keys.d) moveVector.x += 1;
+            
+            moveVector.normalize();
+            moveVector.multiplyScalar(speed * delta);
+            
+            // Apply camera rotation to movement
+            if (state.controls.isLocked) {
+                moveVector.applyQuaternion(camera.quaternion);
+                moveVector.y = 0;
+            }
+            
+            // Apply movement
+            player.velocity.x = moveVector.x;
+            player.velocity.z = moveVector.z;
+            
+            // Gravity
+            if (!player.onGround && state.mode === 'survival') {
+                player.velocity.y -= 30 * delta;
+            }
+            
+            // Jumping
+            if (state.keys.space && player.onGround) {
+                player.velocity.y = 8;
+                player.onGround = false;
+            }
+            
+            // Update position
+            const newPosition = player.position.clone().add(player.velocity.clone().multiplyScalar(delta));
+            
+            // Collision detection
+            if (checkCollision(newPosition)) {
+                player.position.copy(newPosition);
+                player.onGround = false;
+                
+                // Check ground collision
+                const groundCheck = new THREE.Vector3(player.position.x, player.position.y - 0.5, player.position.z);
+                if (checkBlockCollision(groundCheck)) {
+                    player.onGround = true;
+                    player.velocity.y = 0;
+                }
+            } else {
+                // Collision response
+                if (checkBlockCollision(new THREE.Vector3(player.position.x, player.position.y, player.position.z + player.velocity.z * delta))) {
+                    player.velocity.z = 0;
+                }
+                if (checkBlockCollision(new THREE.Vector3(player.position.x + player.velocity.x * delta, player.position.y, player.position.z))) {
+                    player.velocity.x = 0;
+                }
+            }
+            
+            // Update camera position
+            camera.position.copy(player.position);
+            
+            // Update controls target
+            if (!state.controls.isLocked && state.controls) {
+                state.controls.target.copy(player.position);
+            }
+        }
+
+        function checkCollision(position) {
+            const playerSize = 0.6;
+            const playerHeight = 1.8;
+            
+            // Check corners
+            const corners = [
+                new THREE.Vector3(-playerSize, 0, -playerSize),
+                new THREE.Vector3(playerSize, 0, -playerSize),
+                new THREE.Vector3(playerSize, playerHeight, -playerSize),
+                new THREE.Vector3(-playerSize, playerHeight, -playerSize),
+                new THREE.Vector3(-playerSize, 0, playerSize),
+                new THREE.Vector3(playerSize, 0, playerSize),
+                new THREE.Vector3(playerSize, playerHeight, playerSize),
+                new THREE.Vector3(-playerSize, playerHeight, playerSize)
+            ];
+            
+            for (let corner of corners) {
+                const worldPos = position.clone().add(corner);
+                if (checkBlockCollision(worldPos)) {
+                    return false;
+                }
+            }
+            
+            return true;
+        }
+
+        function checkBlockCollision(position) {
+            const blockX = Math.floor(position.x);
+            const blockY = Math.floor(position.y);
+            const blockZ = Math.floor(position.z);
+            
+            return state.world[`${blockX},${blockY},${blockZ}`] && BLOCKS[state.world[`${blockX},${blockY},${blockZ}`]].solid;
+        }
+
+        // Raycasting
+        function updateRaycaster() {
+            const camera = state.camera;
+            const direction = new THREE.Vector3();
+            camera.getWorldDirection(direction);
+            
+            state.raycaster.set(camera.position, direction);
+            
+            const intersects = state.raycaster.intersectObjects(state.scene.children, true);
+            
+            if (intersects.length > 0) {
+                const intersect = intersects[0];
+                const point = intersect.point;
+                const normal = intersect.face.normal;
+                
+                const blockX = Math.floor(point.x);
+                const blockY = Math.floor(point.y);
+                const blockZ = Math.floor(point.z);
+                
+                state.selectedBlock = { x: blockX, y: blockY, z: blockZ, normal };
+            } else {
+                state.selectedBlock = null;
+            }
+        }
+
+        // Block breaking and placing
+        function breakBlock() {
+            if (!state.selectedBlock || state.mode === 'creative') return;
+            
+            const { x, y, z } = state.selectedBlock;
+            const blockKey = `${x},${y},${z}`;
+            const blockType = state.world[blockKey];
+            
+            if (blockType && BLOCKS[blockType].solid) {
+                state.breakingBlock = blockKey;
+                state.breakProgress = 0;
+                
+                // Start breaking animation
+                const breakInterval = setInterval(() => {
+                    state.breakProgress += 0.1;
+                    
+                    if (state.breakProgress >= 1) {
+                        clearInterval(breakInterval);
+                        completeBlockBreak(blockKey, blockType);
+                    }
+                }, 100);
+            }
+        }
+
+        function completeBlockBreak(blockKey, blockType) {
+            delete state.world[blockKey];
+            state.solidBlocks.delete(blockKey);
+            
+            // Create item drop
+            createItemDrop(blockType, state.selectedBlock.x, state.selectedBlock.y, state.selectedBlock.z);
+            
+            // Play sound
+            playSound('break');
+            
+            // Rebuild affected chunks
+            rebuildChunksAroundBlock(state.selectedBlock.x, state.selectedBlock.y, state.selectedBlock.z);
+        }
+
+        function placeBlock() {
+            if (!state.selectedBlock || state.mode === 'creative') return;
+            
+            const { x, y, z, normal } = state.selectedBlock;
+            const placeX = x + normal.x;
+            const placeY = y + normal.y;
+            const placeZ = z + normal.z;
+            
+            // Check if position is valid
+            if (placeX < 0 || placeX >= 128 || placeY < 0 || placeY >= 64 || placeZ < 0 || placeZ >= 128) return;
+            
+            // Check if position is occupied
+            if (state.world[`${placeX},${placeY},${placeZ}`]) return;
+            
+            // Check if placing inside player
+            const playerPos = state.player.position;
+            if (Math.abs(placeX - playerPos.x) < 0.8 && Math.abs(placeY - playerPos.y) < 1.8 && Math.abs(placeZ - playerPos.z) < 0.8) return;
+            
+            // Place block
+            const blockType = state.inventory[state.hotbar];
+            if (blockType && BLOCKS[blockType]) {
+                state.world[`${placeX},${placeY},${placeZ}`] = blockType;
+                state.solidBlocks.add(`${placeX},${placeY},${placeZ}`);
+                
+                playSound('place');
+                rebuildChunksAroundBlock(placeX, placeY, placeZ);
+            }
+        }
+
+        function createItemDrop(itemType, x, y, z) {
+            const itemDrop = {
+                position: new THREE.Vector3(x, y + 0.5, z),
+                velocity: new THREE.Vector3(
+                    (Math.random() - 0.5) * 5,
+                    Math.random() * 5 + 2,
+                    (Math.random() - 0.5) * 5
+                ),
+                type: itemType,
+                mesh: null
+            };
+            
+            // Create visual representation
+            const geometry = new THREE.BoxGeometry(0.3, 0.3, 0.3);
+            const material = new THREE.MeshLambertMaterial({ color: 0xffffff });
+            itemDrop.mesh = new THREE.Mesh(geometry, material);
+            itemDrop.mesh.position.copy(itemDrop.position);
+            state.scene.add(itemDrop.mesh);
+            
+            state.itemDrops.push(itemDrop);
+        }
+
+        // Crafting system
+        function craftItem(recipe) {
+            const inventory = state.inventory;
+            const hotbar = state.hotbar;
+            
+            // Check if recipe can be crafted
+            let canCraft = true;
+            const required = {};
+            
+            recipe.input.forEach((item, index) => {
+                if (!inventory[index] || inventory[index] !== item) {
+                    canCraft = false;
+                } else {
+                    required[item] = (required[item] || 0) + 1;
+                }
+            });
+            
+            if (!canCraft) return false;
+            
+            // Craft item
+            inventory[hotbar] = recipe.output;
+            
+            // Play sound
+            playSound('craft');
+            
+            return true;
+        }
+
+        // Mob system
+        function spawnMobs() {
+            const mobTypes = ['zombie', 'skeleton', 'pig', 'sheep'];
+            
+            for (let i = 0; i < 10; i++) {
+                const x = Math.random() * 128;
+                const z = Math.random() * 128;
+                const y = getGroundHeight(x, z) + 1;
+                
+                const mobType = mobTypes[Math.floor(Math.random() * mobTypes.length)];
+                const mob = {
+                    type: mobType,
+                    position: new THREE.Vector3(x, y, z),
+                    velocity: new THREE.Vector3(),
+                    health: mobType === 'zombie' || mobType === 'skeleton' ? 20 : 10,
+                    mesh: null
+                };
+                
+                // Create mob mesh
+                const geometry = new THREE.BoxGeometry(0.6, 1.8, 0.6);
+                const material = new THREE.MeshLambertMaterial({ 
+                    color: mobType === 'zombie' ? 0x00ff00 : 
+                           mobType === 'skeleton' ? 0xffffff : 
+                           mobType === 'pig' ? 0xff0000 : 0x0000ff 
+                });
+                mob.mesh = new THREE.Mesh(geometry, material);
+                mob.mesh.position.copy(mob.position);
+                state.scene.add(mob.mesh);
+                
+                state.mobs.push(mob);
+            }
+        }
+
+        // Audio system
+        function setupAudio() {
+            try {
+                state.audioContext = new (window.AudioContext || window.webkitAudioContext)();
+            } catch (e) {
+                console.log('Audio not supported');
+            }
+        }
+
+        function playSound(type) {
+            if (!state.audioContext) return;
+            
+            const oscillator = state.audioContext.createOscillator();
+            const gainNode = state.audioContext.createGain();
+            
+            oscillator.connect(gainNode);
+            gainNode.connect(state.audioContext.destination);
+            
+            switch (type) {
+                case 'break':
+                    oscillator.frequency.value = 200;
+                    gainNode.gain.value = 0.1;
+                    break;
+                case 'place':
+                    oscillator.frequency.value = 400;
+                    gainNode.gain.value = 0.1;
+                    break;
+                case 'step':
+                    oscillator.frequency.value = 100;
+                    gainNode.gain.value = 0.05;
+                    break;
+                case 'hit':
+                    oscillator.frequency.value = 150;
+                    gainNode.gain.value = 0.2;
+                    break;
+            }
+            
+            oscillator.start();
+            oscillator.stop(state.audioContext.currentTime + 0.1);
+        }
+
+        // UI setup
+        function setupUI() {
+            // Hotbar
+            const hotbarEl = document.getElementById('hotbar');
+            for (let i = 0; i < 9; i++) {
+                const slot = document.createElement('div');
+                slot.className = 'slot';
+                slot.textContent = i + 1;
+                slot.onclick = () => {
+                    state.hotbar = i;
+                    updateHotbarUI();
+                };
+                hotbarEl.appendChild(slot);
+            }
+            updateHotbarUI();
+            
+            // Mode toggle
+            document.getElementById('mode-btn').onclick = () => {
+                state.mode = state.mode === 'survival' ? 'creative' : 'survival';
+                document.getElementById('mode-btn').textContent = state.mode === 'survival' ? 'Creative' : 'Survival';
+            };
+            
+            // Time toggle
+            document.getElementById('time-btn').onclick = () => {
+                const times = [0, 0.25, 0.5, 0.75];
+                const currentIndex = times.indexOf(state.timeOfDay);
+                state.timeOfDay = times[(currentIndex + 1) % times.length];
+                updateSky();
+            };
+            
+            // New world
+            document.getElementById('new-world').onclick = () => {
+                state.seed = Math.random() * 1000000;
+                state.world = {};
+                state.solidBlocks.clear();
+                state.loadedChunks.clear();
+                
+                // Clear scene
+                while (state.scene.children.length > 0) {
+                    state.scene.remove(state.scene.children[0]);
+                }
+                
+                // Re-add lighting
+                state.scene.add(new THREE.AmbientLight(0x404040, 0.5));
+                
+                // Regenerate world
+                generateWorld();
+            };
+        }
+
+        function updateHotbarUI() {
+            const slots = document.querySelectorAll('.slot');
+            slots.forEach((slot, index) => {
+                slot.classList.toggle('selected', index === state.hotbar);
+                slot.textContent = state.inventory[index] ? BLOCKS[state.inventory[index]].id : index + 1;
+            });
+        }
+
+        // Sky and lighting
+        function updateSky() {
+            const time = state.timeOfDay;
+            let skyColor, fogColor;
+            
+            if (time < 0.25) { // Dawn
+                skyColor = new THREE.Color(0xff7f50);
+                fogColor = new THREE.Color(0xffa07a);
+            } else if (time < 0.5) { // Day
+                skyColor = new THREE.Color(0x87ceeb);
+                fogColor = new THREE.Color(0x87ceeb);
+            } else if (time < 0.75) { // Sunset
+                skyColor = new THREE.Color(0xff4500);
+                fogColor = new THREE.Color(0xff6347);
+            } else { // Night
+                skyColor = new THREE.Color(0x191970);
+                fogColor = new THREE.Color(0x000080);
+            }
+            
+            state.scene.fog.color = fogColor;
+            state.renderer.setClearColor(skyColor);
+            
+            // Update sun/moon position
+            const sunAngle = time * Math.PI * 2;
+            const sunHeight = Math.sin(sunAngle) * 100;
+            const sunX = Math.cos(sunAngle) * 100;
+            const sunZ = Math.cos(sunAngle) * 100;
+            
+            // Update ambient light
+            const ambientIntensity = 0.5 + Math.sin(sunAngle) * 0.3;
+            state.scene.children[0].intensity = ambientIntensity;
+        }
+
+        // Event listeners
+        function setupEventListeners(orbitControls) {
+            // Keyboard controls
+            state.keys = {};
+            
+            document.addEventListener('keydown', (e) => {
+                state.keys[e.key.toLowerCase()] = true;
+                
+                if (e.key === 'e') {
+                    showInventory();
+                }
+                
+                if (e.key >= '1' && e.key <= '9') {
+                    state.hotbar = parseInt(e.key) - 1;
+                    updateHotbarUI();
+                }
+            });
+            
+            document.addEventListener('keyup', (e) => {
+                state.keys[e.key.toLowerCase()] = false;
+            });
+            
+            // Mouse controls
+            let mouseDown = false;
+            
+            state.renderer.domElement.addEventListener('mousedown', (e) => {
+                if (e.button === 0) { // Left click
+                    mouseDown = true;
+                    if (!state.controls.isLocked) {
+                        orbitControls.enabled = false;
+                        state.controls.lock();
+                    }
+                    breakBlock();
+                } else if (e.button === 2) { // Right click
+                    placeBlock();
+                }
+            });
+            
+            state.renderer.domElement.addEventListener('mouseup', (e) => {
+                mouseDown = false;
+            });
+            
+            // Prevent context menu
+            state.renderer.domElement.addEventListener('contextmenu', (e) => {
+                e.preventDefault();
+            });
+            
+            // Window resize
+            window.addEventListener('resize', () => {
+                state.camera.aspect = window.innerWidth / window.innerHeight;
+                state.camera.updateProjectionMatrix();
+                state.renderer.setSize(window.innerWidth, window.innerHeight);
+            });
+        }
+
+        // Inventory system
+        function showInventory() {
+            const message = document.getElementById('message');
+            message.style.display = 'block';
+            message.innerHTML = `
+                <h3>Inventory</h3>
+                <div>Press E to close</div>
+                <div>Items: ${state.inventory.filter(i => i).length}/36</div>
+            `;
+            
+            setTimeout(() => {
+                message.style.display = 'none';
+            }, 2000);
+        }
+
+        // Main animation loop
+        function animate() {
+            requestAnimationFrame(animate);
+            
+            const delta = state.clock.getDelta();
+            
+            // Update FPS
+            const currentTime = performance.now();
+            if (currentTime - state.lastTime >= 1000) {
+                state.fps = Math.round(1000 / (currentTime - state.lastTime) * 60);
+                state.lastTime = currentTime;
+                document.getElementById('fps').textContent = state.fps;
+            }
+            
+            // Update player
+            updatePlayer(delta);
+            
+            // Update raycaster
+            updateRaycaster();
+            
+            // Update chunks
+            loadChunksAroundPlayer();
+            
+            // Update mobs
+            updateMobs(delta);
+            
+            // Update item drops
+            updateItemDrops(delta);
+            
+            // Update UI
+            updateUI();
+            
+            // Render
+            state.renderer.render(state.scene, state.camera);
+        }
+
+        function updateMobs(delta) {
+            state.mobs.forEach(mob => {
+                // Simple AI: move towards player if hostile
+                if (mob.type === 'zombie' || mob.type === 'skeleton') {
+                    const distance = mob.position.distanceTo(state.camera.position);
+                    
+                    if (distance < 20) {
+                        const direction = state.camera.position.clone().sub(mob.position).normalize();
+                        mob.velocity.x = direction.x * 2;
+                        mob.velocity.z = direction.z * 2;
+                    }
+                }
+                
+                // Update position
+                mob.position.add(mob.velocity.clone().multiplyScalar(delta));
+                mob.mesh.position.copy(mob.position);
+                
+                // Apply gravity
+                mob.velocity.y -= 30 * delta;
+                if (mob.position.y < 0) {
+                    mob.position.y = 0;
+                    mob.velocity.y = 0;
+                }
+            });
+        }
+
+        function updateItemDrops(delta) {
+            state.itemDrops = state.itemDrops.filter(drop => {
+                // Update position
+                drop.position.add(drop.velocity.clone().multiplyScalar(delta));
+                drop.velocity.y -= 30 * delta;
+                drop.mesh.position.copy(drop.position);
+                
+                // Check pickup
+                const distance = drop.position.distanceTo(state.camera.position);
+                if (distance < 2) {
+                    // Add to inventory
+                    for (let i = 0; i < state.inventory.length; i++) {
+                        if (!state.inventory[i]) {
+                            state.inventory[i] = drop.type;
+                            break;
+                        }
+                    }
+                    
+                    state.scene.remove(drop.mesh);
+                    return false;
+                }
+                
+                return true;
+            });
+        }
+
+        function updateUI() {
+            // Update position
+            const pos = state.camera.position;
+            document.getElementById('pos').textContent = 
+                `${Math.floor(pos.x)}, ${Math.floor(pos.y)}, ${Math.floor(pos.z)}`;
+            
+            // Update biome
+            const biome = getBiomeAt(pos.x, pos.z);
+            document.getElementById('biome').textContent = biome;
+            
+            // Update time
+            const timeNames = ['Night', 'Dawn', 'Day', 'Sunset'];
+            const timeIndex = Math.floor(state.timeOfDay * 4) % 4;
+            document.getElementById('time').textContent = timeNames[timeIndex];
+            
+            // Update bars
+            document.getElementById('health-bar').style.width = `${state.health}%`;
+            document.getElementById('hunger-bar').style.width = `${state.hunger}%`;
+            document.getElementById('breath-bar').style.width = `${state.breath}%`;
+        }
+
+        function getBiomeAt(x, z) {
+            const noise = simplex2D(x * 0.01, z * 0.01, state.seed);
+            if (noise < -0.5) return 'Snowy Peaks';
+            if (noise < 0) return 'Forest';
+            if (noise < 0.5) return 'Plains';
+            return 'Desert';
+        }
+
+        function rebuildChunksAroundBlock(x, y, z) {
+            const chunkSize = 16;
+            const chunkX = Math.floor(x / chunkSize);
+            const chunkZ = Math.floor(z / chunkSize);
+            
+            // Remove old chunk
+            if (state.chunks[`${chunkX},${chunkZ}`]) {
+                state.scene.remove(state.chunks[`${chunkX},${chunkZ}`]);
+                delete state.chunks[`${chunkX},${chunkZ}`];
+            }
+            
+            // Reload chunk
+            loadChunk(chunkX, chunkZ);
+        }
+
+        // Initialize game
+        init();
+    </script>
+</body>
+</html>
