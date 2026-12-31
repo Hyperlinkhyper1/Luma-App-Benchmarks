@@ -1,0 +1,1884 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The cat, the dog and the golden hour: three ASCII animations</title>
+<style>
+:root { color-scheme: dark; --paper: rgb(8 7 13); --quiet: #8d87a6; --loud: #ffd9a0; }
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: var(--paper); }
+body { display: grid; grid-template-rows: minmax(0, 1fr) auto; font: 13px/1 "Cascadia Mono", Consolas, "SF Mono", Menlo, "DejaVu Sans Mono", monospace; color: var(--quiet); }
+main { display: grid; place-items: center; min-width: 0; min-height: 0; overflow: hidden; }
+canvas { display: block; }
+nav { display: flex; align-items: stretch; justify-content: center; gap: 4px clamp(6px, 2vw, 22px); height: 38px; padding: 0 10px 4px; }
+button { position: relative; margin: 0; padding: 0 6px; border: 0; background: none; font: inherit; color: inherit; cursor: pointer; white-space: nowrap; }
+button:hover { color: #fff; }
+button:focus-visible { outline: 1px solid var(--loud); outline-offset: -3px; }
+[data-film] { min-width: clamp(64px, 17vw, 200px); }
+[data-film]::after, [data-film] i { content: ""; position: absolute; left: 6px; right: 6px; bottom: 5px; height: 2px; background: #2b2740; }
+[data-film] i { z-index: 1; background: var(--loud); transform: scaleX(0); transform-origin: left; }
+[aria-current] { color: var(--loud); }
+#pause { width: 6.4em; }
+#clock { align-self: center; width: 5em; text-align: right; font-variant-numeric: tabular-nums; }
+@media (max-width: 620px) { nav { padding: 0 4px 4px; font-size: 11px; } #clock { display: none; } #pause { width: 5em; } }
+</style>
+</head>
+<body>
+<main><canvas id="picture" role="img" aria-label="Three short films drawn in ASCII characters: a cat wraps a snow globe for a dog, the two ride a rollercoaster, and they watch the golden hour together."></canvas></main>
+<nav aria-label="Films">
+<button type="button" id="pause">pause</button>
+<button type="button" data-film="0">christmas<i></i></button>
+<button type="button" data-film="1">rollercoaster<i></i></button>
+<button type="button" data-film="2">golden hour<i></i></button>
+<span id="clock">00/60</span>
+</nav>
+<script>
+'use strict';
+/* ====================================================================== *
+ *  1. SMALL MATHS
+ *  Nothing here is random and nothing remembers the frame before, so a
+ *  time always gives the same picture.
+ * ====================================================================== */
+const { PI, sin, cos, tan, abs, min, max, floor, ceil, round, sqrt, exp, pow, hypot, atan2, sign } = Math;
+const TAU = PI * 2;
+const clamp = (v, a = 0, b = 1) => (v < a ? a : v > b ? b : v);
+const mix = (a, b, k) => a + (b - a) * k;
+const ramp = (a, b, v) => clamp((v - a) / (b - a));
+const smooth = (a, b, v) => { const k = ramp(a, b, v); return k * k * (3 - 2 * k); };
+const fract = (v) => v - floor(v);
+const easeIn = (k) => k * k * k;
+const easeOut = (k) => 1 - pow(1 - k, 3);
+const easeBoth = (k) => (k < .5 ? 4 * k * k * k : 1 - pow(-2 * k + 2, 3) / 2);
+const overshoot = (k) => 1 + 2.7 * pow(k - 1, 3) + 1.7 * pow(k - 1, 2);
+
+// A number from 0 to 1 that belongs to a whole number (or to a pair).
+const rand = (n) => {
+  n = Math.imul((n | 0) ^ 0x5bd1e995, 0x85ebca6b);
+  n = Math.imul(n ^ (n >>> 13), 0xc2b2ae35);
+  n = Math.imul(n ^ (n >>> 16), 0x27d4eb2f);
+  return ((n ^ (n >>> 15)) >>> 0) / 4294967296;
+};
+const rand2 = (x, y) => rand(Math.imul(x | 0, 73856093) ^ Math.imul(y | 0, 19349663));
+
+// Smooth wandering value along a line, -1 to 1.
+const drift = (x, seed = 0) => {
+  const i = floor(x), f = x - i, k = f * f * (3 - 2 * f);
+  return mix(rand(i + seed * 7919), rand(i + 1 + seed * 7919), k) * 2 - 1;
+};
+
+// keys(t, [time, value], [time, value], ...) eases from key to key.
+const keys = (t, ...list) => {
+  if (t <= list[0][0]) return list[0][1];
+  for (let i = 1; i < list.length; i++) {
+    const [t1, v1, ease = easeBoth] = list[i];
+    if (t < t1) { const [t0, v0] = list[i - 1]; return mix(v0, v1, ease((t - t0) / (t1 - t0))); }
+  }
+  return list[list.length - 1][1];
+};
+const straight = (k) => k;
+
+// A square of cloudy noise that repeats, made once and then only looked up.
+const FOG = 256;
+const makeFog = (seed, octaves, first, fade) => {
+  const out = new Float32Array(FOG * FOG);
+  for (let o = 0, cells = first, amp = 1; o < octaves; o++, cells *= 2, amp *= fade) {
+    const grid = new Float32Array(cells * cells);
+    for (let i = 0; i < grid.length; i++) grid[i] = rand(i + (seed * 31 + o) * 100003);
+    for (let y = 0; y < FOG; y++) {
+      const gy = y / FOG * cells, iy = floor(gy), fy = gy - iy, ky = fy * fy * (3 - 2 * fy);
+      const r0 = iy * cells, r1 = ((iy + 1) % cells) * cells;
+      for (let x = 0; x < FOG; x++) {
+        const gx = x / FOG * cells, ix = floor(gx), fx = gx - ix, kx = fx * fx * (3 - 2 * fx), jx = (ix + 1) % cells;
+        out[y * FOG + x] += amp * mix(mix(grid[r0 + ix], grid[r0 + jx], kx), mix(grid[r1 + ix], grid[r1 + jx], kx), ky);
+      }
+    }
+  }
+  // spread the values evenly from 0 to 1, so that "more than .7" is three tenths of it
+  const order = Uint32Array.from(out.keys()).sort((a, b) => out[a] - out[b]);
+  for (let i = 0; i < order.length; i++) out[order[i]] = i / (order.length - 1);
+  return out;
+};
+const look = (fog, x, y) => {
+  const ix = floor(x), iy = floor(y), fx = x - ix, fy = y - iy;
+  const x0 = ix & 255, x1 = (ix + 1) & 255, y0 = (iy & 255) << 8, y1 = ((iy + 1) & 255) << 8;
+  const a = fog[y0 + x0], b = fog[y0 + x1], c = fog[y1 + x0], d = fog[y1 + x1];
+  const p = a + (b - a) * fx, q = c + (d - c) * fx;
+  return p + (q - p) * fy;
+};
+const fogSoft = makeFog(1, 5, 4, .5);
+const fogFine = makeFog(2, 4, 16, .6);
+
+/* ====================================================================== *
+ *  2. THE GRID
+ *  The picture is COLS x ROWS characters and nothing else. A scene first
+ *  paints on hidden samples, 4 x 6 for each character. Those are never
+ *  shown: they only decide which character fits best and in what colour.
+ * ====================================================================== */
+const COLS = 160, ROWS = 58, CELLS = COLS * ROWS;
+const SX = 4, SY = 6, PER = SX * SY;
+const W = COLS * SX, H = ROWS * SY;
+const TALL = 11 / 7;                         // a character is this much taller than wide
+const UX = SX, UY = SY / TALL;               // samples in one unit (a unit is one column)
+const HIGH = ROWS * TALL;                    // the picture is 160 x HIGH units
+
+const R = new Float32Array(W * H), G = new Float32Array(W * H), B = new Float32Array(W * H);
+const stuff = new Uint8Array(W * H);         // what a sample is made of, see STUFF
+const code = new Uint8Array(CELLS);          // the characters of this frame ...
+const ink = new Uint8ClampedArray(CELLS * 3);     // ... and their colours
+
+const wipe = (r = 0, g = 0, b = 0, m = 0) => { R.fill(r); G.fill(g); B.fill(b); stuff.fill(m); };
+
+/* ---------- where to draw: move, scale and turn, like on paper ---------- */
+let m0 = 1, m1 = 0, m2 = 0, m3 = 1, m4 = 0, m5 = 0;
+const kept = [];
+const save = () => { kept.push([m0, m1, m2, m3, m4, m5]); };
+const restore = () => { [m0, m1, m2, m3, m4, m5] = kept.pop(); };
+const home = () => { m0 = UX; m1 = 0; m2 = 0; m3 = UY; m4 = 0; m5 = 0; kept.length = 0; open(); };
+const move = (x, y) => { m4 += m0 * x + m2 * y; m5 += m1 * x + m3 * y; };
+const size = (x, y = x) => { m0 *= x; m1 *= x; m2 *= y; m3 *= y; };
+const turn = (a) => {
+  const c = cos(a), s = sin(a), a0 = m0, a1 = m1, a2 = m2, a3 = m3;
+  m0 = a0 * c + a2 * s; m1 = a1 * c + a3 * s; m2 = a2 * c - a0 * s; m3 = a3 * c - a1 * s;
+};
+const atX = (x, y) => m0 * x + m2 * y + m4;  // from drawing units to samples
+const atY = (x, y) => m1 * x + m3 * y + m5;
+
+/* ---------- a round window that drawing can be kept inside ---------- */
+const left = new Int16Array(H), right = new Int16Array(H);
+const open = () => { left.fill(0); right.fill(W - 1); };
+const within = (x, y, r) => {
+  const cx = atX(x, y), cy = atY(x, y), k = sqrt(abs(m0 * m3 - m1 * m2) / (UX * UY)), rx = r * k * UX, ry = r * k * UY;
+  for (let i = 0; i < H; i++) {
+    const d = (i + .5 - cy) / ry, w = d * d < 1 ? sqrt(1 - d * d) * rx : -1;
+    left[i] = w < 0 ? W : max(0, ceil(cx - w - .5));
+    right[i] = w < 0 ? -1 : min(W - 1, floor(cx + w - .5));
+  }
+};
+
+/* ---------- filling shapes ---------- */
+// A paint is [r, g, b] or a function (x, y) that leaves its colour in pr, pg, pb.
+let pr = 0, pg = 0, pb = 0;
+const hits = new Float32Array(128);
+let pts = new Float32Array(4096);
+
+let cloak = null;                              // when set, everything is drawn in this one colour
+let nearer = false;                            // when set, solid things stand in front of lights and spray
+const line = (y, xa, xb, paint, m, a) => {
+  if (cloak) paint = cloak;
+  if (nearer && m === 1) m = 12;
+  if (xa < left[y]) xa = left[y];
+  if (xb > right[y]) xb = right[y];
+  let i = y * W + xa;
+  const end = y * W + xb;
+  if (typeof paint === 'function') {
+    for (let x = xa; i <= end; i++, x++) {
+      paint(x, y);
+      if (a >= 1) { R[i] = pr; G[i] = pg; B[i] = pb; } else { R[i] += (pr - R[i]) * a; G[i] += (pg - G[i]) * a; B[i] += (pb - B[i]) * a; }
+      if (m >= 0) stuff[i] = m;
+    }
+    return;
+  }
+  const r = paint[0], g = paint[1], b = paint[2];
+  if (a >= 1) for (; i <= end; i++) { R[i] = r; G[i] = g; B[i] = b; if (m >= 0) stuff[i] = m; }
+  else for (; i <= end; i++) { R[i] += (r - R[i]) * a; G[i] += (g - G[i]) * a; B[i] += (b - B[i]) * a; if (m >= 0) stuff[i] = m; }
+};
+
+const fillSamples = (n, paint, m, a) => {
+  let lo = 1e9, hi = -1e9;
+  for (let i = 1; i < n * 2; i += 2) { if (pts[i] < lo) lo = pts[i]; if (pts[i] > hi) hi = pts[i]; }
+  const y1 = min(H - 1, floor(hi - .5));
+  for (let y = max(0, ceil(lo - .5)); y <= y1; y++) {
+    const at = y + .5;
+    let k = 0;
+    for (let i = 0, j = n * 2 - 2; i < n * 2; j = i, i += 2) {
+      const a0 = pts[j + 1], b0 = pts[i + 1];
+      if ((a0 <= at) !== (b0 <= at) && k < 128) {
+        const x = pts[j] + (at - a0) / (b0 - a0) * (pts[i] - pts[j]);
+        let q = k++;
+        while (q > 0 && hits[q - 1] > x) { hits[q] = hits[q - 1]; q--; }
+        hits[q] = x;
+      }
+    }
+    for (let q = 0; q + 1 < k; q += 2) line(y, ceil(hits[q] - .5), floor(hits[q + 1] - .5), paint, m, a);
+  }
+};
+
+const fill = (list, paint, m = 1, a = 1) => {
+  const n = list.length >> 1;
+  if (pts.length < list.length) pts = new Float32Array(list.length * 2);
+  for (let i = 0; i < n; i++) { const x = list[i * 2], y = list[i * 2 + 1]; pts[i * 2] = atX(x, y); pts[i * 2 + 1] = atY(x, y); }
+  fillSamples(n, paint, m, a);
+};
+const box = (x, y, w, h, paint, m, a) => fill([x, y, x + w, y, x + w, y + h, x, y + h], paint, m, a);
+
+const ROUND = 40;
+const oval = (x, y, rx, ry, paint, m = 1, a = 1, tilt = 0) => {
+  const c = cos(tilt), s = sin(tilt);
+  for (let i = 0; i < ROUND; i++) {
+    const u = cos(i / ROUND * TAU) * rx, v = sin(i / ROUND * TAU) * ry, px = x + u * c - v * s, py = y + u * s + v * c;
+    pts[i * 2] = atX(px, py); pts[i * 2 + 1] = atY(px, py);
+  }
+  fillSamples(ROUND, paint, m, a);
+};
+
+// A line with a width at both ends. Never thinner than one sample, so it stays in one piece.
+const stroke = (x0, y0, x1, y1, w0, w1, paint, m = 1, a = 1) => {
+  const ax = atX(x0, y0), ay = atY(x0, y0), bx = atX(x1, y1), by = atY(x1, y1);
+  const k = sqrt(abs(m0 * m3 - m1 * m2)), h0 = max(.55, w0 * k / 2), h1 = max(.55, w1 * k / 2);
+  let dx = bx - ax, dy = by - ay;
+  const d = hypot(dx, dy) || 1;
+  dx /= d; dy /= d;
+  pts[0] = ax - dy * h0; pts[1] = ay + dx * h0; pts[2] = bx - dy * h1; pts[3] = by + dx * h1;
+  pts[4] = bx + dy * h1; pts[5] = by - dx * h1; pts[6] = ax + dy * h0; pts[7] = ay - dx * h0;
+  fillSamples(4, paint, m, a);
+};
+const strokes = (list, w0, w1, paint, m, a) => {
+  const n = (list.length >> 1) - 1;
+  for (let i = 0; i < n; i++) stroke(list[i * 2], list[i * 2 + 1], list[i * 2 + 2], list[i * 2 + 3], mix(w0, w1, i / n), mix(w0, w1, (i + 1) / n), paint, m, a);
+};
+
+// Draws something with a dark edge all around, so that it stands out from a busy background.
+const outlined = (wide, figure, c = [.05, .03, .04]) => {
+  cloak = c;
+  for (let i = 0; i < 8; i++) { save(); move(cos(i / 8 * TAU) * wide, sin(i / 8 * TAU) * wide); figure(); restore(); }
+  cloak = null;
+  figure();
+};
+
+// Turns the drawing language "M x y L x y Q x y x y C x y x y x y Z" into points, once.
+const drawn = new Map();
+const path = (text) => {
+  let out = drawn.get(text);
+  if (out) return out;
+  out = [];
+  const word = text.match(/[MLQCZ]|-?\d*\.?\d+/g);
+  let x = 0, y = 0, op = 'L', i = 0;
+  const num = () => +word[i++];
+  while (i < word.length) {
+    if (/[A-Z]/.test(word[i])) op = word[i++];
+    if (op === 'Z') continue;
+    if (op === 'M' || op === 'L') { x = num(); y = num(); out.push(x, y); continue; }
+    const p = op === 'Q' ? [num(), num(), num(), num()] : [num(), num(), num(), num(), num(), num()];
+    for (let s = 1; s <= 10; s++) {
+      const k = s / 10, q = 1 - k;
+      if (op === 'Q') out.push(q * q * x + 2 * q * k * p[0] + k * k * p[2], q * q * y + 2 * q * k * p[1] + k * k * p[3]);
+      else out.push(q * q * q * x + 3 * q * q * k * p[0] + 3 * q * k * k * p[2] + k * k * k * p[4], q * q * q * y + 3 * q * q * k * p[1] + 3 * q * k * k * p[3] + k * k * k * p[5]);
+    }
+    x = p[p.length - 2]; y = p[p.length - 1];
+  }
+  drawn.set(text, out);
+  return out;
+};
+const draw = (text, paint, m, a) => fill(path(text), paint, m, a);
+
+/* ====================================================================== *
+ *  3. FROM SAMPLES TO CHARACTERS
+ * ====================================================================== */
+// Which characters may stand for what: first the ones that shade an even patch,
+// then the ones that may draw an edge. Every one is printable ASCII (32-126).
+// airy: high for light on dark, where few characters mean little light; low for
+// solid things, which stay dense and go dark in colour.
+// rough: how much the characters differ from place to place.
+const LINES = " .,'`\"^~-_=+*:;!|/\\()[]{}<>", SOLID = LINES + 'oO0xXvVyYTLJ7jltfPbdqpnu%&#@8MW';
+const STUFF = [
+  { airy: 1.2, rough: .10, shades: ' .,:;-~=+*xoO%#@', edges: SOLID },                 // 0 nothing special
+  { airy: .70, rough: .08, shades: ' .,:;~=+*ox%8#&@', edges: SOLID },                 // 1 solid things
+  { airy: 1.35, rough: .05, shades: " .':;~+*ox%8#@", edges: " .,'`\"^~-_=+*:;/\\oxsz%&8#@" },   // 2 sky and cloud
+  { airy: 1.35, rough: 0, shades: ' ._-~=z%#@', edges: ' .,_-~=^zs%#@' },              // 3 water
+  { airy: 1.1, rough: .34, shades: " .',:;*coO0@", edges: LINES + 'oO0%8@' },          // 4 snow
+  { airy: .62, rough: .10, shades: " .,';^+*x%&8#@", edges: LINES + 'vVyYxX%&8#@$' },  // 5 leaves
+  { airy: .75, rough: .08, shades: ' .-_=+%H#@', edges: LINES + 'TLJFEHI#%@' },        // 6 wood, stone, walls
+  { airy: .70, rough: .20, shades: ' .,:;!|)(lIJtfY#', edges: LINES + 'vVyYlIJ7Ltfuncr' },          // 7 fur
+  { airy: .70, rough: 0, shades: ' .,;/', edges: ' .,;/' },                            // 8 a field of grass, see goldenHour
+  { airy: .70, rough: .12, shades: ' .:;!|lIH#', edges: LINES + 'TLJFEHIl#' },         // 9 bark
+  { airy: .66, rough: .26, shades: ' .,;/zZ%@', edges: LINES + 'zZvyY%@' },            // 10 needles that hang to the left
+  { airy: .66, rough: .26, shades: ' .,;\\sS%@', edges: LINES + 'sSvyY%@' },         // 11 and to the right
+  { airy: .70, rough: .10, shades: ' .,:;~=+*ox%8#&@', edges: SOLID },                 // 12 solid, and in front of every light
+  { airy: 1, rough: 0, shades: ' .', edges: ' .' },                                    // 13 a board for writing on
+];
+
+const FONT = '"Cascadia Mono", Consolas, "SF Mono", Menlo, "DejaVu Sans Mono", "Liberation Mono", "Courier New", monospace';
+const WEIGHT = 700;
+const shape = new Float32Array(128 * PER);    // how much ink each character has in each sample
+const weight = new Float32Array(128);         // how much ink it has in all, 1 for the darkest
+const square = new Float32Array(128);
+const edges = STUFF.map((m) => Uint8Array.from(m.edges, (c) => c.charCodeAt(0)));
+const STEPS = 64;
+const ladders = STUFF.map(() => new Uint8Array(STEPS * 2));   // for each darkness, two characters that suit it
+
+// Puts one character in the middle of a cell of any size.
+const setGlyph = (ctx, w, h) => {
+  ctx.font = `${WEIGHT} 100px ${FONT}`;
+  const wide = ctx.measureText('M').width / 100, px = w / wide;
+  ctx.font = `${WEIGHT} ${px}px ${FONT}`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillStyle = '#fff';
+  // the underscore sits on the bottom edge, everything else follows from that
+  return h - ctx.measureText('_').actualBoundingBoxDescent;
+};
+
+const measureGlyphs = () => {
+  const k = 6, w = SX * k, h = SY * k, c = document.createElement('canvas');
+  c.width = w * 95; c.height = h;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  // measured with the proportions of a real cell, then stretched to the samples
+  const cw = 28, ch = cw * TALL, base = setGlyph(ctx, cw, ch);
+  for (let g = 0; g < 95; g++) {
+    ctx.save();
+    ctx.beginPath(); ctx.rect(g * w, 0, w, h); ctx.clip();
+    ctx.setTransform(w / cw, 0, 0, h / ch, g * w, 0);
+    ctx.fillText(String.fromCharCode(32 + g), cw / 2, base);
+    ctx.restore();
+  }
+  const px = ctx.getImageData(0, 0, c.width, h).data, raw = new Float32Array(PER);
+  let most = 0;
+  for (let g = 32; g < 127; g++) {
+    raw.fill(0);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) raw[floor(y / k) * SX + floor(x / k)] += px[(y * c.width + (g - 32) * w + x) * 4 + 3] / 255 / k / k;
+    let sum = 0;
+    for (let y = 0; y < SY; y++) for (let x = 0; x < SX; x++) {
+      // a little blur, so that a near miss still counts
+      const q = (X, Y) => raw[clamp(Y, 0, SY - 1) * SX + clamp(X, 0, SX - 1)];
+      const v = q(x, y) * .5 + (q(x - 1, y) + q(x + 1, y)) * .12 + (q(x, y - 1) + q(x, y + 1)) * .13;
+      shape[g * PER + y * SX + x] = v;
+      sum += raw[y * SX + x];
+    }
+    weight[g] = sum / PER;
+    most = max(most, weight[g]);
+  }
+  for (let g = 32; g < 127; g++) {
+    weight[g] /= most;
+    square[g] = 0;
+    for (let i = 0; i < PER; i++) { const v = shape[g * PER + i] /= most; square[g] += v * v; }
+  }
+  STUFF.forEach(({ shades }, m) => {
+    const list = [...shades].map((s) => s.charCodeAt(0)).sort((a, b) => weight[a] - weight[b]);
+    for (let s = 0; s < STEPS; s++) {
+      const want = s / (STEPS - 1);
+      let i = 0;
+      while (i < list.length - 1 && weight[list[i + 1]] <= want) i++;
+      ladders[m][s * 2] = list[i];
+      ladders[m][s * 2 + 1] = list[min(i + 1, list.length - 1)];
+    }
+  });
+};
+
+/* A character looks brighter with more ink or with brighter ink. How much of the
+   light comes from the amount of ink depends on the stuff; the colour of the ink
+   makes up for the rest, so shading is made of characters and still smooth. */
+const LUT = 1024;
+const denseOf = STUFF.map(({ airy }) => Float32Array.from({ length: LUT + 1 }, (_, i) => pow(i / LUT, airy)));
+const inkOf = STUFF.map(({ airy }) => Float32Array.from({ length: LUT + 1 }, (_, i) => pow(i / LUT, 1 - airy * .45)));
+const seen = new Float32Array(PER);
+const speck = new Float32Array(CELLS + 1);
+for (let i = 0; i <= CELLS; i++) speck[i] = rand(i * 7 + 3);
+const sideLift = new Float32Array(256);
+for (let i = 0; i < 256; i++) sideLift[i] = pow(max(i, 1) / 255, -.45);
+
+const develop = () => {
+  for (let row = 0, cell = 0; row < ROWS; row++) for (let col = 0; col < COLS; col++, cell++) {
+    const first = row * SY * W + col * SX;
+    let hi = 0, lo = 9, sum = 0;
+    for (let y = 0, k = 0, i = first; y < SY; y++, i += W - SX) for (let x = 0; x < SX; x++, k++, i++) {
+      const r = R[i], g = G[i], b = B[i], v = r > g ? (r > b ? r : b) : (g > b ? g : b);
+      seen[k] = v; sum += v;
+      if (v > hi) hi = v;
+      if (v < lo) lo = v;
+    }
+    const o = cell * 3;
+    if (hi < .025) { code[cell] = 32; ink[o] = ink[o + 1] = ink[o + 2] = 0; continue; }
+    const mid = first + (SY >> 1) * W + (SX >> 1), kind = stuff[mid], dense = denseOf[kind];
+    let best = 32, r = 0, g = 0, b = 0, v = 0;
+    if (hi - lo < .16 * hi + .02) {
+      // An even patch: take a character that is as dark as the patch, let the ink do the rest.
+      const mean = sum / PER, want = max(0, dense[min(LUT, (mean * LUT) | 0)] + (speck[cell] - .5) * STUFF[kind].rough);
+      const s = min(STEPS - 1, (want * (STEPS - 1)) | 0) * 2, list = ladders[kind];
+      const a = list[s], c = list[s + 1], gap = weight[c] - weight[a];
+      best = gap > 0 && (want - weight[a]) / gap > .25 + speck[cell + 1] * .5 ? c : a;
+      if (best === 32) best = c;
+      for (let y = 1; y < SY; y += 3) for (let x = 0; x < SX; x += 3) { const i = first + y * W + x; r += R[i]; g += G[i]; b += B[i]; }
+      r /= 4; g /= 4; b /= 4;
+      v = min(1, mean * sideLift[min(255, (weight[best] * 255) | 0)]);
+      const top = max(r, g, b, 1e-4);
+      r *= v / top; g *= v / top; b *= v / top;
+    } else {
+      // An edge or a detail: take the character whose strokes lie where the light is.
+      let mean = 0;
+      for (let i = 0; i < PER; i++) { const d = dense[min(LUT, (seen[i] * LUT) | 0)]; seen[i] = d; mean += d; }
+      mean /= PER;
+      let least = 1e9;
+      const may = edges[kind];
+      for (let e = 0; e < may.length; e++) {
+        const c = may[e], w = weight[c] - mean;
+        let hit = 0;
+        for (let i = 0, j = c * PER; i < PER; i += 4, j += 4) hit += seen[i] * shape[j] + seen[i + 1] * shape[j + 1] + seen[i + 2] * shape[j + 2] + seen[i + 3] * shape[j + 3];
+        const miss = square[c] - 2 * hit + PER * w * w;
+        if (miss < least) { least = miss; best = c; }
+      }
+      if (best === 32) { code[cell] = 32; ink[o] = ink[o + 1] = ink[o + 2] = 0; continue; }
+      let total = 0;
+      for (let y = 0, k = best * PER, i = first; y < SY; y++, i += W - SX) for (let x = 0; x < SX; x++, k++, i++) {
+        const s = shape[k]; total += s; r += R[i] * s; g += G[i] * s; b += B[i] * s;
+      }
+      r /= total; g /= total; b /= total;
+      const top = max(r, g, b, 1e-4);
+      v = inkOf[kind][min(LUT, (max(top, hi * .8) * LUT) | 0)];
+      r *= v / top; g *= v / top; b *= v / top;
+    }
+    code[cell] = best;
+    ink[o] = r * 255; ink[o + 1] = g * 255; ink[o + 2] = b * 255;
+  }
+};
+
+/* ---------- characters that are placed by hand ---------- */
+const put = (col, row, c, r, g, b) => {
+  if (col < 0 || row < 0 || col >= COLS || row >= ROWS) return;
+  const i = row * COLS + col;
+  code[i] = c; ink[i * 3] = r * 255; ink[i * 3 + 1] = g * 255; ink[i * 3 + 2] = b * 255;
+};
+// How bright a cell already is, so that a small bright thing is not put as a hole into the light.
+const glow = (col, row) => { const i = row * COLS + col; return col < 0 || row < 0 || col >= COLS || row >= ROWS ? 0 : weight[code[i]] * max(ink[i * 3], ink[i * 3 + 1], ink[i * 3 + 2]) / 255; };
+// The same, but where the drawing paper has been moved, scaled and turned to.
+const mark = (x, y, c, r, g, b) => put(floor(atX(x, y) / SX), floor(atY(x, y) / SY), c, r, g, b);
+const madeOf = (col, row) => (col < 0 || row < 0 || col >= COLS || row >= ROWS ? -1 : stuff[(row * SY + 3) * W + col * SX + 2]);
+const write = (col, row, text, c) => { for (let i = 0; i < text.length; i++) if (text[i] !== ' ') put(col + i, row, text.charCodeAt(i), c[0], c[1], c[2]); };
+// A thin line, one character per row, for ropes and the like.
+const wire = (x0, y0, x1, y1, c) => {
+  const slope = (x1 - x0) / (y1 - y0) * TALL, s = slope > .38 ? 92 : slope < -.38 ? 47 : 124;
+  for (let row = ceil(min(y0, y1) / TALL - .5); (row + .5) * TALL < max(y0, y1); row++) put(floor(mix(x0, x1, ((row + .5) * TALL - y0) / (y1 - y0))), row, s, c[0], c[1], c[2]);
+};
+
+/* ====================================================================== *
+ *  4. THE CAT AND THE DOG
+ *  They are in all three films. Both heads are drawn around 0,0 and about
+ *  35 units wide. yaw turns them: 0 looks at us, PI looks away.
+ * ====================================================================== */
+const FUR = [.96, .53, .17], FURB = [.62, .27, .08], CREAM = [1, .90, .76], INKY = [.09, .05, .06], PINK = [.98, .62, .55];
+const mirror = (text) => path(text).map((v, i) => (i & 1 ? v : -v));
+const both = (text, side) => (side < 0 ? path(text) : mirror(text));
+const LEAN_EAR = 'M -15.8 -3 C -17 -10 -16.8 -17.4 -15 -21.8 C -10.8 -19.8 -6.2 -16 -3.6 -11.8 Z', INNER_EAR = 'M -14 -8 C -14.7 -12 -14.6 -15.4 -13.8 -17.8 C -11.2 -16.4 -8.8 -14.2 -7.4 -11.8 Z';
+const CAT_HEAD = 'M 0 -12.8 C 5 -13.2 9.6 -11.8 12.8 -8.6 C 16.6 -4.8 18.4 0 17.8 4.6 C 17 10 11 13.8 0 14 C -11 13.8 -17 10 -17.8 4.6 C -18.4 0 -16.6 -4.8 -12.8 -8.6 C -9.6 -11.8 -5 -13.2 0 -12.8 Z';
+// lid: 0 shut to 1 wide; gx, gy: where it looks, -1 to 1; wide: size of the pupils; flat: ears laid back; blow: whiskers in the wind
+const catHead = (t, x, y, { lid = 1, gx = 0, gy = 0, wide = .6, tilt = 0, squash = 1, flat = 0, yaw = 0, blow = 0, m = 1 }) => {
+  const front = cos(yaw), aside = sin(yaw) * 12;
+  save();
+  move(x, y); turn(tilt); size(1, squash);
+  for (const side of [-1, 1]) {
+    save(); move(side * 10, -9); turn(side * flat * 1.05); size(1, 1 - flat * .22); move(-side * 10, 9);
+    fill(both(LEAN_EAR, side), side < 0 ? FUR : [.90, .47, .14], m); if (front > 0) fill(both(INNER_EAR, side), PINK, m);
+    restore();
+  }
+  draw(CAT_HEAD, FUR, m);
+  if (front < .25) {
+    // the back of the head
+    const q = -aside;
+    for (const [d, l] of [[0, 9], [-6, 7], [6, 7], [-11.5, 4], [11.5, 4]]) stroke(d + q, -12 + abs(d) * .32, d * 1.06 + q, -12 + abs(d) * .32 + l, 2.4, .8, FURB, m);
+    for (const d of [-1, 1]) { stroke(d * 17.6, 2, d * 12.6, 3.6, 2, .6, FURB, m); stroke(d * 16.6, 7, d * 11.4, 8, 2, .6, FURB, m); }
+    restore();
+    return;
+  }
+  for (const d of [-1, 1]) { stroke(d * 17.8, 1.2, d * 13, 2.6, 2, .6, FURB, m); stroke(d * 17.2, 6, d * 12.4, 6, 2, .6, FURB, m); }
+  move(aside, 0); size(max(.45, front), 1);
+  stroke(0, -12.6, 0, -6.6, 2.6, .8, FURB, m);
+  for (const d of [-1, 1]) { stroke(d * 4.6, -12.2, d * 3.5, -7.4, 2.2, .7, FURB, m); oval(d * 3.7, 7, 4.9, 4.1, CREAM, m); }
+  oval(0, 10.6, 4, 2.6, CREAM, m);
+  draw('M -2.1 3.6 Q 0 2.9 2.1 3.6 Q 1.2 5.8 0 6 Q -1.2 5.8 -2.1 3.6 Z', [.93, .42, .44], m);
+  strokes([0, 5.9, 0, 7.4], .8, .7, INKY, m); strokes([0, 7.4, -1.3, 8.8, -3, 9, -4.4, 8], .8, .6, INKY, m); strokes([0, 7.4, 1.3, 8.8, 3, 9, 4.4, 8], .8, .6, INKY, m);
+  for (const d of [-1, 1]) {
+    const ex = d * 7.3, ey = -1.6;
+    if (lid < .16) { strokes([ex - 4.2, ey - .4, ex - 2.2, ey + 1.4, ex, ey + 2, ex + 2.2, ey + 1.4, ex + 4.2, ey - .4], 1.1, 1.1, INKY, m); continue; }
+    oval(ex, ey, 5, 5 * lid + .5, INKY, m); oval(ex, ey, 4.2, 4.4 * lid, [.76, .90, .28], m);
+    oval(ex + gx * 1.7, ey + gy * 1.5 * lid, 1 + wide * 2.2, min(4.2 * lid, 2.2 + wide * 1.9), INKY, m);
+    oval(ex + gx * 1.5 - 1.2, ey - 1.7 * lid, .95, .85 * lid, [1, 1, 1], m);
+    // a lid that hangs a little gives it that look
+    if (lid < .8) fill([ex - 5.4, ey - 5.4, ex + 5.4, ey - 5.4, ex + 5.4, ey - 4.6 * lid + .9, ex, ey - 4.6 * lid - .1, ex - 5.4, ey - 4.6 * lid + .9], FUR, m);
+  }
+  for (const d of [-1, 1]) for (let i = 0; i < 3; i++) stroke(d * 7.4, 6 + i * 1.3, d * (25 - blow * 5), 2 + i * 4 + sin(t * 2 + i) * .4 - blow * (13 - i * 3), .5, .4, [.98, .95, .92], m);
+  restore();
+};
+const catPaw = (x0, y0, x1, y1) => {
+  const mx = x0 - 1, my = mix(y0, y1, .45);
+  strokes([x0 + 4, y0 + 2, mx, my, x1, y1], 9.4, 7.6, FUR);
+  for (let i = 1; i < 4; i++) { const f = i / 4, px = mix(mx, x1, f), py = mix(my, y1, f); stroke(px - 1, py - 4, px + .6, py + 1, 1.7, .6, FURB); }
+  oval(x1, y1, 5, 4.3, CREAM); stroke(x1 - 4.4, y1 - 1.2, x1 - 1.6, y1 - 1, .6, .5, FURB); stroke(x1 - 4.4, y1 + 1.4, x1 - 1.6, y1 + 1, .6, .5, FURB);
+};
+
+const COAT = [.97, .80, .56], COATB = [.52, .27, .13], COATC = [1, .94, .82];
+const DOG_HEAD = 'M 0 -13 C 7 -13.6 13 -10.4 14.8 -4 C 16.4 1.6 15 8 10.6 11.6 C 7 14.6 -7 14.6 -10.6 11.6 C -15 8 -16.4 1.6 -14.8 -4 C -13 -10.4 -7 -13.6 0 -13 Z';
+const DOG_EAR = 'M 1 -2.6 C -4 -4.4 -7.4 -1 -8 4.6 C -8.6 10.4 -8 16 -4.8 17.6 C -1.6 18.4 1.4 12 2.6 6 C 3.2 2.4 3 -1 1 -2.6 Z';
+// lift: ears from hanging (0) to flying (1 and more); grin: mouth open; tongue: -1 to 1, where it hangs; joy: eyes shut with it
+const dogHead = (t, x, y, { yaw = 0, lift = 0, grin = 0, tongue = 0, joy = 0, tilt = 0, gx = 0, gy = 0, squash = 1, m = 1 }) => {
+  const front = cos(yaw), aside = sin(yaw) * 11;
+  const ear = (d) => { save(); move(d * 11.4, -8.4); turn(-d * lift * 1.9); fill(both(DOG_EAR, d), d < 0 ? COATB : [.60, .32, .16], m); restore(); };
+  save();
+  move(x, y); turn(tilt); size(1, squash);
+  if (lift > .75) { ear(-1); ear(1); }
+  draw(DOG_HEAD, COAT, m);
+  if (front < .25) {
+    draw('M 2 -13 C 9 -13 14 -9 14.6 -3 C 15 1 9 3 5 -1 C 2 -4 0 -9 2 -13 Z', COATB, m); oval(-6 - aside, 5, 4.4, 3.6, COATB, m, 1, .4);
+    if (lift <= .75) { ear(-1); ear(1); }
+    restore();
+    return;
+  }
+  save();
+  move(aside, 0); size(max(.45, front), 1);
+  fill([-2, -13, 2, -13, 3.4, -4, 4.6, 3, -4.6, 3, -3.4, -4], COATC, m);
+  oval(6.9, -3.4, 5.6, 6, COATB, m);
+  if (grin) {
+    draw('M -7 7.4 Q 0 10.4 7 7.4 C 7.4 13.6 4 18.4 0 18.4 C -4 18.4 -7.4 13.6 -7 7.4 Z', [.32, .06, .09], m);
+    strokes([0, 12.4, tongue * 3, 16.6, tongue * 8, 19.4 - abs(tongue) * 4, tongue * 12, 19.6 - abs(tongue) * 9 + sin(t * 23) * 1.2 * abs(tongue)], 6.2, 4.4, [1, .46, .52], m);
+  }
+  oval(-4.2, 6.2, 5.2, 4.3, COATC, m); oval(4.2, 6.2, 5.2, 4.3, COATC, m);
+  oval(0, 2.6, 3.6, 2.5, INKY, m); oval(-1, 1.7, 1, .6, [.70, .66, .70], m);
+  if (!grin) { strokes([0, 5, 0, 8, -2.4, 9.8, -5, 9], .8, .7, INKY, m); strokes([0, 8, 2.4, 9.8, 5, 9], .8, .7, INKY, m); }
+  for (const d of [-1, 1]) {
+    const ex = d * 6.6, ey = -3.2;
+    if (joy) { strokes([ex - 3.4, ey + 1.6, ex, ey - 2, ex + 3.4, ey + 1.6], 1.4, 1.4, INKY, m); continue; }
+    oval(ex, ey, 3.3, 3.6, INKY, m); oval(ex - 1 + gx * 1.2, ey - 1.2 + gy, 1.2, 1.2, [1, 1, 1], m); oval(ex + 1.1 + gx, ey + 1.3, .6, .6, [.8, .8, .9], m);
+    strokes([ex - 2.6, ey - 5.6 - lift, ex + 1.6 * d, ey - 6.4 - lift], 1.2, .8, d > 0 ? [.34, .16, .08] : [.70, .46, .26], m);
+  }
+  restore();
+  if (lift <= .75) { ear(-1); ear(1); }
+  restore();
+};
+
+/* ====================================================================== *
+ *  5. CHRISTMAS
+ *  A village lights its tree. Then we see where the village is.
+ * ====================================================================== */
+const GLASS = 21;                             // radius of the snow globe
+const TAPS = [9, 10.4, 11.9], TIP = 12.35, LAND = 14.1, LID = 14.75;
+const BULBS = [[1, .25, .2], [1, .8, .25], [.3, .9, .4], [.35, .65, 1], [1, .45, .8], [1, .95, .8]];
+
+// Where the globe is and how far it is turned.
+const EDGE = 34, FLOOR = 178, BOXX = 48;
+const globeAt = (t) => {
+  let x = 78, y = 44, a = 0;
+  x -= 16 * easeOut(ramp(TAPS[0], TAPS[0] + .4, t)) + 15 * easeOut(ramp(TAPS[1], TAPS[1] + .4, t)) + 7 * smooth(TAPS[2], TIP + .1, t);
+  for (const tap of TAPS) if (t > tap) a += .10 * sin((t - tap) * 17) * exp((tap - t) * 4.5);
+  if (t > TIP) {
+    const k = ramp(TIP, LAND, t), tip = smooth(TIP, TIP + .45, t);
+    x += (BOXX - 40) * smooth(.1, .9, k) - 6 * sin(k * PI); y += 9 * tip * tip + 99 * pow(k, 1.75);
+    a = -(.75 * tip * tip + (TAU - .75) * smooth(.12, 1, k));
+  }
+  return [x, y, a];
+};
+
+// The snow inside is simulated once, at the start, in steps of 1/30 second.
+const FLAKES = 300, STEP = 1 / 30, STEPS_IN = 20 * 30 + 2;
+const flakes = (() => {
+  const all = new Float32Array(STEPS_IN * FLAKES * 2), x = new Float32Array(FLAKES), y = new Float32Array(FLAKES), u = new Float32Array(FLAKES), v = new Float32Array(FLAKES);
+  for (let i = 0; i < FLAKES; i++) { const a = rand(i * 2 + 40000) * TAU, r = sqrt(rand(i * 2 + 40001)) * 20; x[i] = cos(a) * r; y[i] = sin(a) * r; v[i] = 1.5; }
+  for (let s = 0; s < STEPS_IN; s++) {
+    const t = s * STEP;
+    let stir = 0;                             // how wildly the water turns
+    for (const tap of TAPS) if (t > tap) stir += 9 * exp((tap - t) * 1.5);
+    const fall = t > TIP + .2 && t < LAND ? 1 : 0;
+    if (t > LAND) stir += 17 * exp((LAND - t) * .8);
+    for (let i = 0; i < FLAKES; i++) {
+      const heavy = 1.3 + rand(i + 50000) * 1.5, n1 = drift(t * .7 + i * 3.7, 1), n2 = drift(t * .6 + i * 5.3, 2);
+      // the water circles, up along one side and down along the other
+      const wantU = n1 * (1.1 + stir * .8) + (stir + fall * 6) * -y[i] / GLASS * 1.2, wantV = heavy * (1 - fall * 2.2) + n2 * (.5 + stir * .8 + fall * 4) + (stir + fall * 6) * x[i] / GLASS * 1.2;
+      u[i] += (wantU - u[i]) * .16; v[i] += (wantV - v[i]) * .16;
+      x[i] += u[i] * STEP; y[i] += v[i] * STEP;
+      const r = hypot(x[i], y[i]);
+      if (r > 20.2) { x[i] *= 20.2 / r; y[i] *= 20.2 / r; }
+      if (y[i] > 9.6 + rand(i) * 1.4 && !fall) { y[i] = -sqrt(max(0, 400 - x[i] * x[i])) * (.80 + rand(i + s) * .2); x[i] = (rand(i * 7 + s) * 2 - 1) * 17; if (hypot(x[i], y[i]) > 20) y[i] = -sqrt(400 - x[i] * x[i]); }
+      all[(s * FLAKES + i) * 2] = x[i]; all[(s * FLAKES + i) * 2 + 1] = y[i];
+    }
+  }
+  return all;
+})();
+
+/* ---------- the village, drawn around the middle of the globe ---------- */
+const TIERS = 7;
+const tier = (i) => ({ y: 7.6 - i * 1.72, w: 4.9 - i * .66 });
+const bulbs = [];
+for (let i = 0; i < TIERS; i++) {
+  const { y, w } = tier(i), n = max(2, round(w * 2 / 1.02));
+  for (let k = 0; k < n; k++) { const f = (k + .5) / n * 2 - 1; bulbs.push([f * w * .93, y - .55 + (1 - f * f) * .42, (i + (f + 1) / 2) / TIERS, floor(rand(i * 31 + k * 7) * 6)]); }
+}
+const STARS = Array.from({ length: 70 }, (_, i) => [rand(i * 3 + 9000) * 38 - 19, rand(i * 3 + 9001) * 20 - 17.5, rand(i * 3 + 9002)]);
+const HOMES = [[-12.2, 7.1, 4.6, 2.9, [.50, .20, .14]], [-7.7, 6.8, 3.4, 2.4, [.40, .27, .17]], [7.6, 6.8, 3.6, 2.5, [.28, .26, .40]], [12.0, 7.2, 4.8, 3.0, [.54, .30, .15]]];
+const FOLK = [[-6.4, 9.7, 2.2, [.75, .18, .18], 0], [-5.2, 9.9, 1.5, [.95, .70, .20], 1], [-3.9, 9.6, 2.3, [.20, .40, .75], 2], [3.6, 9.8, 1.4, [.35, .75, .40], 3], [4.8, 9.6, 2.2, [.62, .28, .62], 4]];
+
+// One layer of a fir: needles hang to both sides of the trunk and end in points.
+const bough = (x, y, w, h, light, seed, snowy, points = 7) => {
+  for (const d of [-1, 1]) {
+    const edge = [x, y - h, x, y + .22 * h * .4], tips = [x + d * w * .30, y - h * .52];
+    for (let k = 0; k <= points; k++) {
+      const q = k / points, dip = (1 - q * q) * h * .13;
+      edge.push(x + d * q * w, y + dip - h * .05);
+      if (k < points) edge.push(x + d * (q + .62 / points) * w, y + dip + h * (.08 + .07 * rand(seed * 13 + k + (d > 0 ? 50 : 0))));
+    }
+    const c = d < 0 ? light * .82 : light;
+    fill(edge, [.055 * c, .29 * c, .16 * c], d < 0 ? 10 : 11);
+    // a brighter edge at the bottom, where the light gets to the tips
+    fill([x + d * w * .12, y - h * .02, x + d * w * .70, y - h * .34, x + d * w, y - h * .02, x + d * w * .55, y + h * .10], [.085 * c, min(.62, .43 * c), .19 * c], d < 0 ? 10 : 11);
+    if (snowy) for (let k = 0; k < 2; k++) { const q = .35 + k * .42 + rand(seed * 5 + k + d) * .14; oval(x + d * q * w, y - h * (.20 - q * .12), w * .10, h * .045, [.86, .93, 1], 4); }
+  }
+};
+
+const house = (t, x, y, w, h, wall, i) => {
+  const lit = smooth(.15 + i * .28, .3 + i * .28, t), glass = [mix(.14, 1, lit), mix(.15, .80, lit), mix(.26, .34, lit)], roof = y - h, top = roof - w * .46;
+  oval(x, y + .7, w * .62, .55, [1, .72, .34], -1, .30 * lit);
+  box(x - w / 2, roof, w, h, wall, 6);
+  box(x + w * .22, top + .1, .6, w * .4, [.40, .20, .16], 6); box(x + w * .22 - .1, top - .1, .8, .3, [.86, .92, 1], 4);
+  fill([x - w / 2 - .55, roof + .3, x, top, x + w / 2 + .55, roof + .3], [.80, .87, 1], 4);
+  fill([x - w / 2 - .55, roof + .3, x, top + .62, x + w / 2 + .55, roof + .3, x + w / 2 + .1, roof + .3, x, top + 1.2, x - w / 2 - .1, roof + .3], [.47, .56, .86], 4);
+  for (const f of [-.30, .30]) { box(x + f * w - w * .12, y - h * .72, w * .24, h * .42, glass, 1); box(x + f * w - .05, y - h * .72, .1, h * .42, wall, 1); box(x + f * w - w * .15, y - h * .28, w * .30, .16, [.86, .92, 1], 4); }
+  box(x - w * .09, y - h * .60, w * .18, h * .60, [.22, .10, .07], 1);
+  oval(x, roof - w * .13, .34, .34, glass, 1);
+  // smoke
+  for (let k = 0; k < 6; k++) { const f = fract(t * .16 + k / 6 + i * .3), px = x + w * .22 + .3 + f * f * 2.4 + sin(t + k * 2 + i) * .22 * f; oval(px, top - .2 - f * 4.2, .25 + f * .75, .22 + f * .6, [.52, .56, .74], 2, .55 * (1 - f) * lit); }
+};
+
+const person = (t, x, y, h, coat, i) => {
+  // everyone cheers when the star lights up, and everyone floats when the globe falls
+  const fly = smooth(TIP + .15, TIP + .6, t) * smooth(LAND + .1, LAND - .1, t), joy = t > 3.2 && t < 7 ? 1 : 0;
+  const hop = joy * abs(sin(t * 7 + i * 1.7)) * .25, wave = joy || fly ? 1 : 0;
+  save();
+  move(x + fly * (sin(t * 1.3 + i * 2) * 1.2), y - hop - fly * (3.6 + i * 1.4 + sin(t * 2 + i) * .8)); turn(fly * (sin(t * 2.2 + i * 2.4) * 1.5 + i));
+  size(h / 2.2 * (1 + fly * .9));
+  const up = wave ? -1.05 - .25 * sin(t * 9 + i * 2) : .75;
+  for (const d of [-1, 1]) stroke(d * .3, -1.35, d * .95, -1.35 + up * .75, .28, .24, [coat[0] * .8, coat[1] * .8, coat[2] * .8]);
+  stroke(-.18, -.5, -.2, 0, .26, .26, [.12, .08, .10]); stroke(.18, -.5, .2, 0, .26, .26, [.12, .08, .10]);
+  fill([-.28, -1.6, .28, -1.6, .52, -.38, -.52, -.38], coat);
+  box(-.34, -1.66, .68, .24, [.95, .92, .85]);
+  oval(0, -1.95, .34, .36, [.95, .70, .55]);
+  oval(0, -2.16, .38, .24, coat); oval(0, -2.42, .14, .13, [1, 1, 1]);
+  restore();
+};
+
+const village = (t, zoom) => {
+  const fine = zoom > 2.3;                    // small, it is drawn with less in it
+  // night sky, in the turned space of the globe
+  const det = m0 * m3 - m1 * m2, a0 = m3 / det, a1 = -m1 / det, a2 = -m2 / det, a3 = m0 / det, e = m4, f = m5;
+  let done = -1;
+  oval(0, 0, GLASS, GLASS, (sx, sy) => {
+    // one colour for the four samples of a character is enough here
+    if (done === (done = (sx >> 2) + sy * 1000)) return;
+    const lx = a0 * (sx - e) + a2 * (sy - f), ly = a1 * (sx - e) + a3 * (sy - f), k = clamp((ly + 13) / 20), d = hypot(lx + 9.6, ly + 5.2), g = exp(-d / 2.6) * .5 + exp(-d / 8) * .16;
+    pr = mix(.05, .19, k) + g * .7; pg = mix(.08, .24, k) + g * .75; pb = mix(.22, .50, k) + g * .8;
+  }, 2);
+  oval(-9.6, -5.2, 1.5, 1.5, [1, .97, .84], 2); oval(-9.9, -5.5, .35, .3, [.84, .80, .70], 2); oval(-9.1, -4.8, .25, .25, [.84, .80, .70], 2);
+  // far hills and a wood
+  fill([-21, 5.6, -16, 3.6, -11, 4.8, -5, 3, 1, 4.4, 7, 2.8, 13, 4.4, 18, 3.4, 21, 5, 21, 12, -21, 12], [.30, .37, .66], 4);
+  for (let i = 0; i < 34; i++) {
+    const x = -19.5 + i * 1.18 + rand(i + 600) * .6, h = 1.7 + rand(i + 640) * 1.9, y = 6.6;
+    if (abs(x) < 3) continue;
+    fill([x - h * .30, y, x, y - h, x + h * .30, y], [.08, .19, .24], 5); fill([x - h * .13, y - h * .58, x, y - h, x + h * .13, y - h * .58], [.52, .62, .88], 4);
+  }
+  // snow on the ground
+  const snow = [-21, 21];
+  for (let x = -21; x <= 21; x += 1.5) snow.push(x, 6.7 - .35 * cos(x * .32) + drift(x * .5, 8) * .15);
+  snow.push(21, 21);
+  done = -1;
+  fill(snow, (sx, sy) => { if (done === (done = (sx >> 2) + sy * 1000)) return; const ly = a1 * (sx - e) + a3 * (sy - f), k = clamp((ly - 6.2) / 6); pr = mix(.62, .36, k); pg = mix(.70, .44, k); pb = mix(.92, .74, k); }, 4);
+  HOMES.forEach((o, i) => house(t, ...o, i));
+  // a chapel
+  box(-17.4, 4.2, 2.6, 2.9, [.44, .40, .50], 6); box(-17.2, .8, 1.5, 4, [.50, .46, .56], 6); fill([-17.6, .9, -16.45, -2.6, -15.3, .9], [.80, .87, 1], 4); oval(-16.45, 2.2, .3, .5, [1, .8, .34], 1);
+  // a lamp
+  stroke(-9.7, 9.4, -9.7, 5.6, .22, .16, [.12, .10, .14]); oval(-9.7, 5.2, 1.7, 1.5, [1, .74, .36], -1, .28); oval(-9.7, 5.2, .5, .5, [1, .90, .60], 1); oval(-9.7, 9.4, 1.7, .4, [1, .80, .46], -1, .4);
+
+  /* the tree */
+  const on = ramp(1, 3, t) * 1.05, glowing = smooth(1.2, 3.2, t);
+  oval(0, 8.4, 6.4, 1.1, [1, .74, .42], -1, .42 * glowing);
+  box(-.5, 7.2, 1, 1.5, [.30, .16, .09], 9);
+  for (let i = 0; i < TIERS; i++) bough(0, tier(i).y, tier(i).w, 2.9 - i * .10, 1.2 + i * .06 + glowing * .42, i, fine);
+  for (const [x, y, h, c] of bulbs) if (h < on && (fine || c < 2)) {
+    const b = BULBS[c], k = .75 + .25 * sin(t * 4 + h * 40 + c * 2), fresh = exp((h - on) * 14), big = fine ? 1 : 1.7;
+    if (fine) oval(x, y, .8, .7, b, -1, .26 * k);
+    oval(x, y, .30 * big, .28 * big, [mix(b[0], 1, .06 + fresh * .8), mix(b[1], 1, .06 + fresh * .8), mix(b[2], 1, .06 + fresh * .8)], 1);
+  }
+  const star = smooth(3.05, 3.25, t), pop = 1 + .8 * exp((3.2 - t) * 3) * star;
+  if (star) { oval(0, -5.5, 3.4 * pop, 3.1 * pop, [1, .86, .46], -1, .20); oval(0, -5.5, 1.8 * pop, 1.7 * pop, [1, .90, .55], -1, .34); }
+  const points = [];
+  for (let i = 0; i < 10; i++) { const a = -PI / 2 + i * PI / 5, r = (i & 1 ? .62 : 1.35) * (star ? mix(1, pop, .3) : 1) * (fine ? 1 : 1.5); points.push(cos(a) * r, -5.5 + sin(a) * r); }
+  fill(points, star ? [1, .93, .56] : [.42, .34, .18], 1);
+
+  /* a snowman and the people */
+  oval(8.6, 9.0, 1.15, 1.0, [.92, .96, 1], 4); oval(8.6, 7.6, .85, .78, [.92, .96, 1], 4); oval(8.6, 6.45, .62, .6, [.92, .96, 1], 4);
+  box(7.95, 5.75, 1.3, .22, [.12, .10, .16]); box(8.2, 4.9, .8, .9, [.12, .10, .16]); box(8.2, 5.5, .8, .2, [.80, .15, .15]);
+  stroke(8, 7.05, 9.2, 7.05, .34, .34, [.85, .16, .16]); stroke(9, 7.05, 9.3, 8, .3, .26, [.85, .16, .16]);
+  fill([8.55, 6.4, 7.5, 6.65, 8.55, 6.7], [1, .52, .12]); oval(8.35, 6.25, .1, .1, [.06, .05, .08]); oval(8.82, 6.25, .1, .1, [.06, .05, .08]);
+  stroke(7.8, 7.5, 6.8, 6.6, .16, .12, [.26, .15, .09]); stroke(9.4, 7.5, 10.4, 6.5, .16, .12, [.26, .15, .09]);
+  if (fine || t > TIP) FOLK.forEach((o) => person(t, ...o));
+};
+
+const villageLights = (t, zoom, gx, gy) => {
+  for (const [x, y, k] of STARS) {
+    const col = floor(atX(x, y) / SX), row = floor(atY(x, y) / SY);
+    if (hypot(x, y) < 20 && madeOf(col, row) === 2 && (zoom > 2 || k > .6)) { const b = .5 + .5 * sin(t * (1 + k * 3) + k * 40); put(col, row, k > .86 ? 42 : k > .6 ? 43 : 46, .7 + b * .3, .75 + b * .25, 1); }
+  }
+  if (zoom > 2.2) for (const [x, y, h, c] of bulbs) {
+    const lit = h < ramp(1, 3, t) * 1.05, b = BULBS[c], k = .75 + .25 * sin(t * 4 + h * 40 + c * 2);
+    if (lit) mark(x, y, k > .85 ? 64 : 79, mix(b[0], 1, .12) * k, mix(b[1], 1, .12) * k, mix(b[2], 1, .12) * k); else mark(x, y, 111, .30, .32, .40);
+  }
+  // rays when the star lights up
+  const flash = exp((3.2 - t) * 2.2);
+  if (t > 3.15 && flash > .06) for (let i = 0; i < 12; i++) {
+    const a = i / 12 * TAU + .13, c = '-\\|/'.charCodeAt(round(a / PI * 4) & 3);
+    for (let r = 2; r < 2 + flash * 8; r += .35) mark(cos(a) * r, -5.5 + sin(a) * r, c, 1, .92, .58);
+  }
+};
+
+const snowfall = (t, zoom, gx, gy, below) => {
+  const s = clamp(t / STEP, 0, STEPS_IN - 2), i0 = floor(s), k = s - i0, few = zoom > 2.4 ? 1 : t < TAPS[0] ? .25 : .55;
+  for (let i = 0; i < FLAKES * few; i++) {
+    const p = (i0 * FLAKES + i) * 2, q = p + FLAKES * 2, jump = abs(flakes[q + 1] - flakes[p + 1]) > 2;
+    const x = gx + (jump ? flakes[p] : mix(flakes[p], flakes[q], k)), y = gy + (jump ? flakes[p + 1] : mix(flakes[p + 1], flakes[q + 1], k));
+    if (y > below) continue;
+    const near = rand(i + 70000), fy = atY(x, y) / SY, high = fract(fy) < .5;
+    mark(x, y, near > .72 ? 42 : near > .4 ? (high ? 39 : 46) : (high ? 96 : 44), .72 + near * .28, .80 + near * .2, 1);
+  }
+};
+
+const globe = (t, zoom, x, y, a) => {
+  save();
+  move(x, y); turn(a);
+  // the wooden foot
+  if (zoom < 4.4) {
+    fill([-13.5, 15.6, 13.5, 15.6, 15.5, 19, -15.5, 19], [.86, .62, .26], 6);
+    fill([-15.5, 19, 15.5, 19, 17, 26, -17, 26], [.42, .19, .10], 6);
+    fill([-15.5, 19, 15.5, 19, 15.8, 20.2, -15.8, 20.2], [.66, .34, .17], 6);
+    fill([-10.4, 20.4, 10.4, 20.4, 10.7, 25.4, -10.7, 25.4], [.92, .66, .26], 6); fill([-9.3, 21.6, 9.3, 21.6, 9.5, 24.2, -9.5, 24.2], [.10, .05, .04], 13);      // a brass plate
+  }
+  within(0, 0, GLASS);
+  village(t, zoom);
+  open();
+  // the glass: a bright rim, brightest where the window and the fire are
+  if (zoom < 4.4) for (let i = 0; i < 72; i++) {
+    const b = i / 72 * TAU, c = (i + 1) / 72 * TAU;
+    if (sin(b) > .77 && sin(c) > .77) continue;
+    const l = .42 + .58 * pow(max(0, cos(b + a + 2.3)), 2), w = .42 * pow(max(0, cos(b + a - .7)), 2);
+    stroke(cos(b) * GLASS, sin(b) * GLASS, cos(c) * GLASS, sin(c) * GLASS, .9, .9, [.62 * l + w, .80 * l + w * .7, l + w * .3], 1);
+  }
+  restore();
+  // highlights stay where the light is, however the globe turns
+  if (zoom < 4.4) {
+    save(); move(x, y);
+    const arc = (r, from, to, w, c, k) => { const list = []; for (let i = 0; i <= 8; i++) { const b = mix(from, to, i / 8); list.push(cos(b) * r, sin(b) * r); } for (let i = 0; i < 8; i++) { const q = sin((i + .5) / 8 * PI) * w; stroke(list[i * 2], list[i * 2 + 1], list[i * 2 + 2], list[i * 2 + 3], q, q, c, 1, k); } };
+    arc(17.6, PI * 1.10, PI * 1.38, 2.4, [.90, .96, 1], .62); arc(17.8, PI * .12, PI * .30, 1.2, [1, .80, .55], .45); oval(-6.4, -17, 1, .7, [.95, .98, 1], 1, .7);
+    restore();
+  }
+};
+
+/* ---------- the room ---------- */
+const FIR = Array.from({ length: 12 }, (_, i) => ({ y: 172 - i * 20, w: 80 - i * 6.6 }));
+const FAIRY = [], BALLS = [];
+FIR.forEach(({ y, w }, i) => {
+  for (let k = 0; k < 11 - i * .6; k++) FAIRY.push([(rand(i * 40 + k + 800) * 2 - 1) * w * .95, y - rand(i * 40 + k + 820) * 15 + 1, floor(rand(i * 40 + k + 840) * 6), rand(i * 40 + k + 860)]);
+  for (let k = 0; k < 4; k++) BALLS.push([((k + .5) / 2 - 1) * w * .9 + (rand(i * 9 + k) - .5) * 12, y + 1.5 - rand(i * 9 + k + 5) * 7, (i + k) % 3]);
+});
+const firAt = (camX, camY) => [-2 + (camX - 80) * .12, (camY - 45) * .10];
+const room = (t, camX, camY) => {
+  // a dark wall in the light of a fire somewhere on the right
+  const fire = 1 + .08 * sin(t * 9) + .06 * sin(t * 14.3), ox = atX(170, 130), oy = atY(170, 130), k = 1 / (m0 * 80);
+  for (let row = 0, cell = 0; row < ROWS; row++) for (let col = 0; col < COLS; col++, cell++) {
+    const dx = (col * SX - ox) * k, dy = (row * SY - oy) * k * UX / UY, d = exp(-sqrt(dx * dx + dy * dy)) * fire * (.75 + speck[cell] * .5);
+    const r = .06 + d * .40, g = .03 + d * .14, b = .05 + d * .06;
+    for (let y = 0; y < SY; y++) { const i = (row * SY + y) * W + col * SX; R[i] = R[i + 1] = R[i + 2] = R[i + 3] = r; G[i] = G[i + 1] = G[i + 2] = G[i + 3] = g; B[i] = B[i + 1] = B[i + 2] = B[i + 3] = b; stuff[i] = stuff[i + 1] = stuff[i + 2] = stuff[i + 3] = 0; }
+  }
+  // the big tree of the house
+  save();
+  move(...firAt(camX, camY));
+  FIR.forEach(({ y, w }, i) => bough(0, y, w, 30, .52 + (i & 1) * .10, i + 90, false, 9));
+  for (const [x, y, c] of BALLS) { const p = [[.85, .14, .16], [.95, .70, .22], [.22, .42, .85]][c]; oval(x, y, 3.3, 3.2, [p[0] * .55, p[1] * .55, p[2] * .55], 1); oval(x + .5, y - .4, 2.6, 2.4, p, 1); oval(x + 1, y - 1.2, .8, .7, [1, .95, .88], 1); }
+  for (const [x, y, c, k] of FAIRY) { const b = BULBS[c], l = .55 + .45 * sin(t * (1.5 + k * 2) + k * 30); oval(x, y, 2.1, 2, b, -1, .30 * l); oval(x, y, .8, .75, [mix(b[0], 1, .3) * l, mix(b[1], 1, .3) * l, mix(b[2], 1, .3) * l], 1); }
+  restore();
+  // a window with the night in it
+  box(99, 1, 52, 47, [.36, .24, .20], 6); box(102, 4, 46, 41, [.08, .13, .33], 2);
+  fill([102, 45, 102, 38, 112, 34, 124, 37, 136, 33, 148, 37, 148, 45], [.36, .45, .74], 4);
+  box(124, 4, 2.2, 41, [.36, .24, .20], 6); box(102, 22, 46, 1.8, [.36, .24, .20], 6); box(97, 47, 56, 2.6, [.52, .36, .28], 6); box(102, 44.4, 46, 2.6, [.86, .92, 1], 4);
+};
+const roomSnow = (t) => {
+  for (let i = 0; i < 46; i++) {
+    const x = 102 + fract(rand(i * 2 + 60) + t * .012 + sin(t * .8 + i) * .008) * 46, y = 4 + fract(rand(i * 2 + 61) + t * (.09 + rand(i) * .07)) * 41, col = floor(atX(x, y) / SX), row = floor(atY(x, y) / SY), m = madeOf(col, row);
+    if (m === 2) put(col, row, i % 3 ? 46 : 42, .85, .92, 1);
+  }
+};
+const table = (t, gx) => {
+  fill([EDGE, 69, 260, 69, 260, 77, EDGE - 3, 77], [.50, .25, .12], 6);
+  for (let i = 0; i < 5; i++) stroke(EDGE + 2 + i * 9, 70.4 + i * 1.4, 260, 70.4 + i * 1.4, .4, .4, [.36, .17, .08], 6);
+  if (gx > EDGE) oval(gx, 72, 20, 2.4, [.50, .60, .86], -1, .35);
+  box(EDGE - 3, 77, 270, 3.4, [.78, .44, .20], 6); box(EDGE - 1, 80.4, 270, 12, [.24, .11, .06], 6);
+};
+
+/* ---------- the present ---------- */
+const PINE = [.07, .46, .27], PINEB = [.04, .30, .18], RED = [.92, .13, .16], REDB = [.60, .06, .10];
+const parcel = (x, w, h, c, r) => {
+  const y = FLOOR + 2;
+  box(x, y - h, w, h, c, 1); box(x, y - h, w * .3, h, [c[0] * .7, c[1] * .7, c[2] * .7], 1); box(x - 1, y - h - 2.6, w + 2, 3.6, [min(1, c[0] * 1.25), min(1, c[1] * 1.25), min(1, c[2] * 1.25)], 1);
+  box(x + w * .42, y - h - 2.6, w * .16, h + 2.6, r, 1); oval(x + w * .36, y - h - 4.6, w * .15, 2.2, r, 1, 1, .5); oval(x + w * .64, y - h - 4.6, w * .15, 2.2, r, 1, 1, -.5);
+};
+const floorAndParcels = () => {
+  box(-120, 166, 420, 2, [.34, .20, .15], 6); box(-120, FLOOR - 4, 420, 40, [.38, .20, .10], 6);
+  for (let i = 0; i < 5; i++) stroke(-120, FLOOR - 1 + i * 3.2, 300, FLOOR - 1 + i * 3.2, .5, .5, [.26, .13, .06], 6);
+  parcel(-14, 26, 22, [.20, .30, .72], [1, .82, .34]); parcel(4, 15, 13, [.84, .66, .24], [.72, .10, .14]); parcel(126, 24, 30, [.48, .20, .56], [.95, .90, .82]);
+};
+const boxBack = () => { box(BOXX - 26, 130, 52, 12, [.03, .16, .11], 1); };
+const boxFront = (t) => {
+  const bump = t > LAND ? sin((t - LAND) * 26) * exp((LAND - t) * 7) : 0, close = ramp(LID - .35, LID, t), band = smooth(LID + .12, LID + .55, t), bow = ramp(LID + .5, LID + .85, t);
+  save();
+  move(BOXX, FLOOR + 2); size(1 + bump * .03, 1 - bump * .05);
+  box(-26, -46, 52, 46, PINE, 1); box(-26, -46, 15, 46, PINEB, 1);
+  for (let i = 0; i < 18; i++) oval(-22 + (i % 6) * 8.8 + (floor(i / 6) & 1) * 4, -38 + floor(i / 6) * 15, .9, .8, [.62, .86, .62], 1);
+  // tissue paper that puffs out when something falls into it
+  if (close < 1) for (let i = 0; i < 11; i++) { const p = (i - 5) * 5, up = 3.4 + rand(i + 20) * 2.6 + max(0, bump) * 7; fill([p - 3.6, -44, p - 1 + rand(i) * 2, -45 - up, p + 3.6, -44], i & 1 ? [.98, .93, .90] : [.86, .78, .80], 1); }
+  if (band) { box(-3.6, -46, 7.2, 46 * band, RED, 1); box(-3.6, -46, 1.8, 46 * band, REDB, 1); box(-26 * band, -26, 52 * band, 6, RED, 1); }
+  if (close) {
+    const k = close * close, y = mix(-120, -46, k), tilt = (1 - k) * .5;
+    save(); move(0, y); turn(tilt);
+    box(-28.5, -7, 57, 9.4, [.10, .56, .33], 1); box(-28.5, .6, 57, 1.8, PINEB, 1);
+    if (band) { box(-3.6, -7, 7.2, 9.4, RED, 1); }
+    if (bow) {
+      const g = overshoot(bow), sway = sin(t * 2) * .03;
+      for (const d of [-1, 1]) {
+        save(); move(0, -8); turn(d * (.15 + sway)); size(d * g, g);
+        draw('M 0 0 C 4 -9 13 -13 17 -8 C 19 -3 10 2 0 0 Z', RED, 1); draw('M 3 -2 C 6 -7 12 -9 14 -7 C 14 -4 8 -1 3 -2 Z', REDB, 1);
+        draw('M 0 0 C 5 2 8 6 11 12 L 7.6 11.4 L 6 14 C 4 8 2 5 -1 2 Z', RED, 1);
+        restore();
+      }
+      oval(0, -8.4, 2.8 * g, 2.6 * g, [1, .26, .26], 1);
+    }
+    restore();
+  }
+  restore();
+};
+const CARD = LID + .95;
+const cardText = (t) => {
+  if (t < CARD) return;
+  const col = floor(atX(BOXX + 13, 148) / SX), row = floor(atY(BOXX + 13, 148) / SY);
+  for (let y = 0; y < 5; y++) for (let x = 0; x < 13; x++) put(col - 1 + x, row + y, 32, 0, 0, 0);
+  write(col - 1, row, '.-----------.', [1, .92, .72]); write(col - 1, row + 4, "'-----------'", [1, .92, .72]);
+  for (let y = 1; y < 4; y++) { write(col - 1, row + y, '|', [1, .92, .72]); write(col + 11, row + y, '|', [1, .92, .72]); }
+  write(col + 1, row + 1, 'to:   dog', [1, .97, .88]); write(col + 1, row + 3, 'from: cat', [1, .75, .40]);
+};
+
+const christmas = (t) => {
+  const [gx, gy, ga] = globeAt(t);
+  /* the camera: close to the tree, back into the room, down with the globe, and to rest */
+  const out = easeBoth(ramp(4.5, 7.3, t)), down = smooth(TIP + .05, LAND + .35, t);
+  let zoom = exp(mix(Math.log(4.75 - t * .03), 0, out)), camX = mix(78, 80, out), camY = mix(45 - .15 * t, 45.5, out);
+  if (t > TIP) {
+    const chase = smooth(TIP, TIP + .5, t) * smooth(LAND + .3, LAND - .5, t);
+    zoom = 1 + chase * .75; camX = mix(mix(80, 62, down), gx, chase); camY = mix(mix(45.5, 141, down), gy + 4, chase);
+  }
+  move(80, HIGH / 2); size(zoom); move(-camX, -camY);
+  if (zoom < 4.4) room(t, camX, camY); else wipe();
+
+  /* what the cat does */
+  const catX = keys(t, [9.2, 124], [9.7, 110], [10.6, 110], [11, 96], [11.8, 96], [12.3, 88]);
+  const catY = keys(t, [7, 96], [7.4, 73], [7.95, 73], [8.4, 51], [12.5, 51], [13, 56]);
+  const stare = (t > 9.55 && t < 10.15) || (t > 10.95 && t < 11.72), blink = (t > 9.8 && t < 9.93) || (t > 8.55 && t < 8.66) ? .1 : 1;
+  const look2 = [stare ? 0 : clamp((gx - catX) / 26, -1, 1), stare ? .1 : t > TIP ? 1 : .15];
+  if (t > 6.9 && t < 13.6) {
+    if (t > 7.9) fill([catX - 13, 92, catX - 12, catY + 8, catX + 12, catY + 8, catX + 15, 92], FUR), fill([catX - 7, 92, catX - 6, catY + 9, catX + 6, catY + 9, catX + 7, 92], CREAM);
+    catHead(t, catX, catY, { lid: blink * (stare ? .66 : 1), gx: look2[0], gy: look2[1], wide: stare ? .15 : t < 8.4 ? 1 : .75, tilt: sin(t * 1.3) * .03 - (stare ? 0 : .05) });
+  }
+  if (zoom < 4.4) table(t, gx);
+  const inBox = t > LAND - .35;
+  if (t > 16.4) {
+    // somebody has smelled a present
+    const up = overshoot(ramp(16.5, 16.85, t)), happy = smooth(17.1, 17.4, t), bob = happy * abs(sin(t * 8)) * 1.6;
+    dogHead(t, 3, mix(182, 139, up) - bob, { yaw: .62, gx: 1, gy: .3, lift: .32 + happy * (.30 + .16 * sin(t * 8)), grin: happy > .3 ? 1 : 0, tongue: .25, tilt: .05 + happy * .06 * sin(t * 4) });
+  }
+  if (t > TIP) { floorAndParcels(); boxBack(); }
+  if (t < LID) globe(t, zoom, gx, gy + (t > LAND ? 2 : 0), ga);
+  // the paw comes over the table, just as slowly as you fear
+  if (t > 8.6 && t < 12.9) {
+    let reach = 0;
+    for (const [i, tap] of TAPS.entries()) reach = max(reach, i < 2 ? keys(t, [tap - .32, 0], [tap, 1, easeIn], [tap + .16, 1], [tap + .5, 0]) : keys(t, [tap - .7, 0], [tap - .1, .97], [tap, 1], [TIP + .1, 1], [TIP + .5, 0]));
+    const px = mix(catX - 9, gx + GLASS + 4.2, reach), py = mix(71, 52, reach);
+    if (reach > .02) catPaw(catX - 13, 75, px, py); else oval(catX - 9, 70.5, 5.4, 3.4, CREAM);
+    oval(catX + 10, 70.5, 5.4, 3.4, CREAM); stroke(catX + 8.4, 69, catX + 8.4, 72, .5, .5, FURB); stroke(catX + 11.6, 69, catX + 11.6, 72, .5, .5, FURB);
+  }
+  if (t > TIP) {
+    boxFront(t);
+    // the cat comes down to look at its work
+    const k = ramp(15.55, 16, t), y = mix(20, 142, k * k), sq = t > 16 ? 1 - .13 * sin(min(1, (t - 16) / .3) * PI) : 1.05;
+    if (k > 0) {
+      const cx = 102, lid = keys(t, [17.4, 1], [18, .1], [18.7, .1], [19.2, .7]), wag = sin(t * 2.2) * 3;
+      save(); move(cx, FLOOR + 2 - (142 - y)); size(1, sq); move(0, -38);
+      strokes([12, 33, 21, 35, 27, 30, 28 + wag * .5, 22, 25 + wag, 15], 5, 3.4, FUR); for (let i = 0; i < 3; i++) stroke(25 + i * 1.4 + wag * i * .1, 31 - i * 5, 30 + i * .4 + wag * i * .1, 30 - i * 5, 1.6, 1, FURB);
+      draw('M -8 6 C -15 14 -18 28 -15 38 L 15 38 C 18 28 15 14 8 6 Z', FUR); for (const d of [-1, 1]) for (let i = 0; i < 3; i++) stroke(d * (14.4 + i), 17 + i * 6, d * (8.6 + i * .8), 19 + i * 5.4, 2, .6, FURB);
+      draw('M -6 8 C -9 18 -7 27 0 30 C 7 27 9 18 6 8 Z', CREAM);
+      for (const d of [-1, 1]) { stroke(d * 5, 24, d * 5.4, 36, 7, 6, FUR); oval(d * 5.6, 36, 5, 2.8, CREAM); stroke(d * 5.6 - 1.4, 35, d * 5.6 - 1.4, 38, .5, .5, FURB); stroke(d * 5.6 + 1.4, 35, d * 5.6 + 1.4, 38, .5, .5, FURB); }
+      catHead(t, 0, 0, { lid, gx: t > 16.2 && t < 16.6 ? 0 : -1, gy: .15, wide: .62, yaw: t > 16.2 && t < 16.6 ? 0 : -.32 * smooth(16.6, 16.8, t), tilt: -.07 * smooth(17, 18, t) });
+      restore();
+      // a cat that closes its eyes at you is saying something
+      const a = t - 17.8;
+      if (a > 0 && a < 2.2) {
+        const s = overshoot(min(1, a / .4)) * .62, f = 1 - smooth(1.8, 2.2, a);
+        save(); move(84 + sin(a * 2.4) * 1.6, 117 - a * 5); size(s);
+        if (f > .05) draw('M 0 9 C -10 1 -12 -4 -9 -8 C -6 -11 -1.5 -9.4 0 -5 C 1.5 -9.4 6 -11 9 -8 C 12 -4 10 1 0 9 Z', [1 * f, .24 * f, .34 * f], 1);
+        restore();
+      }
+    }
+  }
+  develop();
+
+  /* small things that are characters of their own */
+  if (t < LID) {
+    save(); move(gx, gy); turn(ga); villageLights(t, zoom); restore();
+    if (zoom < 1.5 && t < TIP) {
+      // the letters keep their columns and only step up and down when the plate rocks
+      save(); move(gx, gy); turn(ga);
+      const k = SX / m0, first = floor(atX(0, 22.9) / SX) - 7;
+      for (let i = 0; i < 15; i++) if (i !== 5) put(first + i, floor(atY((i - 7) * k, 22.9) / SY), 'MERRY CHRISTMAS'.charCodeAt(i), 1, .88, .56);
+      restore();
+    }
+    snowfall(t, zoom, gx, gy, t > LAND - .4 ? 131 - 2 : 1e9);
+  }
+  if (zoom < 4.4 && t < 13.2) roomSnow(t);
+  const say = (from, to, x, y, text, c) => { if (t > from && t < to) write(floor(atX(x, y) / SX), floor(atY(x, y) / SY), text, c); };
+  say(9.02, 9.5, 88, 38, '*tap*', [1, .92, .70]); say(10.42, 10.9, 74, 38, '*tap*', [1, .92, .70]);
+  say(11.05, 11.7, 112, 32, '. . .', [1, .95, .85]);
+  if (t > LAND && t < LAND + .9) for (let i = 0; i < 46; i++) { const a = t - LAND, vx = (rand(i * 2 + 5000) - .5) * 70, vy = 26 + rand(i * 2 + 5001) * 40, x = BOXX + vx * a, y = 131 - vy * a + 60 * a * a; if (y < 131) mark(x, y, "*'o~,"[i % 5].charCodeAt(0), 1, .94, .90); }
+  if (t > CARD) cardText(t);
+  for (let i = 0; i < 6; i++) { const a = t - 17.9 - i * .32; if (a > 0 && a < 2.4) { const col = floor(atX(76 + sin(a * 2.6 + i) * 3 + i * 4, 0) / SX), row = floor(atY(0, 122 - a * 11) / SY), f = 1 - smooth(1.6, 2.4, a); write(col, row, '<3', [1 * f, .38 * f, .48 * f]); } }
+};
+
+/* ====================================================================== *
+ *  6. THE ROLLERCOASTER
+ *  A real track in three dimensions, ridden at the speed gravity gives.
+ * ====================================================================== */
+// Each piece: length in metres, then at its end the pitch, how far it turns, the roll (degrees), and what it is.
+const KINDS = ['lift', 'rail', 'loop', 'rings', 'ramp', 'gap', 'home'];
+const PLAN = [
+  [58, 33, 0, 0, 'lift'], [8, 0, 0, 0, 'rail'], [11, -60, -7, -14, 'rail'], [17, -60, 0, 0, 'rail'], [27, 3, 0, 0, 'rail'],
+  [68, 363, 0, 0, 'loop'], [12, 372, 9, 0, 'rail'], [64, 350, 0, 360, 'rings'], [14, 360, -4, 360, 'rail'], [18, 385, 0, 360, 'ramp'],
+  [0, 334, 0, 360, 'gap'], [18, 360, 0, 360, 'home'], [80, 360, 0, 360, 'home'],
+];
+const DS = .25, LIFT = 4.6, START = 42, PULL = 17;   // gravity is a little stronger here: it makes a better film
+const spine = [], kinds = [], times = [];      // nine numbers for a spot: place, right, up
+(() => {
+  const rad = PI / 180, ease = (k) => k * k * (3 - 2 * k);
+  let x = 0, y = 3, z = -52, pitch = 33, yaw = 0, roll = 0, time = 0, energy = 0, speed = LIFT, gone = 0;
+  const lay = (kind) => {
+    const p = pitch * rad, h = yaw * rad, r = roll * rad;
+    const right = [cos(h), 0, -sin(h)], up = [-sin(p) * sin(h), cos(p), -sin(p) * cos(h)], c = cos(r), s = sin(r);
+    spine.push(x, y, z, right[0] * c - up[0] * s, right[1] * c - up[1] * s, right[2] * c - up[2] * s, up[0] * c + right[0] * s, up[1] * c + right[1] * s, up[2] * c + right[2] * s);
+    kinds.push(KINDS.indexOf(kind)); times.push(time);
+    // the chain pulls it up at one speed; after that only gravity and a little friction
+    if (kind === 'lift') energy = PULL * y + speed * speed / 2;
+    else speed = max(6.4, sqrt(max(0, 2 * (energy - PULL * y - gone * .25))));
+    if (kind === 'home') speed = max(9, speed);
+    if (kind !== 'lift') gone += DS;
+    if (gone || kinds.length * DS > START) time += DS / speed / (kind === 'gap' ? .60 : 1);   // and the flight is slow motion
+    x += cos(p) * sin(h) * DS; y += sin(p) * DS; z += cos(p) * cos(h) * DS;
+  };
+  for (const [length, toPitch, turned, toRoll, kind] of PLAN) {
+    const p0 = pitch, y0 = yaw, r0 = roll, n = length / DS;
+    // over the gap there is no track, only a thrown train
+    if (kind === 'gap') { while (pitch > toPitch) { lay(kind); pitch -= PULL * cos(pitch * rad) / (speed * speed) * DS / rad; } continue; }
+    for (let i = 1; i <= n; i++) {
+      const f = i / n, e = kind === 'loop' ? f - .42 * sin(TAU * f) / TAU : ease(f);
+      pitch = p0 + (toPitch - p0) * e; yaw = y0 + turned * ease(f); roll = r0 + (toRoll - r0) * ease(f);
+      if (kind === 'loop') x += .085 * DS * sin(PI * f) * 1.6;         // so that the way out misses the way in
+      lay(kind);
+    }
+  }
+})();
+const track = Float32Array.from(spine), TRACK_N = kinds.length;
+const sAt = (t) => {
+  if (t <= 0) return START + t * LIFT;
+  let lo = 0, hi = TRACK_N - 2;
+  while (lo < hi) { const m = (lo + hi + 1) >> 1; if (times[m] <= t) lo = m; else hi = m - 1; }
+  const d = times[lo + 1] - times[lo];
+  return (lo + (d > 0 ? min(1, (t - times[lo]) / d) : 0)) * DS;
+};
+const kindAt = (s) => kinds[max(0, min(TRACK_N - 1, floor(s / DS)))];
+
+/* ---------- a small painter for three dimensions ---------- */
+const depth = new Float32Array(W * H);        // one divided by the distance of what is there, 0 for nothing
+const sparkAt = new Float32Array(CELLS);      // the same for the lights, which are characters of their own
+const sparkCode = new Uint8Array(CELLS), sparkInk = new Float32Array(CELLS * 3);
+const newEye = () => ({ x: 0, y: 0, z: 0, r: [1, 0, 0], u: [0, 1, 0], f: [0, 0, 1], lens: 400 });
+let eye = newEye(), was = newEye();           // where we look from now, and a blink ago
+const MIDX = W / 2, MIDY = H * .42, FLAT = UY / UX, MIST = 170;
+let qx = 0, qy = 0, qz = 0;
+const toEye = (e, x, y, z) => {
+  const a = x - e.x, b = y - e.y, c = z - e.z;
+  qx = a * e.r[0] + b * e.r[1] + c * e.r[2]; qy = a * e.u[0] + b * e.u[1] + c * e.u[2]; qz = a * e.f[0] + b * e.f[1] + c * e.f[2];
+};
+// Fills the convex shape in pts, nearer than what is there; its nearness is a * x + b * y + c.
+const cast = (n, r, g, bl, m, a, b, c) => {
+  let lo = 1e9, hi = -1e9;
+  for (let i = 1; i < n * 2; i += 2) { if (pts[i] < lo) lo = pts[i]; if (pts[i] > hi) hi = pts[i]; }
+  const y1 = min(H - 1, floor(hi - .5));
+  for (let y = max(0, ceil(lo - .5)); y <= y1; y++) {
+    const at = y + .5;
+    let x0 = 1e9, x1 = -1e9;
+    for (let i = 0, j = n * 2 - 2; i < n * 2; j = i, i += 2) {
+      const p = pts[j + 1], q = pts[i + 1];
+      if ((p <= at) !== (q <= at)) { const x = pts[j] + (at - p) / (q - p) * (pts[i] - pts[j]); if (x < x0) x0 = x; if (x > x1) x1 = x; }
+    }
+    const from = max(0, ceil(x0 - .5)), to = min(W - 1, floor(x1 - .5));
+    for (let x = from, i = y * W + from, near = a * from + b * y + c; x <= to; x++, i++, near += a) if (near > depth[i]) { depth[i] = near; R[i] = r; G[i] = g; B[i] = bl; stuff[i] = m; }
+  }
+};
+const NEAR = .4;
+const beam = (x0, y0, z0, x1, y1, z1, wide, c, m = 1, light = 1) => {
+  toEye(eye, x0, y0, z0); let ax = qx, ay = qy, az = qz;
+  toEye(eye, x1, y1, z1); let bx = qx, by = qy, bz = qz;
+  if (az < NEAR && bz < NEAR) return;
+  if (az < NEAR) { const k = (NEAR - az) / (bz - az); ax += (bx - ax) * k; ay += (by - ay) * k; az = NEAR; } else if (bz < NEAR) { const k = (NEAR - bz) / (az - bz); bx += (ax - bx) * k; by += (ay - by) * k; bz = NEAR; }
+  const ia = 1 / az, ib = 1 / bz, l = eye.lens;
+  ax = MIDX + ax * ia * l; ay = MIDY - ay * ia * l * FLAT; bx = MIDX + bx * ib * l; by = MIDY - by * ib * l * FLAT;
+  if ((ax < 0 && bx < 0) || (ax > W && bx > W) || (ay < 0 && by < 0) || (ay > H && by > H)) return;
+  const h0 = max(.52, wide / 2 * ia * l), h1 = max(.52, wide / 2 * ib * l), dx = bx - ax, dy = by - ay, d2 = dx * dx + dy * dy || 1, d = sqrt(d2), ox = -dy / d, oy = dx / d;
+  pts[0] = ax + ox * h0; pts[1] = ay + oy * h0; pts[2] = bx + ox * h1; pts[3] = by + oy * h1; pts[4] = bx - ox * h1; pts[5] = by - oy * h1; pts[6] = ax - ox * h0; pts[7] = ay - oy * h0;
+  // far away and thin things grow dim
+  const f = exp(-min(az, bz) / MIST) * light * (h0 < .53 ? max(.45, wide * ia * l) : 1), a = (ib - ia) * dx / d2, b = (ib - ia) * dy / d2;
+  cast(4, min(1, c[0] * f), min(1, c[1] * f), min(1, c[2] * f), m, a, b, ia - a * ax - b * ay);
+};
+const face = (list, c, m = 1) => {
+  // list: x, y, z of three or more corners; what is behind the eye is cut away
+  const n = list.length / 3, out = [];
+  let px = 0, py = 0, pz = 0;
+  toEye(eye, list[n * 3 - 3], list[n * 3 - 2], list[n * 3 - 1]); px = qx; py = qy; pz = qz;
+  let close = 1e9;
+  for (let i = 0; i < n; i++) {
+    toEye(eye, list[i * 3], list[i * 3 + 1], list[i * 3 + 2]);
+    if ((qz >= NEAR) !== (pz >= NEAR)) { const k = (NEAR - pz) / (qz - pz); out.push(px + (qx - px) * k, py + (qy - py) * k, NEAR); }
+    if (qz >= NEAR) { out.push(qx, qy, qz); close = min(close, qz); }
+    px = qx; py = qy; pz = qz;
+  }
+  const k = out.length / 3;
+  if (k < 3) return;
+  for (let i = 0; i < k; i++) { const q = 1 / out[i * 3 + 2]; pts[i * 2] = MIDX + out[i * 3] * q * eye.lens; pts[i * 2 + 1] = MIDY - out[i * 3 + 1] * q * eye.lens * FLAT; out[i * 3 + 2] = q; }
+  // the plane of nearness through three corners
+  const x0 = pts[0], y0 = pts[1], z0 = out[2], x1 = pts[2] - x0, y1 = pts[3] - y0, z1 = out[5] - z0, x2 = pts[k * 2 - 2] - x0, y2 = pts[k * 2 - 1] - y0, z2 = out[k * 3 - 1] - z0, det = x1 * y2 - x2 * y1;
+  if (abs(det) < 1e-6) return;
+  const a = (z1 * y2 - z2 * y1) / det, b = (x1 * z2 - x2 * z1) / det, f = exp(-close / MIST);
+  cast(k, c[0] * f, c[1] * f, c[2] * f, m, a, b, z0 - a * x0 - b * y0);
+};
+// A light is one character. When it rushes by, it becomes a streak.
+const lamp = (x, y, z, r, g, b, big = 0, streak = 0) => {
+  toEye(eye, x, y, z);
+  if (qz < NEAR) return;
+  const q = 1 / qz, sx = MIDX + qx * q * eye.lens, sy = MIDY - qy * q * eye.lens * FLAT, dist = qz;
+  if (sx < -90 || sx > W + 90 || sy < -90 || sy > H + 90) return;
+  if (streak && dist < 60) {
+    toEye(was, x, y, z);
+    if (qz > NEAR) {
+      const ox = MIDX + qx / qz * was.lens, oy = MIDY - qy / qz * was.lens * FLAT, dx = ox - sx, dy = oy - sy, d = hypot(dx, dy);
+      if (d > 7) {
+        const nx = -dy / d * .8, ny = dx / d * .8, k = min(1, 70 / d) * streak;
+        pts[0] = sx + nx; pts[1] = sy + ny; pts[2] = sx + dx * k + nx * .6; pts[3] = sy + dy * k + ny * .6; pts[4] = sx + dx * k - nx * .6; pts[5] = sy + dy * k - ny * .6; pts[6] = sx - nx; pts[7] = sy - ny;
+        cast(4, r, g, b, 0, 0, 0, q);
+        return;
+      }
+    }
+  }
+  if (sx < 0 || sx >= W || sy < 0 || sy >= H) return;
+  const cell = floor(sy / SY) * COLS + floor(sx / SX);
+  if (q < sparkAt[cell] || q * 1.01 < depth[floor(sy) * W + floor(sx)]) return;
+  sparkAt[cell] = q;
+  const size2 = big + (dist < 14 ? 3 : dist < 34 ? 2 : dist < 90 ? 1 : 0), high = fract(sy / SY);
+  sparkCode[cell] = size2 > 2 ? 64 : size2 > 1 ? 79 : size2 > 0 ? (high < .3 ? 39 : high > .75 ? 46 : 42) : high < .4 ? 39 : high > .7 ? 46 : 58;
+  const f = big ? 1 : max(.35, exp(-dist / 260));
+  sparkInk[cell * 3] = r * f; sparkInk[cell * 3 + 1] = g * f; sparkInk[cell * 3 + 2] = b * f;
+};
+
+/* ---------- along the track ---------- */
+const spot = new Float32Array(9), ahead = new Float32Array(9);
+const along = (s, to) => {
+  const q = clamp(s / DS, 0, TRACK_N - 2), i = floor(q), f = q - i;
+  for (let k = 0; k < 9; k++) to[k] = mix(track[i * 9 + k], track[i * 9 + 9 + k], f);
+  return to;
+};
+// A place next to the track: side and up in metres.
+const beside = (p, side, up) => [p[0] + p[3] * side + p[6] * up, p[1] + p[4] * side + p[7] * up, p[2] + p[5] * side + p[8] * up];
+const setEye = (e, t) => {
+  const s = sAt(t), v = (sAt(t + .05) - sAt(t - .05)) * 10, p = along(s, spot), fast = smooth(6, 32, v);
+  const jolt = kindAt(s) === 6 ? .16 * exp((HOME - s) * .12) * sin(s * 5) : 0, shake = fast * .03;
+  const c = beside(p, sin(t * 31) * shake, 1.75 + sin(t * 37) * shake + jolt + (t < 4 ? abs(sin(t * 12)) * .035 : 0)), q = along(s + mix(7, 10, fast), ahead), g = beside(q, 0, 1.45);
+  let f = [g[0] - c[0], g[1] - c[1], g[2] - c[2]];
+  const l = hypot(...f); f = f.map((k) => k / l);
+  const w = along(s + 2.5, ahead), d = w[6] * f[0] + w[7] * f[1] + w[8] * f[2];
+  let u = [w[6] - f[0] * d, w[7] - f[1] * d, w[8] - f[2] * d];
+  const m = hypot(...u); u = u.map((k) => k / m);
+  e.x = c[0]; e.y = c[1]; e.z = c[2]; e.f = f; e.u = u; e.r = [u[1] * f[2] - u[2] * f[1], u[2] * f[0] - u[0] * f[2], u[0] * f[1] - u[1] * f[0]];
+  e.lens = W / 2 / tan(mix(74, 96, fast) * PI / 360);
+  return s;
+};
+const firstOf = (kind) => kinds.indexOf(KINDS.indexOf(kind)) * DS;
+const RAMP = firstOf('ramp'), GAP = firstOf('gap'), HOME = firstOf('home'), RINGS = firstOf('rings'), LOOP = firstOf('loop'), LAKE = [track[floor(GAP / DS) * 9 + 2] - 5, track[floor(HOME / DS) * 9 + 2] + 95];
+const PHOTO = times[kinds.indexOf(6)] + .5;   // when the ride photo is shown
+
+/* ---------- the park ---------- */
+const NEON = [[1, .25, .55], [.25, .85, 1], [1, .82, .28], [.55, .40, 1], [.35, 1, .62]];
+// Paths that wind through the park, with lamps on both sides.
+const WAYS = [[-58, 9, 0], [-31, 7, 2], [-14, 4, 4.4], [16, 5, 1], [31, 8, 3.1], [54, 9, 5.2]];
+const wayAt = (w, z) => WAYS[w][0] + sin(z * .043 + WAYS[w][2]) * WAYS[w][1];
+const LIGHTS = Array.from({ length: 780 }, (_, i) => {
+  const w = i % 6, k = floor(i / 12), z = k * 4.6 - 34;
+  return [wayAt(w, z) + (floor(i / 6) & 1 ? 2.4 : -2.4), 2.4, z, (w * 2 + floor((z + 34) / 9.2)) % 5];
+}).filter((l) => l[2] < LAKE[0] - 2 || l[2] > LAKE[1] + 2);
+const TENTS = [[-19, 34, 7, 0], [23, 44, 8, 0], [36, 70, 7, 1], [-24, 64, 6, 2], [23, 106, 8, 2], [-20, 132, 7, 1], [42, 128, 6, 0], [-46, 40, 8, 1], [48, 24, 7, 2]];
+const CANVAS = [[.94, .18, .26], [.20, .46, .95], [.98, .70, .20]];
+const BOOTHS = Array.from({ length: 34 }, (_, i) => { const w = i % 6, z = floor(i / 6) * 24 + 4 + (i % 3) * 7; return [wayAt(w, z) + (i & 1 ? 6 : -6), z, i % 5]; });
+const PINES = Array.from({ length: 90 }, (_, i) => [(rand(i * 4 + 11) < .5 ? -1 : 1) * (7 + rand(i * 4 + 12) * 60), rand(i * 4 + 13) * 250 - 30, 3.5 + rand(i * 4 + 14) * 4]).filter((p) => p[1] < LAKE[0] - 4 || p[1] > LAKE[1] + 4);
+const BURSTS = [
+  [2.9, -70, 78, 250, 1, 30], [3.7, 34, 92, 270, 0, 36], [4.4, -20, 74, 240, 2, 34], [5.0, 86, 80, 260, 4, 32], [5.6, -98, 88, 280, 3, 34],
+  [13.2, -60, 84, 330, 2, 34], [14.2, 56, 90, 350, 1, 40], [14.8, -14, 84, 330, 0, 42], [15.2, -96, 66, 340, 4, 36], [15.5, 84, 56, 330, 2, 40], [15.8, 6, 60, 350, 3, 40], [16.1, -56, 44, 340, 1, 34], [16.4, 48, 42, 330, 0, 36], [16.7, -8, 38, 340, 2, 34],
+];
+const MOON = (() => { const a = .16, e = .60; return [sin(a) * cos(e), sin(e), cos(a) * cos(e)]; })();
+
+const parkSky = (t) => {
+  const { r, u, f, lens } = eye, h = eye.y;
+  for (let row = 0, cell = 0; row < ROWS; row++) {
+    const sy = (MIDY - (row + .5) * SY) / lens / FLAT;
+    for (let col = 0; col < COLS; col++, cell++) {
+      const sx = (col * SX + 2 - MIDX) / lens;
+      let dx = f[0] + r[0] * sx + u[0] * sy, dy = f[1] + r[1] * sx + u[1] * sy, dz = f[2] + r[2] * sx + u[2] * sy, cr, cg, cb, m = 2;
+      const l = 1 / sqrt(dx * dx + dy * dy + dz * dz);
+      dx *= l; dy *= l; dz *= l;
+      if (dy < -.006) {
+        const d = h / -dy, x = eye.x + dx * d, z = eye.z + dz * d, mist = exp(-d / 210);
+        if (z > LAKE[0] && z < LAKE[1] && abs(x) < 150) {
+          // water, with the colours of the fireworks and the town on it
+          const n = look(fogFine, x * 1.6 + t * 4, z * 6), n2 = look(fogFine, x * .9 - t * 3, z * 1.4 + 50), c = NEON[floor(n2 * 4.99)], q = smooth(.60, .86, n);
+          cr = (.06 + q * c[0] * .8) * mist; cg = (.07 + q * c[1] * .8) * mist; cb = (.22 + q * c[2] * .8) * mist; m = 3;
+        } else {
+          const near = smooth(80, 10, d), n = look(fogFine, x * 5, z * 5);
+          cr = .045 + near * n * .10; cg = .085 + near * n * .22; cb = .115 + near * n * .13; m = 0;
+          // every lamp throws a pool of its own colour on the ground
+          const k = (z + 34) / 9.2, dz = (k - floor(k) - .5) * 9.2;
+          for (let w = 0; w < 6; w++) {
+            const o = x - wayAt(w, z), q = o * o + dz * dz;
+            if (q > 60 || abs(o) > 7) continue;
+            const c = NEON[(w * 2 + floor(k) + 500) % 5], g = .85 * exp(-q / 9) + (abs(o) < 1.7 ? .14 : 0);
+            cr += c[0] * g; cg += c[1] * g; cb += c[2] * g;
+          }
+          cr *= mist; cg *= mist; cb *= mist;
+        }
+        const haze = (1 - mist) * .36; cr += haze; cg += haze * .28; cb += haze * .85;
+      } else {
+        const e = dy * 1.25, az = atan2(dx, dz) * 60;
+        cr = mix(.46, .05, smooth(0, .55, e)); cg = mix(.13, .05, smooth(0, .4, e)); cb = mix(.44, .20, smooth(0, .8, e));
+        const cl = look(fogSoft, az * 1.2 + t * .6, dy * 150) * smooth(.5, .1, dy);
+        cr += cl * .16; cg += cl * .04; cb += cl * .14;
+        // a town on the horizon
+        if (dy < .02 + rand(floor(az / 1.7) + 400) * rand(floor(az / 1.7) + 900) * .13) { const lit = rand2(floor(az * 1.3), floor(dy * 95)) > .5; cr = lit ? .92 : .10; cg = lit ? .66 : .06; cb = lit ? .36 : .18; m = 1; }
+        const mo = dx * MOON[0] + dy * MOON[1] + dz * MOON[2];
+        if (mo > .85) { const g = exp((mo - 1) * 60) * .5; cr += g * .8; cg += g * .75; cb += g * .7; }
+      }
+      const i0 = row * SY * W + col * SX;
+      for (let q = 0; q < SY; q++) { const i = i0 + q * W; R[i] = R[i + 1] = R[i + 2] = R[i + 3] = cr; G[i] = G[i + 1] = G[i + 2] = G[i + 3] = cg; B[i] = B[i + 1] = B[i + 2] = B[i + 3] = cb; stuff[i] = stuff[i + 1] = stuff[i + 2] = stuff[i + 3] = m; }
+    }
+  }
+  const mz = MOON[0] * f[0] + MOON[1] * f[1] + MOON[2] * f[2];
+  if (mz > .1) {
+    const x = MIDX + (MOON[0] * r[0] + MOON[1] * r[1] + MOON[2] * r[2]) / mz * lens, y = MIDY - (MOON[0] * u[0] + MOON[1] * u[1] + MOON[2] * u[2]) / mz * lens * FLAT, q = lens * .115;
+    const disc = (ox, oy, k, c) => { for (let i = 0; i < 24; i++) { pts[i * 2] = x + (ox + cos(i / 24 * TAU) * k) * q; pts[i * 2 + 1] = y + (oy + sin(i / 24 * TAU) * k) * q * FLAT; } cast(24, c[0], c[1], c[2], 2, 0, 0, k > .9 ? 1e-7 : 2e-7); };
+    disc(0, 0, 1, [1, .96, .82]); disc(-.35, -.25, .24, [.82, .77, .66]); disc(.25, .35, .30, [.86, .81, .70]); disc(.35, -.4, .14, [.82, .77, .66]);
+  }
+};
+
+const parkRides = (t) => {
+  // big wheel
+  const cx = -40, cy = 31, cz = 112, rad = 27, neon = 1.7;
+  for (let i = 0; i < 28; i++) {
+    const a = i / 28 * TAU + t * .22, b = a + TAU / 28, c = NEON[floor(i / 28 * 5 + t * 1.5) % 5];
+    beam(cx + cos(a) * rad, cy + sin(a) * rad, cz, cx + cos(b) * rad, cy + sin(b) * rad, cz, .8, c, 1, neon); beam(cx + cos(a) * rad * .72, cy + sin(a) * rad * .72, cz, cx + cos(b) * rad * .72, cy + sin(b) * rad * .72, cz, .5, NEON[(i + 3) % 5], 1, neon);
+    if (i % 2 === 0) beam(cx, cy, cz, cx + cos(a) * rad, cy + sin(a) * rad, cz, .36, [.62, .52, .95], 1, 1.3);
+    if (i % 2 === 0) { const x = cx + cos(a) * (rad + .4), y = cy + sin(a) * (rad + .4) - 1.6; face([x - 1.2, y - 1.2, cz - .6, x + 1.2, y - 1.2, cz - .6, x + 1.2, y + .8, cz - .6, x - 1.2, y + .8, cz - .6], NEON[(i >> 1) % 5]); }
+    lamp(cx + cos(a) * rad, cy + sin(a) * rad, cz - .8, 1, .95, .75, 1);
+  }
+  beam(cx, cy, cz + 1, cx - 9, 0, cz + 2, .8, [.50, .44, .80]); beam(cx, cy, cz + 1, cx + 9, 0, cz + 2, .8, [.50, .44, .80]);
+  // a tower with a light that climbs and falls
+  beam(33, 0, 150, 33, 44, 150, 1.6, [.40, .34, .78]); const lift = 4 + 38 * abs(sin(t * .8)); beam(30.6, lift, 149, 35.4, lift, 149, 2.4, [1, .35, .55]);
+  for (let i = 0; i < 11; i++) lamp(33, 4 + i * 4, 148.8, ...NEON[(i + floor(t * 6)) % 5]);
+  for (const [x, z, s, k] of TENTS) for (let i = 0; i < 6; i++) {
+    // canvas in stripes
+    const a = PI + i / 6 * PI, b = PI + (i + 1) / 6 * PI, c = i & 1 ? [.95, .90, .84] : CANVAS[k];
+    face([x, s * 1.25, z, x + cos(a) * s, s * .5, z + sin(a) * s, x + cos(b) * s, s * .5, z + sin(b) * s], c); face([x + cos(a) * s, s * .5, z + sin(a) * s, x + cos(b) * s, s * .5, z + sin(b) * s, x + cos(b) * s * .94, 0, z + sin(b) * s * .94, x + cos(a) * s * .94, 0, z + sin(a) * s * .94], [c[0] * .62, c[1] * .55, c[2] * .55]);
+    lamp(x + cos(a) * s, s * .5, z + sin(a) * s - .2, 1, .85, .45, 0, .8);
+  }
+  for (const [x, z, k] of BOOTHS) if (z > eye.z - 6 && z < LAKE[0] - 4) {
+    face([x - 1.8, 0, z - 1.5, x + 1.8, 0, z - 1.5, x + 1.8, 2.4, z - 1.5, x - 1.8, 2.4, z - 1.5], [1, .74, .36]); face([x - 2.2, 2.4, z - 1.9, x + 2.2, 2.4, z - 1.9, x + 1.6, 3.7, z + 1, x - 1.6, 3.7, z + 1], NEON[k]);
+  }
+  for (const [x, z, h] of PINES) { if (z < eye.z - 20) continue; const w = h * .34; face([x - w, 0, z, x + w, 0, z, x, h, z], [.06, .24, .20], 5); }
+  for (const [x, y, z, c] of LIGHTS) if (abs(z - eye.z) < 190) { const k = NEON[c].map((v) => mix(v, 1, .35)); lamp(x, y, z, k[0], k[1], k[2], 0, 1); if (z > eye.z && z - eye.z < 60) beam(x, 0, z, x, y, z, .12, [.24, .20, .34]); }
+};
+
+const rails = (t, s) => {
+  const from = floor(max(0, s - 3) / DS), to = min(TRACK_N - 9, floor((s + 210) / DS)), P = new Float32Array(9), Q = new Float32Array(9);
+  const read = (i, o) => { for (let k = 0; k < 9; k++) o[k] = track[i * 9 + k]; };
+  const line = (side, up, wide, c, light) => { const a = beside(P, side, up), b = beside(Q, side, up); beam(a[0], a[1], a[2], b[0], b[1], b[2], wide, c, 1, light); };
+  for (let i = from; i < to;) {
+    const far = i * DS - s, step = far < 24 ? 4 : 8, kind = kinds[i];
+    read(i, P); read(min(TRACK_N - 1, i + step), Q);
+    if (kind !== 5) {
+      line(-.62, 0, .16, [.40, .95, 1]); line(.62, 0, .16, [.40, .95, 1]); line(0, -.75, .42, [.62, .20, .72]);
+      const a = beside(P, -.72, -.04), b = beside(P, .72, -.04), c = beside(P, 0, -.75);
+      beam(...a, ...b, .15, [.92, .38, .80]);
+      if (far < 40) { beam(...a, ...c, .10, [.60, .24, .62]); beam(...b, ...c, .10, [.60, .24, .62]); }
+      // bulbs that run along the edge
+      if (i % 8 === 0) for (const d of [-1, 1]) { const o = beside(P, d * 1.15, .1), on = (floor(i / 8) - floor(t * 14)) % 4 === 0; lamp(o[0], o[1], o[2], 1, on ? .95 : .62, on ? .70 : .22, on ? 1 : 0, .7); }
+      // legs
+      if (i % 32 === 0 && P[7] > .25 && kind !== 2) {
+        const o = beside(P, 0, -.9), w = 1.2 + o[1] * .10;
+        beam(o[0], o[1], o[2], o[0] - w, 0, o[2], .42, [.40, .30, .74]); beam(o[0], o[1], o[2], o[0] + w, 0, o[2], .42, [.40, .30, .74]);
+        for (let y = o[1] - 6; y > 2; y -= 7) { const q = (o[1] - y) / o[1] * w; beam(o[0] - q, y, o[2], o[0] + q, y, o[2], .26, [.32, .24, .60]); }
+      }
+      if (kind === 2 && i % 24 === 0 && P[1] > 9) { const o = beside(P, 0, -.9); beam(o[0], o[1], o[2], o[0] + (i % 48 ? 9 : -9), 0, o[2] + (P[8] > 0 ? -5 : 5), .40, [.40, .30, .74]); }
+    }
+    i += step;
+  }
+  // gates of light over the lift hill
+  for (let g = START + 3; g < 62; g += 5) {
+    along(g, P);
+    const c = NEON[floor(g / 5 + t * 3) % 5], a = beside(P, -1.9, -.4), b = beside(P, -1.9, 3.7), d = beside(P, 1.9, 3.7), e = beside(P, 1.9, -.4);
+    beam(...a, ...b, .22, c); beam(...b, ...d, .22, c); beam(...d, ...e, .22, c);
+  }
+  // rings around the roll
+  if (s < RINGS + 66) for (let g = RINGS + 2; g < RINGS + 62; g += 4) {
+    if (g < s - 2 || g > s + 90) continue;
+    along(g, P);
+    const n = round((g - RINGS) / 4), c = NEON[(n + floor(t * 7)) % 5];
+    for (let i = 0; i < 18; i++) { const a = i / 18 * TAU, b = (i + 1) / 18 * TAU; beam(...beside(P, cos(a) * 3.5, 1.3 + sin(a) * 3.5), ...beside(P, cos(b) * 3.5, 1.3 + sin(b) * 3.5), .30, c); }
+  }
+  // a sign before the gap, and one behind it
+  for (const sign of SIGNS) {
+    const { at, half, says, post, bulb, tone } = sign, tall = half * .5, to = (x, y) => beside(P, x, y);
+    along(at, P);
+    toEye(eye, ...to(-half, 6.3)); const x0 = qx / qz, z0 = qz;
+    toEye(eye, ...to(half, 6.3));
+    sign.each = min(z0, qz) < 1 ? 0 : abs(qx / qz - x0) * eye.lens / SX / (says.length + 1);   // columns for one letter
+    const big = sign.each > BIG;
+    for (const d of [-1, 1]) beam(...to(d * half * .78, -2), ...to(d * half * .78, 5), .35, post);
+    face([...to(-half, 4.9), ...to(half, 4.9), ...to(half, 4.9 + tall), ...to(-half, 4.9 + tall)], big ? [.02, .01, .015] : [.20, .04, .07], big ? 1 : 13);
+    for (let i = 0; i <= 10; i++) { const on = (i + floor(t * 6)) & 1; for (const y of [4.7, 5.1 + tall]) lamp(...to((i / 5 - 1) * half, y), ...(on ? bulb : post), on); }
+    if (!big) continue;
+    // near enough for letters of light, on the front of the board
+    along(at - .2, P);
+    const step = (half - .2) * 2 / says.length, w = step * .32, h = tall * .16, top = 4.9 + tall * .82;
+    for (let i = 0; i < says.length; i++) for (const l of LETTERS[says[i]] || []) for (let k = 2; k < l.length; k += 2) {
+      const x = (i + .18) * step - half + .2;
+      beam(...to(x + l[k - 2] * w, top - l[k - 1] * h), ...to(x + l[k] * w, top - l[k + 1] * h), step * .2, tone);
+    }
+  }
+};
+// Letters as strokes on a grid of 2 by 4, only the ones that are needed.
+const LETTERS = {
+  A: [[0, 4, 1, 0, 2, 4], [.4, 2.7, 1.6, 2.7]], D: [[0, 0, 0, 4, 1.2, 4, 2, 3, 2, 1, 1.2, 0, 0, 0]], E: [[2, 0, 0, 0, 0, 4, 2, 4], [0, 2, 1.6, 2]], G: [[2, .4, 1.4, 0, .6, 0, 0, .8, 0, 3.2, .6, 4, 2, 4, 2, 2.2, 1.2, 2.2]],
+  H: [[0, 0, 0, 4], [2, 0, 2, 4], [0, 2, 2, 2]], I: [[1, 0, 1, 4]], L: [[0, 0, 0, 4, 2, 4]], M: [[0, 4, 0, 0, 1, 2, 2, 0, 2, 4]], N: [[0, 4, 0, 0, 2, 4, 2, 0]], P: [[0, 4, 0, 0, 1.4, 0, 2, .6, 2, 1.5, 1.4, 2.1, 0, 2.1]], T: [[0, 0, 2, 0], [1, 0, 1, 4]], W: [[0, 0, .4, 4, 1, 1.4, 1.6, 4, 2, 0]],
+};
+const BIG = 3.7;                               // from this many columns for each letter they are drawn, not typed
+// Where a sign stands, half its width, between which places it can be read, what it says, what is left of that from afar, and its colours.
+const SIGNS = [
+  { at: RAMP + 2, half: 7.8, from: RINGS + 50, to: RAMP, says: 'MIND THE GAP', brief: 'GAP!', post: [1, .78, .20], bulb: [1, .30, .15], tone: [1, .90, .40], each: 0 },
+  { at: HOME + 5, half: 6.8, from: GAP - 6, to: HOME + 4, says: 'WELL MINDED', brief: '', post: [.35, 1, .62], bulb: [1, .95, .60], tone: [.80, 1, .84], each: 0 },
+];
+const signText = (s) => {
+  for (const { at, from, to, says, brief, tone, each } of SIGNS) {
+    if (s < from || s > to || each > BIG) continue;
+    along(at, spot); toEye(eye, ...beside(spot, 0, 6.3));
+    if (qz < 2) continue;
+    const text = each > 1.1 ? says : each > .4 ? brief : '';
+    write(round((MIDX + qx / qz * eye.lens) / SX - text.length / 2), floor((MIDY - qy / qz * eye.lens * FLAT) / SY), text, tone);
+  }
+};
+
+const fireworks = (t) => {
+  for (const [at, x, y, z, c, big] of BURSTS) {
+    const a = t - at, col = NEON[c];
+    if (a > -.7 && a < 0) for (let k = 0; k < 5; k++) lamp(x, y * (1 + a * 1.1) - k * 1.6, z, 1, .85, .5, 0);
+    if (a < 0 || a > 2.2) continue;
+    const r = big * 1.75 * (1 - exp(-a * 2.6)), f = 1 - smooth(1.2, 2.2, a), n = 130;
+    for (let i = 0; i < n; i++) {
+      const h = 1 - (i + .5) / n * 2, w = sqrt(1 - h * h), q = i * 2.39996, blink = a > 1 && rand(i + floor(t * 14)) < .4 ? .25 : 1;
+      for (let k = 0; k < 2; k++) { const e = r * (1 - k * .13); lamp(x + cos(q) * w * e, y + h * e - a * a * 5, z + sin(q) * w * e, mix(1, col[0], min(1, a * 3)) * f * blink, mix(1, col[1], min(1, a * 3)) * f * blink, mix(1, col[2], min(1, a * 3)) * f * blink, a < 1.3 ? 1 : 0); }
+    }
+  }
+};
+
+/* ---------- the front row, seen from the second ---------- */
+// How hard the seat pushes: 1 is sitting still, 0 is floating.
+const pushAt = (s) => {
+  const g = (q) => {
+    const a = along(q - 2, ahead).slice(), b = along(q, ahead).slice(), c = along(q + 2, ahead), i = clamp(floor(q / DS), 0, TRACK_N - 2);
+    if (kinds[i] === 5) return [0, 0];
+    const v = DS / (times[i + 1] - times[i] || 1), k = v * v / 4 / PULL, x = (a[0] - 2 * b[0] + c[0]) * k, y = (a[1] - 2 * b[1] + c[1]) * k + 1, z = (a[2] - 2 * b[2] + c[2]) * k;
+    return [x * b[6] + y * b[7] + z * b[8], x * b[3] + y * b[4] + z * b[5]];
+  };
+  let up = 0, side = 0;
+  for (let k = -3; k <= 3; k++) { const [a, b] = g(s + k * 1.6); up += a / 7; side += b / 7; }
+  return [up, side];
+};
+const riders = (t, s) => {
+  const v = (sAt(t + .05) - sAt(t - .05)) * 10 / (kindAt(s) === 5 ? .6 : 1), wind2 = smooth(8, 27, v), [up, side] = pushAt(s);
+  const rise = up < 1 ? (1 - up) * 8.5 : -min(4, (up - 1) * 1.5), sway = clamp(side, -1.5, 1.5) * 3, fly = clamp((1 - up) * 1.1), rattle = t < 3.4 ? abs(sin(t * 12)) * .35 : wind2 * sin(t * 43) * .35;
+  // nose of the car, between the two
+  draw('M 56 104 C 59 90 68 83 80 83 C 92 83 101 90 104 104 Z', [.78, .10, .22], 12); draw('M 76 104 L 77 83.4 L 83 83.4 L 84 104 Z', [1, .84, .42], 12);
+  const back = PI, glance = (from, to) => smooth(from, from + .22, t) * smooth(to + .22, to, t);
+  const g1 = glance(1.35, 2.75), g2 = glance(14.35, 14.95), turned = max(g1, g2), nod = glance(3.35, 4.1);
+  // the cat
+  save(); move(41 - sway, 73 - rise + rattle); turn(-side * .10 + fly * .10 * sin(t * 2.1)); size(.96);
+  draw('M -9 9 C -15 18 -17 30 -16 44 L 16 44 C 17 30 15 18 9 9 Z', FUR, 12); for (let i = 0; i < 3; i++) { stroke(-15 + i * .4, 18 + i * 6, -8, 19 + i * 6, 2, .7, FURB, 12); stroke(15 - i * .4, 18 + i * 6, 8, 19 + i * 6, 2, .7, FURB, 12); }
+  catHead(t, 0, 0, { yaw: back * (1 - turned), lid: t > 2.02 && t < 2.14 ? .1 : .64, wide: .12, gy: .1, flat: clamp(wind2 * .95 + sin(t * 26) * .05 * wind2), m: 12 });
+  restore();
+  // the dog, paws up
+  const hands = smooth(3.9, 4.5, t) * (t > PHOTO - .3 ? 0 : 1), flap = sin(t * 22) * .10 * wind2;
+  save(); move(119 - sway, 73 - rise * 1.1 + rattle); turn(-side * .12 - fly * .12 * sin(t * 1.9)); size(.96);
+  if (hands > .02) for (const d of [-1, 1]) {
+    const wave = sin(t * 9 + d) * 2.2, x1 = d * mix(14, 24, hands) + wave, y1 = mix(20, -15, hands);
+    stroke(d * 11, 22, x1, y1, 7.4, 6, COAT, 12); oval(x1, y1 - 1, 4.4, 4.2, COATC, 12); oval(x1, y1 - .2, 1.7, 1.5, [.86, .50, .50], 12);
+  }
+  draw('M -8 9 C -14 18 -16 30 -15 44 L 15 44 C 16 30 14 18 8 9 Z', COAT, 12); draw('M 4 16 C 12 16 15 26 14.6 36 C 8 36 3 26 4 16 Z', COATB, 12);
+  dogHead(t, 0, 0, { yaw: back + nod * .9 + (t < 3 ? sin(t * 1.7) * .35 : 0), lift: clamp(wind2 * 1.05 + fly * .35 + flap, 0, 1.35), m: 12 });
+  restore();
+  // the backs of their seats
+  for (const x of [41, 119]) {
+    save(); move(x, 6); draw('M -17 104 L -16 86 C -15 80.6 15 80.6 16 86 L 17 104 Z', [.26, .05, .16], 12); restore();
+    stroke(x - 13, 88.4, x + 13, 88.4, 1.1, 1.1, [.96, .34, .56], 12);
+  }
+};
+// What they have to say about it.
+const howls = (t) => {
+  const say = (text, start, x, y, c) => { for (let i = 0; i < text.length; i++) { const a = t - start - i * .13; if (a < 0 || a > 1.5) continue; const f = 1 - smooth(.9, 1.5, a); put(floor(x + i * 1.5 + a * 13 + sin(a * 5 + i * .6) * 1.6), floor((y - a * 30 - sin(i * .7) * 1.4) / TALL), text.charCodeAt(i), c[0] * f, c[1] * f, c[2] * f); } };
+  say('AWOOOOOOO!', 4.75, 119, 56, [1, .93, .62]); say('WOOOOOO!', 15.15, 112, 46, [1, .93, .62]);
+  if (t > 5.3 && t < 6.5) write(38, 28, '. . .', [1, .82, .52]);
+  if (t > 15.7 && t < 16.9) write(38, 24, '. . .', [1, .82, .52]);
+};
+
+/* ---------- the photo that every coaster sells you ---------- */
+const FLASH = times[kinds.indexOf(5)] + .75;
+const photo = (t) => {
+  const k = ramp(PHOTO, PHOTO + .38, t);
+  if (!k) return;
+  // the ride goes on behind it, in the dark
+  const dark = mix(1, .16, k);
+  for (let i = 0; i < W * H; i++) { R[i] *= dark; G[i] *= dark; B[i] *= dark; if (stuff[i] === 12) stuff[i] = 1; }
+  save();
+  move(0, (1 - overshoot(k)) * 96);
+  box(13, 6, 134, 79.5, [.05, .04, .07], 12); box(16, 11, 128, 54.5, [.10, .06, .24], 12);
+  const L = 16, T = 11, rw = 128, rh = 54.5;
+  // the world rushing by, as the camera caught it
+  const oldL = left.slice(), oldR = right.slice(), y0 = atY(0, T), y1 = atY(0, T + rh);
+  for (let y = 0; y < H; y++) { if (y < y0 || y >= y1) { left[y] = W; right[y] = -1; } else { left[y] = round(atX(L, 0)); right[y] = round(atX(L + rw, 0)) - 1; } }
+  for (let i = 0; i < 64; i++) { const a = rand(i * 3 + 88) * TAU, r0 = 22 + rand(i * 3 + 89) * 30, l = 14 + rand(i * 3 + 90) * 40, c = NEON[i % 5], f = .35 + rand(i) * .55; stroke(80 + cos(a) * r0 * 1.5, 34 + sin(a) * r0, 80 + cos(a) * (r0 + l) * 1.5, 34 + sin(a) * (r0 + l), .3, 1.6, [c[0] * f, c[1] * f, c[2] * f], 12); }
+  // seen from the front, left and right change places
+  for (const d of [-1, 1]) { stroke(50 + d * 11, 58, 50 + d * 22, 26, 8, 6.4, COAT, 12); oval(50 + d * 22.4, 24.6, 5, 4.7, COATC, 12); oval(50 + d * 22.4, 25.4, 2, 1.7, [.86, .50, .50], 12); }
+  draw('M 41 44 C 36 52 34 62 34 72 L 66 72 C 66 62 64 52 59 44 Z', COAT, 12); draw('M 45 46 C 43 54 44 62 50 66 C 56 62 57 54 55 46 Z', COATC, 12);
+  dogHead(17.35, 50, 36, { lift: 1.12, grin: 1, tongue: 1, tilt: -.10, m: 12 });
+  draw('M 101 46 C 95 54 93 62 93 72 L 127 72 C 127 62 125 54 119 46 Z', FUR, 12); draw('M 105 48 C 102 56 104 62 110 65 C 116 62 118 56 115 48 Z', CREAM, 12);
+  catHead(17.35, 110, 38, { lid: .60, wide: .10, gy: .05, flat: .92, blow: 1, m: 12 });
+  // the car
+  draw('M 14 72 C 18 58 40 55.6 80 55.6 C 120 55.6 142 58 146 72 Z', [.86, .12, .24], 12); draw('M 14 72 C 18 60 40 58.4 80 58.4 C 120 58.4 142 60 146 72 Z', [.62, .07, .17], 12);
+  stroke(26, 54.4, 134, 54.4, 1.8, 1.8, [.80, .84, .92], 12);
+  for (const d of [-1, 1]) { oval(110 + d * 8, 54.6, 4.4, 3, CREAM, 12); stroke(110 + d * 8 - 1.2, 53.6, 110 + d * 8 - 1.2, 56, .5, .5, FURB, 12); stroke(110 + d * 8 + 1.4, 53.6, 110 + d * 8 + 1.4, 56, .5, .5, FURB, 12); }
+  for (const x of [28, 132]) { oval(x, 62, 4.6, 3.2, [1, .92, .60], 12); }
+  left.set(oldL); right.set(oldR);
+  restore();
+};
+const photoText = (t) => {
+  if (t < PHOTO + .38) return;
+  const frame = [1, .86, .56], line = '+' + '-'.repeat(130) + '+';
+  write(14, 4, line, frame); write(14, 53, line, frame); write(14, 42, '+' + '-'.repeat(130) + '+', frame);
+  for (let y = 5; y < 53; y++) if (y !== 42) { write(14, y, '|', frame); write(145, y, '|', frame); }
+  write(62, 5, '* YOUR RIDE PHOTO *', [1, .95, .80]);
+  const a = t - PHOTO - .5, dog = floor(clamp(a / .55) * 20), cat = a > .55 ? 1 : 0, c1 = [1, .82, .50], c2 = [1, .62, .26];
+  write(24, 45, 'NAME    dog', c1); write(24, 47, 'THRILL  [' + '#'.repeat(dog) + '.'.repeat(20 - dog) + ']', c1); write(24, 49, 'SAID    "AWOOOOOOOOO!"', c1);
+  write(86, 45, 'NAME    cat', c2); write(86, 47, 'THRILL  [' + '#'.repeat(cat) + '.'.repeat(20 - cat) + ']', c2); write(86, 49, 'SAID    ". . ."', c2);
+};
+
+const coaster = (t) => {
+  const s = setEye(eye, t);
+  setEye(was, t - 1 / 40);
+  depth.fill(0); sparkAt.fill(0);
+  parkSky(t);
+  rails(t, s);
+  parkRides(t);
+  fireworks(t);
+  // air that rushes past at speed
+  const fast = smooth(19, 31, (sAt(t + .05) - sAt(t - .05)) * 10);
+  if (fast && kindAt(s) !== 5) for (let i = 0; i < 46; i++) {
+    const a = rand(i * 3 + 7100) * TAU, w = 3.4 + rand(i * 3 + 7101) * 7, z = 34 - fract(rand(i * 3 + 7102) + s / 40) * 34 + .8, z1 = z + 1.4 + fast * 2.2, x = cos(a) * w, y = sin(a) * w, q = eye.lens, f = fast * .8 * smooth(34, 22, z);
+    pts[0] = MIDX + (x - .02) / z * q; pts[1] = MIDY - y / z * q * FLAT; pts[2] = MIDX + (x + .02) / z * q + .8; pts[3] = pts[1] + .8; pts[4] = MIDX + x / z1 * q + .8; pts[5] = MIDY - y / z1 * q * FLAT + .8; pts[6] = MIDX + x / z1 * q; pts[7] = MIDY - y / z1 * q * FLAT;
+    cast(4, .70 * f, .80 * f, f, 0, 0, 0, 1 / z);
+  }
+  if (t < PHOTO + .4) riders(t, s);
+  photo(t);
+  develop();
+  for (let i = 0; i < 300; i++) {             // stars stand still while we turn
+    const y = rand(i * 3 + 21), a = rand(i * 3 + 22) * TAU, w = sqrt(1 - y * y), x = cos(a) * w, z = sin(a) * w;
+    const d = x * eye.f[0] + y * eye.f[1] + z * eye.f[2]; if (d < .2 || y < .14) continue;
+    const sx = MIDX + (x * eye.r[0] + y * eye.r[1] + z * eye.r[2]) / d * eye.lens, sy = MIDY - (x * eye.u[0] + y * eye.u[1] + z * eye.u[2]) / d * eye.lens * FLAT, col = floor(sx / SX), row = floor(sy / SY);
+    if (madeOf(col, row) !== 2 || sparkAt[row * COLS + col] || glow(col, row) > .35 || depth[(row * SY + 3) * W + col * SX + 2]) continue;
+    const k = .55 + .45 * sin(t * 3 + i); put(col, row, i % 9 ? 46 : 42, k, k, 1);
+  }
+  for (let i = 0; i < CELLS; i++) {
+    // a light that is dimmer than what is behind it would only be a hole
+    if (!sparkAt[i] || madeOf(i % COLS, floor(i / COLS)) === 12) continue;
+    const light = max(sparkInk[i * 3], sparkInk[i * 3 + 1], sparkInk[i * 3 + 2]);
+    if (light > .34 && light * (.3 + weight[sparkCode[i]] * .7) > glow(i % COLS, floor(i / COLS)) * .8) put(i % COLS, floor(i / COLS), sparkCode[i], sparkInk[i * 3], sparkInk[i * 3 + 1], sparkInk[i * 3 + 2]);
+  }
+  if (t < PHOTO) { signText(s); howls(t); }
+  photoText(t);
+  // the flash of the ride camera
+  const flash = t > FLASH ? exp((FLASH - t) * 7) : 0;
+  if (flash > .03) for (let i = 0; i < CELLS; i++) {
+    if (flash > .45 + speck[i] * .4) code[i] = 35;
+    for (let k = 0; k < 3; k++) ink[i * 3 + k] += (255 - ink[i * 3 + k]) * flash;
+  }
+};
+
+/* ====================================================================== *
+ *  7. GOLDEN HOUR
+ *  A girl on a swing, the dog, the cat, the wind, and for three seconds a whale.
+ * ====================================================================== */
+const SEA = 33 * TALL;                        // where the sea meets the sky, in units
+const LINE = SEA + 9;                         // the water line around the whale
+const LEAP = 9.7, SPLASH = 12, RISE = 107, FALL = 131;  // it leaves the water, it comes down, and where
+const blend = (stops) => {                    // a strip of 257 colours
+  const out = new Float32Array(257 * 3);
+  for (let i = 0; i < 257; i++) {
+    const e = i / 256;
+    let k = 0;
+    while (k < stops.length - 2 && e > stops[k + 1][0]) k++;
+    const f = ramp(stops[k][0], stops[k + 1][0], e);
+    for (let c = 0; c < 3; c++) out[i * 3 + c] = mix(stops[k][c + 1], stops[k + 1][c + 1], f);
+  }
+  return out;
+};
+const EARLY = blend([[0, 1, .70, .32], [.09, .97, .55, .25], [.22, .82, .36, .25], [.40, .52, .23, .33], [.62, .28, .18, .39], [1, .14, .13, .34]]);
+const LATE = blend([[0, 1, .52, .20], [.09, .92, .36, .20], [.22, .68, .21, .27], [.40, .38, .14, .33], [.62, .18, .11, .34], [1, .08, .08, .27]]);
+const dusk = new Float32Array(257 * 3);
+
+const goldenSky = (t, sunX, sunY) => {
+  const late = smooth(8, 20, t);
+  for (let i = 0; i < dusk.length; i++) dusk[i] = mix(EARLY[i], LATE[i], late);
+  const litG = mix(.44, .32, late), hotG = mix(.86, .66, late), low = SEA - sunY;
+  for (let y = 0; y < ROWS * 2; y++) {
+    const v = (y + .5) / 2 * TALL, up = SEA - v, e = up / SEA, down = -up, dy = v - sunY;
+    for (let x = 0; x < COLS * 2; x++) {
+      const u = (x + .5) / 2, dx = u - sunX;
+      let r, g, b, m;
+      if (up > 0) {
+        const i = ((e * 256) | 0) * 3, d = sqrt(dx * dx + dy * dy), near = exp(-d / 10), wide = exp(-d / 40);
+        r = dusk[i]; g = dusk[i + 1]; b = dusk[i + 2];
+        // high streaks of cloud that run away from us, so they all point at the sun
+        const bend = look(fogSoft, u * .42 + 13, v * .8 + 70) - .5;
+        const far = 1 / (e + .13), cx = (dx + 6) * far * .62 + 30 + t * .25 + bend * 17, cy = far * 7 + t * .5 + bend * 5;
+        const c0 = look(fogFine, cx, cy), c1 = look(fogFine, cx * 1.02 - dx * .02, cy + 1.5), patch = look(fogSoft, cx * .5 + 90, cy * 1.6);
+        const cover = smooth(.42, .78, c0 * .62 + patch * .38 + .06 * wide) * smooth(.05, .22, e), lit = clamp(.5 + (c0 - c1) * 2.2);
+        r = mix(r, mix(mix(.42, .80, wide), 1, lit), cover);
+        g = mix(g, mix(mix(.16, .36, wide), mix(litG, hotG, wide), lit), cover);
+        b = mix(b, mix(mix(.36, .30, wide), mix(.46, .44, wide), lit), cover);
+        // long dark bars low over the sea, lit from below
+        const bar = look(fogSoft, u * .42 + t * .3, v * 6.5 + 11), under = look(fogSoft, u * .42 + t * .3, v * 6.5 + 17);
+        const dark = smooth(.70, .78, bar) * smooth(.03, .08, e) * smooth(.40, .26, e), rim = clamp((bar - under) * 5) * dark;
+        r = mix(r, mix(.46, 1, rim), dark); g = mix(g, mix(.17, .70, rim), dark); b = mix(b, mix(.28, .34, rim), dark);
+        r += near * .60 + wide * .16; g += near * .54 + wide * .09; b += near * .36;
+        m = 2;
+      } else {
+        const fx = 20 / (down + 4) + .55, wz = Math.log(down + 1.4) * 62;
+        const n = look(fogFine, dx * fx + t * .6 + 40, wz + t * 5), n2 = look(fogFine, dx * fx * .6 - t * .9 + 90, wz * 1.4 + t * 3.4);
+        const i = ((clamp(.02 + down / SEA * .95 + (n2 - .5) * .30) * 256) | 0) * 3, shade = (.30 + .74 * n) * (1 - down * .011);
+        r = dusk[i] * shade; g = dusk[i + 1] * shade; b = dusk[i + 2] * shade * 1.2;
+        // the sun lies on the water in pieces, each on the slope of a wave
+        const half = 4.8 + down * .34, path = exp(-pow(dx / half, 2)), glint = smooth(1.12 - path * .60, 1.22 - path * .60, n * .8 + n2 * .2) * mix(1, .8, down / 40);
+        r = mix(r, 1, glint); g = mix(g, mix(.88, .72, late), glint); b = mix(b, .44, glint);
+        const halo = exp(-pow(dx / (half * 2.8), 2)) * .40 * n;
+        r += halo; g += halo * .50; b += halo * .15;
+        // rings that run out from where the whale came down
+        if (t > SPLASH) {
+          const w = (t - SPLASH) * 11, q = hypot(u - FALL, (v - LINE) * 3.4), ring = (exp(-pow((q - w) / 2.6, 2)) + .7 * exp(-pow((q - w * .62) / 2, 2))) * smooth(SPLASH + 5, SPLASH + .4, t);
+          r += ring * .8; g += ring * .55; b += ring * .34;
+        }
+        m = 3;
+      }
+      r = min(1, r); g = min(1, g); b = min(1, b);
+      for (let q = 0; q < 3; q++) { const at = (y * 3 + q) * W + x * 2; R[at] = R[at + 1] = r; G[at] = G[at + 1] = g; B[at] = B[at + 1] = b; stuff[at] = stuff[at + 1] = m; }
+    }
+  }
+};
+
+const goldenFar = (t) => {
+  // hills, a lighthouse and a sail
+  fill([124, SEA, 131, SEA - 2.6, 138, SEA - 4.4, 143, SEA - 8, 151, SEA - 10, 158, SEA - 9.4, 168, SEA - 13, 168, SEA + .4, 124, SEA + .4], [.34, .13, .22], 5);
+  fill([148.6, SEA - 9, 149.4, SEA - 20, 152.4, SEA - 20, 153.2, SEA - 9], [.80, .46, .38], 6);
+  box(148.9, SEA - 15.6, 4, 2, [.42, .12, .16], 6);
+  box(149.2, SEA - 23.2, 3.4, 3.2, [.24, .10, .16], 6);
+  fill([-4, SEA, 2, SEA - 3, 9, SEA - 5, 17, SEA - 3.6, 27, SEA - 2.6, 38, SEA, 38, SEA + .4, -4, SEA + .4], [.50, .20, .25], 5);
+  const x = 71 + t * .42, y = SEA + 1.8 + sin(t * 1.4) * .15;
+  fill([x, y - 11, x + 6, y - 1.4, x, y - 1.4], [1, .78, .50]); fill([x - .8, y - 9.4, x - 4.4, y - 1.4, x - .8, y - 1.4], [.84, .46, .36]);
+  fill([x - 5, y - 1, x + 6.4, y - 1, x + 4.4, y + 1, x - 3.8, y + 1], [.16, .07, .10]);
+};
+
+// The whale: nose at 0,0, tail at 0,106, belly to the right.
+const WHALE = 'M 0 0 C 8 3 15 13 17 28 C 19 44 14 62 9 78 C 6 88 5 96 4 106 L -4 106 C -4 94 -8 82 -11 70 L -15 66 L -13 59 C -16 44 -16 26 -11 12 C -8 5 -4 1 0 0 Z';
+const BELLY = 'M 1 2 C 9 5 15 14 16.4 28 C 17.6 42 13 56 8 66 C 9 48 8 30 1 2 Z';
+const FLIPPER = 'M -3 0 C 2 -3 7 0 9 6 C 12 14 13 24 11 34 C 7 32 2 22 -2 12 Z';
+const goldenWhale = (t) => {
+  const k = (t - LEAP) / 3;
+  if (k <= 0 || k >= 1) return;
+  const high = 4 * k * (1 - k), lean = mix(.10, 1.55, smooth(.10, .96, k)), old = right.slice();
+  for (let y = max(0, floor(atY(0, LINE))); y < H; y++) right[y] = -1;      // the sea closes around it here
+  save();
+  move(RISE + k * (FALL - RISE), LINE + 27 - 38 * high); turn(lean); size(.41); move(0, -58);
+  save(); move(-1.6, -1.2); draw(WHALE, [1, .74, .34]); restore();
+  draw(WHALE, [.20, .14, .29]);
+  draw(BELLY, [.60, .37, .36]);
+  for (let i = 0; i < 3; i++) strokes([4 + i * 3, 9 + i * 5, 8.4 + i * 2.6, 26, 8.4 + i * 2, 50 - i * 3], 1.1, .9, [.22, .13, .22]);
+  oval(-4, 17, 1.4, 1.2, [1, .75, .4]);
+  move(6, 34); turn(-.95 - .5 * sin(k * 5)); draw(FLIPPER, [1, .70, .36]); move(-1.4, 1.2); draw(FLIPPER, [.30, .19, .28]);
+  restore();
+  right.set(old);
+};
+
+// Water thrown up: jets that rise and fold over, and drops that are a character each.
+const FALLS = 22;
+const jets = (t, start, x, count, force, spread, seed) => {
+  for (let i = 0; i < count; i++) {
+    const a = rand(seed + i * 4), side = (i + .5) / count * 2 - 1, age = t - start - rand(seed + i * 4 + 1) * .16;
+    const v = force * (.45 + .55 * a) * (1 - abs(side) * .45), life = v / FALLS * 2;
+    if (age <= 0 || age > life) continue;
+    let px = x + side * spread * .35, py = LINE + .6;
+    for (let s = 1; s <= 5; s++) {
+      const q = age * s / 5, nx = x + side * spread * (.35 + q * 1.1), ny = LINE + .6 - (v * q - FALLS / 2 * q * q), f = s / 5;
+      stroke(px, py, nx, ny, mix(4.2, .9, f - .2) * (1 - age / life * .6), mix(4.2, .9, f) * (1 - age / life * .6), [1, mix(.84, .97, f), mix(.62, .88, f)], 1);
+      px = nx; py = ny;
+    }
+  }
+};
+const drops = (t, start, x, count, force, spread, seed) => {
+  if (t < start || t > start + 4) return;
+  for (let i = 0; i < count; i++) {
+    const a = rand(seed + i * 3), side = rand(seed + i * 3 + 1) * 2 - 1, age = t - start - rand(seed + i * 3 + 2) * .3;
+    const v = force * (.35 + .75 * a) * (1 - abs(side) * .4), y = LINE - v * age + FALLS / 2 * age * age;
+    if (age < 0 || y > LINE + 1) continue;
+    const old = age * FALLS / v / 2, col = floor(x + side * spread * (.3 + age * 1.5)), row = floor(y / TALL), lit = glow(col, row), what = madeOf(col, row);
+    if (what === 8 || what === 12 || (old > .75 && lit > .3)) continue;      // the land and the pets are nearer than the sea
+    const s = lit > .3 ? 'O0oO' : old < .3 ? 'Oo*o' : old < .6 ? 'o*+*' : old < .8 ? "*':." : "'.,`";
+    put(col, row, s.charCodeAt(i & 3), 1, .98 - .22 * old, .88 - .46 * old);
+  }
+};
+
+// The land in front. x runs with the land, which slides past the sea very slowly.
+const ridge = (x) => 65 + 19 * smooth(40, 150, x) - 3 * smooth(30, -12, x) + drift(x * .13, 3) * .9;
+// Wind: gusts that travel over the field from left to right, 0 is calm.
+const wind = (x, y, t) => clamp(look(fogSoft, x * .9 - t * 17 + 30, y * 1.7 + t * 2) * 1.5 - .42);
+const BOUGHS = [[4, 9, 26, 13], [27, 5, 24, 11], [48, 3, 22, 9], [66, 6, 13, 6], [15, 20, 15, 8], [-4, 24, 11, 9]];
+const LEAVES = Array.from({ length: 250 }, (_, i) => {
+  const d = sqrt(rand(i * 5 + 1)), a = rand(i * 5 + 2) * TAU, [x, y, w, h] = BOUGHS[floor(rand(i * 5 + 4) * 6)];
+  return [x + cos(a) * d * w, y + sin(a) * d * h, 1.5 + rand(i * 5 + 3) * 2.6, rand(i * 5 + 5)];
+});
+const TREE = 'M 16 74 C 20 62 20 50 19 40 C 18 32 13 24 6 17 L 9 15 C 16 21 20 25 22 29 C 23 21 21 12 18 4 L 22 3 C 25 11 27 19 27 26 C 32 20 40 15 50 12.4 C 58 10.6 67 10.4 77 11.6 L 77 12.6 C 67 12.2 59 12.8 51 14.8 C 41 17.6 33 23 29.5 31 C 27 38 27.4 50 29 58 C 30 64 33 69 38 75 Z';
+const goldenTree = (t) => {
+  // light on the side of the sun first, then the dark wood over it
+  save(); move(.6, 0); draw(TREE, [.96, .52, .20], 9); restore();
+  draw(TREE, [.20, .11, .10], 9);
+  for (const [x, y, s, k] of LEAVES) {
+    const sway = sin(t * 1.3 + x * .11 + y * .2) * .5 + wind(x, y, t) * 1.3, lit = pow(k, 4) * smooth(-30, 70, x) * 1.2, body = .7 + k * .6;
+    oval(x + sway, y + sway * .25, s, s * .72, [.20 * body + lit * .74, .135 * body + lit * .44, .06 * body + lit * .10], 5, 1, k * 3);
+  }
+};
+
+// She swings to and fro in 4.4 seconds; a little sine does it, as it does on a real swing.
+const goldenSwing = (t) => {
+  const beat = t / 4.4 * TAU, swing = .40 * sin(beat), speed = cos(beat);
+  // she sits against the light, so she is dark but for the rim of the sun and the red of her dress
+  const gold = [1, .76, .36], hair = [.15, .07, .07], skin = [.30, .13, .10], shade = [.17, .08, .08], dress = [.78, .10, .13], fold = [.46, .05, .10], wood = [.24, .13, .09];
+  const spots = [];
+  save();
+  move(63, 12); turn(-swing); move(0, 36.5); size(2);
+  const lean = -speed * 1.9 - .5, hx = -1.1, hy = -1.4, sx = hx + lean, sy = -7.7 + abs(speed) * .3, nx = sx + .5 + lean * .06, ny = sy - 3.1;
+  const knee = [3.4, -2 - speed * .5], kick = mix(1.9, .02, clamp(speed * .62 + .5)), foot = [knee[0] + cos(kick) * 4.4, knee[1] + sin(kick) * 4.4];
+  const hand = [1.35, -7.3], elbow = [mix(sx + 1.1, (sx + hand[0]) / 2, clamp(speed + .4)), mix(sy + 2.8, (sy + hand[1]) / 2 + .5, clamp(speed + .4))];
+  const flow = mix(PI * .56, PI * 1.03, clamp(.5 + speed * .75)), air = -speed * 1.5;
+  // far side: rope, leg, plank
+  stroke(1.9, -.3, 1.9, -8, .3, .3, [.40, .22, .14], 0);
+  stroke(hx + .4, hy, knee[0] - .5, knee[1] + .5, 1.6, 1.2, shade); stroke(knee[0] - .5, knee[1] + .5, foot[0] - .8, foot[1] + .4, 1.1, .8, shade);
+  box(-2.9, -.35, 6, .8, wood, 6);
+  // hair streams behind her, a moment late
+  for (let i = 0; i < 6; i++) {
+    const a = flow + (i - 2.5) * .15 + sin(t * 4.6 + i * 1.3) * .13, l = 5.4 - abs(i - 2) * .5, x0 = nx - .8, y0 = ny - 1 + i * .5;
+    strokes([x0, y0, x0 + cos(a) * l * .5, y0 + sin(a) * l * .5 - .2, x0 + cos(a + .35) * l, y0 + sin(a + .35) * l], 1.3, .5, i < 1 ? [.52, .24, .10] : hair);
+  }
+  // legs
+  stroke(hx, hy - .3, knee[0], knee[1], 2.1, 1.45, skin); stroke(knee[0], knee[1], foot[0], foot[1], 1.25, .85, skin);
+  stroke(foot[0] - .1, foot[1], foot[0] + cos(kick - 1.2) * 1.5, foot[1] + sin(kick - 1.2) * 1.5, 1.05, .7, [.62, .34, .22]);
+  // dress, with light down its front and a hem the air pulls at
+  const w1 = sin(t * 5) * .3, w2 = sin(t * 5 + 1.4) * .4;
+  const cloth = [sx - 1.2, sy - .1, sx + 1.1, sy - .3, hx + 1.35, hy - 2.6, knee[0] - .4, knee[1] - 1, knee[0] - .1, knee[1] + .8, hx + .6, .9 + w1 * .5, hx - 1.3 + air, 2.4 + w1, hx - 3.1 + air * 1.5, 1.5 + w2, hx - 1.5, hy - 1.9];
+  save(); move(.4, -.12); fill(cloth, gold); restore();
+  fill(cloth, dress);
+  fill([sx - 1.2, sy, sx - .2, sy, hx - .1, hy - 2.2, hx + .3, .9 + w1 * .5, hx - 1.3 + air, 2.4 + w1, hx - 3.1 + air * 1.5, 1.5 + w2, hx - 1.5, hy - 1.9], fold);
+  // neck, head, face to the sun
+  stroke(sx + .1, sy, nx + .1, ny + 1.4, 1, 1, shade);
+  oval(nx + .55, ny + .1, 1.65, 1.9, skin); fill([nx + 1.9, ny - .3, nx + 2.75, ny + .45, nx + 1.8, ny + .8], skin);
+  oval(nx - .55, ny - .45, 1.85, 2, hair); fill([nx - 1, ny - 2.4, nx + 1.3, ny - 2.1, nx + 2, ny - .9, nx + .6, ny - .9, nx + .2, ny + .3, nx - 1.4, ny + .6], hair);
+  strokes([nx - 1, ny - 2.5, nx + .5, ny - 2.5, nx + 1.9, ny - 1.6], .5, .4, gold);
+  // the arm that holds on
+  stroke(sx + .2, sy + .5, elbow[0], elbow[1], 1.05, .85, skin); stroke(elbow[0], elbow[1], hand[0], hand[1], .85, .8, skin); oval(hand[0], hand[1], .65, .75, skin);
+  for (const x of [.95, 1.95]) spots.push([atX(x, -8.2) / UX, atY(x, -8.2) / UY, atX(x, -18.2) / UX, atY(x, -18.2) / UY]);
+  restore();
+  return spots;
+};
+
+const SIT = 16.1;                             // when the dog sits down with the cat
+const goldenDog = (t) => {
+  // it notices the whale before we do, and afterwards it goes and tells the cat
+  const wow = t > 9 && t < 15.2, wag = sin(t * (wow ? 17 : 8)), go = ramp(15.3, SIT, t), leap = t > 10 && t < 13.4 ? abs(sin((t - 10) * 4.6)) : go ? abs(sin(go * TAU)) * .7 : 0, x = 77 + smooth(0, 1, go) * 11;
+  if (t >= SIT) return;
+  const deep = [.56, .36, .26], brown = [.42, .19, .10], black = [.05, .03, .04];
+  outlined(1.15, () => {
+    save();
+    move(x, ridge(x) - .2 - leap * 2); size(1.55); turn(-leap * .18);
+    strokes([-4.8, -6, -6.4, -7.4 + wag * .3, -7.2 + wag, -10 - wag * .2], 1.1, .7, COAT);
+    for (const [q, k] of [[-3.1, .4], [2.6, .4]]) stroke(q, -4, q + k + leap * (q < 0 ? -1 : 1.4), 0, 1.1, .8, deep);
+    draw('M -5.2 -6.2 C -4.4 -7.3 -2 -7 0 -7 C 2 -7 3.6 -7.4 4.6 -8 L 5.4 -5 C 4.6 -3.2 3 -3.4 1.6 -3.9 C -1 -4.4 -3 -4 -4.4 -3.4 C -5.6 -4 -5.8 -5.4 -5.2 -6.2 Z', COAT);
+    draw('M -3.4 -7 C -2 -7.1 0 -7.1 1.4 -7.1 C 1 -5.4 -2.4 -5 -3.4 -7 Z', brown);
+    for (const [q, k] of [[-4.6, -.4], [4.1, .2]]) stroke(q, -4.6, q + k + leap * (q < 0 ? -1 : 1.6), 0, 1.5, .9, COAT);
+    // neck and head: ears up as soon as there is something to see
+    move(4.4, -7); turn(wow ? -.28 : .04 + sin(t * 1.1) * .06);
+    draw('M -1.3 1.8 C -1.5 -.6 -.9 -3.2 1 -3.9 C 2.4 -4.4 3.6 -4 4 -3 L 6.4 -2.3 L 6.2 -.9 C 4.8 -.3 3.4 -.4 2.7 .2 C 2.2 1.2 1.6 2.4 1 3 Z', COAT);
+    strokes([1, -4.2, 3.7, -3.9, 6.3, -2.6], .5, .4, [1, .92, .66]);
+    draw(wow ? 'M -.4 -3 L -.2 -6.8 L 1.9 -3.9 Z' : 'M .4 -3.9 C -1.7 -3.8 -2.2 -1 -1 .5 C .1 -.4 1 -2 .4 -3.9 Z', brown);
+    oval(6.2, -2, .7, .6, black); oval(3, -2.6, .42, .42, black);
+    if (wow) fill([4, -.6, 5.5, -.8, 4.5, .9], [.86, .24, .24]);
+    restore();
+  });
+};
+
+// The two of them from behind, side by side.
+const BACK = 'M -5 0 C -9.6 -.8 -8.8 -6.6 -4.2 -11.6 C -3 -13 3 -13 4.2 -11.6 C 8.8 -6.6 9.6 -.8 5 0 Z';
+const goldenPair = (t) => {
+  const lean = smooth(17.1, 18.3, t), shade = (c, k) => [c[0] * k, c[1] * k, c[2] * k];
+  const sitter = (x, coat, dark, marks, head, tail) => {
+    save(); move(x, ridge(x) + .6);
+    outlined(1, () => {
+      tail(); draw(BACK, coat); marks();
+      oval(0, -11, 5, 1.5, dark);                // the shade of the head on the back
+      save(); move(0, -15.6); size(.36, .39); head(); restore();
+    });
+    restore();
+  };
+  if (t >= SIT) {
+    const w = sin(t * 10) * 1.6, x = 87.6, land = 1 - .22 * exp((SIT - t) * 9) * cos((t - SIT) * 22), coat = shade(COAT, .90);
+    save(); move(0, ridge(x)); size(1, land); move(0, -ridge(x));
+    sitter(x, coat, shade(COAT, .55), () => oval(-2.6, -5, 2.6, 2.3, shade(COATB, .9), 1, 1, .5),
+      () => dogHead(t, 0, 0, { yaw: PI, lift: .05 + .05 * sin(t * 2), tilt: .16 * lean }),
+      () => strokes([-4, -1, -7.8, -1.4, -9.8 - w * .5, -4.6], 1.7, 1.1, coat));
+    restore();
+  }
+  // The cat has been sitting there all the time. It has seen whales before.
+  const sway = sin(t * 1.5), coat = shade(FUR, .86), dark = shade(FURB, .9), about = PI * (1 + smooth(13.5, 13.75, t) - smooth(14.9, 15.15, t));
+  sitter(101 - lean * 1.4, coat, shade(FUR, .48),
+    () => { for (let i = 0; i < 3; i++) for (const d of [-1, 1]) stroke(d * (7.6 - i * 1.3), -3 - i * 2.8, d * (2.9 - i * .4), -3.7 - i * 2.8, 1.2, .7, dark); },
+    () => catHead(t, 0, 0, { yaw: about, lid: .5, wide: .2, tilt: -.34 * lean + sin(t * .9) * .03 }),
+    () => strokes([4, -1, 8.2, -.8, 10.8, -3.6, 10.4 + sway * 1.6, -7.8, 12 + sway * 2.6, -10.2], 1.8, 1.2, coat));
+  // where its eyes are while it looks at us: they are too small to draw, so they are lettered
+  return t > 13.74 && t < 14.92 ? [atX(101, 0) / SX, floor(atY(0, ridge(101) - 15.7) / SY)] : null;
+};
+
+const goldenHour = (t) => {
+  const sunX = 108, sunY = SEA - keys(t, [0, 13.5], [20, 1, straight]), slide = 3 - t * .3, late = smooth(8, 20, t);
+  goldenSky(t, sunX, sunY);
+  const low = floor(atY(0, SEA));
+  oval(sunX, sunY, 7.5, 7.5, (x, y) => { if (y < low) { pr = 1; pg = mix(.97, .84, late); pb = mix(.80, .52, late); } else { const i = y * W + x; pr = R[i]; pg = G[i]; pb = B[i]; } }, -1);
+  save(); move(slide * .12, 0); goldenFar(t); restore();
+  jets(t, LEAP + .1, RISE + 1, 7, 17, 12, 77);
+  goldenWhale(t);
+  jets(t, SPLASH, FALL - 3, 15, 40, 20, 41);
+  for (let i = 0; i < 6; i++) {
+    const x = -14 + ((t * (5.2 + i * .22) + i * 7.3 + 30) % 190), y = 27 + i * 2.1 + sin(t * .7 + i) * 1.6 + abs(i - 2.5) * 1.4, w = 2.7 - i * .14, f = sin(t * 7 + i * 1.9) * (sin(t * .9 + i * 2) > -.2 ? 1 : .15);
+    strokes([x - w * 1.1, y - f * 1.1 - .2, x - w * .45, y - f * .8 - .7, x, y, x + w * .45, y - f * .8 - .7, x + w * 1.1, y - f * 1.1 - .2], .7, .7, [.12, .05, .10], 0);
+  }
+  save(); move(slide, 0);
+  goldenTree(t);
+  const land = [-10, 100];
+  for (let x = -10; x <= 172; x += 2) land.push(x, ridge(x));
+  land.push(172, 100);
+  fill(land, [.2, .13, .06], 8);
+  nearer = true;
+  goldenDog(t);
+  for (let i = 0; i < 330; i++) {
+    const x = -8 + i * .54 + rand(i * 3) * .5, l = 1.6 + rand(i * 3 + 1) * (x > 66 && x < 112 ? .5 : x > 40 ? 2 : 3.4), a = wind(x, ridge(x), t) * 1.1 - .12 + (rand(i * 3 + 2) - .5) * .5, y = ridge(x) + .8, s = smooth(30, 105, x);
+    const mx = x + sin(a * .5) * l * .55, my = y - cos(a * .5) * l * .55;
+    stroke(x, y, mx, my, .45, .4, [.22 + s * .2, .12 + s * .10, .07], 0); stroke(mx, my, mx + sin(a) * l * .5, my - cos(a) * l * .5, .4, .25, [.60 + s * .40, .34 + s * .32, .12 + s * .06], 0);
+  }
+  const eyes = goldenPair(t);
+  nearer = false;
+  const spots = goldenSwing(t);
+  restore();
+  develop();
+  // The field: every blade is a character, and it leans when a gust runs over it.
+  for (let i = 0; i < CELLS; i++) {
+    const col = i % COLS, row = floor(i / COLS), at = row * SY * W + 3 * W + col * SX + 2;
+    if (stuff[at] !== 8) continue;
+    const lx = floor(col - slide + .5), y = row * TALL, n = rand2(lx, row), n2 = rand2(lx + 977, row), w = wind(lx, y, t), deep = y - ridge(lx);
+    const sun = .34 + .66 * exp(-pow((lx - 100) / 62, 2)), dim = 1 - smooth(6, 34, deep) * .5;
+    if (n2 > .962 && deep > 3) {
+      const f = (.62 + w * .4) * (.6 + sun * .4), c = n > .66 ? [1, .86, .56] : n > .33 ? [1, .42, .36] : [.98, .56, .62];
+      put(col, row, n > .5 ? 42 : 111, c[0] * f, c[1] * f, c[2] * f);
+      continue;
+    }
+    const lean = w * 1.25 + (n - .5) * .4, k = lean > .5 ? '//,/' : lean > .24 ? '/|/;' : deep < 5 ? ",;'|" : n2 > .8 ? 'vYVy' : "|,;|";
+    const f = (.20 + w * .74 * sun + n * .10) * dim;
+    put(col, row, k.charCodeAt(floor(n2 * 1.04 * 4) & 3), f * 1.30 + .05, f * .82 + .01, f * .24 + .02);
+  }
+  // Late in the evening the first stars come out and the lighthouse wakes up.
+  for (let i = 0; i < 46; i++) {
+    const col = floor(rand(i * 9 + 7) * COLS), row = floor(pow(rand(i * 9 + 8), 1.6) * 20), f = smooth(13.5 + rand(i) * 5, 17 + rand(i) * 4, t) * (.6 + .4 * sin(t * 3 + i * 2)), at = row * COLS + col;
+    if (f > .1 && stuff[(row * SY + 3) * W + col * SX + 2] === 2 && ink[at * 3] < 120) put(col, row, f > .7 && i % 4 === 0 ? 42 : 46, f, f * .9, f);
+  }
+  const lamp = smooth(13, 15, t) * pow(max(0, cos((t - 16) * 1.9)), 6), lx = floor(150.9 + slide * .12), ly = floor((SEA - 21.6) / TALL);
+  if (lamp > .05) for (let i = -9; i <= 9; i++) { const f = lamp * (1 - abs(i) / 10); put(lx + i, ly, abs(i) < 2 ? 64 : abs(i) < 5 ? 61 : 45, f, f * .92, f * .62); }
+  for (const r of spots) wire(...r, [.80, .50, .28]);
+  if (eyes) for (const d of [-1, 1]) {
+    const col = round(eyes[0] + d * 2.75 - 1.5);
+    write(col, eyes[1] - 1, '___', [.55, .24, .08]); write(col, eyes[1], '@|@', [.78, .95, .30]);
+  }
+  // drops of the splash, then leaves that tumble by
+  drops(t, LEAP + .1, RISE + 1, 70, 21, 9, 500);
+  drops(t, SPLASH, FALL - 3, 150, 40, 17, 900);
+  for (let i = 0; i < 11; i++) {
+    const life = fract(t / 9 + rand(i * 3 + 700)), x = 20 + rand(i * 3 + 701) * 50 + life * 95 + sin(t * 1.7 + i) * 3, y = 6 + rand(i * 3 + 702) * 16 + life * 48 + sin(t * 2.3 + i * 2) * 2.4;
+    if (life > .04) put(floor(x + slide), floor(y / TALL), '-\\|/'.charCodeAt(floor(t * 5 + i) & 3), 1, .72 + rand(i) * .2, .30);
+  }
+};
+
+/* ====================================================================== *
+ *  8. THE SCREEN AND THE PLAYER
+ * ====================================================================== */
+const PAPER = [8, 7, 13];                     // the one plain background
+const screen = document.getElementById('picture');
+const pen = screen.getContext('2d', { alpha: false });
+let cellW = 0, cellH = 0, sheet = null, sheet32 = null, stamps = null;
+
+// Every character is drawn once with fillText. A frame then copies those
+// characters to their cells in the colour each one needs, as a terminal does.
+const LEVELS = 32;
+const fit = () => {
+  const dpr = min(window.devicePixelRatio || 1, 3), room = screen.parentElement.getBoundingClientRect();
+  const wide = max(COLS, floor(room.width * dpr)), high = max(ROWS, floor(room.height * dpr));
+  let best = 0, w0 = 0, h0 = 0;
+  for (let h = 1; h * ROWS <= high; h++) for (let w = ceil(h / 1.72); w <= h / 1.38 && w * COLS <= wide; w++) {
+    const good = w * h * (1 - abs(h / w / TALL - 1) * 1.5);      // as large as it can be without squeezing the picture much
+    if (good >= best) { best = good; w0 = w; h0 = h; }
+  }
+  if (!best) { w0 = max(1, floor(wide / COLS)); h0 = max(1, min(floor(high / ROWS), round(w0 * TALL))); }
+  if (w0 === cellW && h0 === cellH && sheet) { screen.style.width = `${screen.width / dpr}px`; screen.style.height = `${screen.height / dpr}px`; return; }
+  cellW = w0; cellH = h0;
+  screen.width = cellW * COLS; screen.height = cellH * ROWS;
+  screen.style.width = `${screen.width / dpr}px`; screen.style.height = `${screen.height / dpr}px`;
+  const c = document.createElement('canvas');
+  c.width = cellW * 95; c.height = cellH;
+  const ctx = c.getContext('2d', { willReadFrequently: true }), base = setGlyph(ctx, cellW, cellH);
+  for (let g = 0; g < 95; g++) {
+    ctx.save(); ctx.beginPath(); ctx.rect(g * cellW, 0, cellW, cellH); ctx.clip();
+    ctx.fillText(String.fromCharCode(32 + g), (g + .5) * cellW, round(base));
+    ctx.restore();
+  }
+  const px = ctx.getImageData(0, 0, c.width, cellH).data;
+  stamps = new Uint8Array(95 * cellW * cellH);
+  for (let g = 0; g < 95; g++) for (let y = 0; y < cellH; y++) for (let x = 0; x < cellW; x++) {
+    stamps[(g * cellH + y) * cellW + x] = round(px[(y * c.width + g * cellW + x) * 4 + 3] / 255 * (LEVELS - 1));
+  }
+  sheet = pen.createImageData(screen.width, screen.height);
+  sheet32 = new Uint32Array(sheet.data.buffer);
+};
+
+const tint = new Uint32Array(LEVELS);
+const show = () => {
+  const [pr0, pg0, pb0] = PAPER, wide = cellW * COLS;
+  sheet32.fill(0xff000000 | pb0 << 16 | pg0 << 8 | pr0);
+  for (let cell = 0; cell < CELLS; cell++) {
+    if (code[cell] === 32) continue;
+    const r = ink[cell * 3] - pr0, g = ink[cell * 3 + 1] - pg0, b = ink[cell * 3 + 2] - pb0;
+    for (let a = 1; a < LEVELS; a++) { const k = a / (LEVELS - 1); tint[a] = 0xff000000 | (pb0 + b * k) << 16 | (pg0 + g * k) << 8 | (pr0 + r * k); }
+    let from = (code[cell] - 32) * cellH * cellW, to = floor(cell / COLS) * cellH * wide + (cell % COLS) * cellW;
+    for (let y = 0; y < cellH; y++, to += wide - cellW) for (let x = 0; x < cellW; x++, from++, to++) if (stamps[from]) sheet32[to] = tint[stamps[from]];
+  }
+  pen.putImageData(sheet, 0, 0);
+};
+
+/* ---------- three films in a row ---------- */
+const LONG = 20, CHANGE = .55;
+const FILMS = [
+  { play: christmas, from: (x, y) => hypot(x - 104, y - 26) / 120 },          // out of the heart
+  { play: coaster, from: (x, y) => abs(y - 46) / 50 },                        // like a shutter
+  { play: goldenHour, from: (x, y) => y / 92 },                               // like snow, from above
+];
+const DURATION = LONG * FILMS.length;
+let now = 0, running = true, last = 0;
+
+// The first frame of each film is kept, because the film before it changes into it.
+const openings = FILMS.map(() => null);
+const paint = (part, t) => { home(); FILMS[part].play(t); };
+const opening = (part) => {
+  if (!openings[part]) { paint(part, 0); openings[part] = [code.slice(), ink.slice()]; }
+  return openings[part];
+};
+const render = () => {
+  const part = min(FILMS.length - 1, floor(now / LONG)), t = now - part * LONG, k = (t - LONG + CHANGE) / CHANGE;
+  const next = k > 0 ? opening((part + 1) % FILMS.length) : null;
+  paint(part, t);
+  if (next) for (let i = 0; i < CELLS; i++) {
+    // characters tumble for a moment before they become the next picture
+    const at = k * 1.35 - FILMS[part].from(i % COLS, floor(i / COLS) * TALL) * .9 - speck[i] * .2;
+    if (at <= 0) continue;
+    code[i] = at > .14 ? next[0][i] : 33 + floor(rand2(i, floor(now * 30)) * 94);
+    for (let c = i * 3; c < i * 3 + 3; c++) ink[c] = next[1][c];
+  }
+  show();
+};
+
+window.FILM = {
+  duration: DURATION,
+  get time() { return now; },
+  get playing() { return running; },
+  play() { running = true; controls(); },
+  pause() { running = false; controls(); },
+  seek(seconds) { now = clamp(Number(seconds) || 0, 0, DURATION - .001); render(); controls(); },
+  // the frame as plain text, one line per row
+  text() { let s = ''; for (let r = 0; r < ROWS; r++) s += String.fromCharCode(...code.subarray(r * COLS, r * COLS + COLS)) + '\n'; return s; },
+};
+
+/* ---------- the controls under the picture ---------- */
+const pauseButton = document.getElementById('pause'), clock = document.getElementById('clock');
+const picks = [...document.querySelectorAll('[data-film]')], bars = picks.map((b) => b.querySelector('i'));
+let said = '';
+const controls = () => {
+  const part = min(FILMS.length - 1, floor(now / LONG)), text = `${String(floor(now)).padStart(2, '0')}/${DURATION}`, state = `${part}${running}${text}`;
+  bars.forEach((bar, i) => { bar.style.transform = `scaleX(${clamp(now / LONG - i).toFixed(3)})`; });
+  if (state === said) return;
+  said = state;
+  clock.textContent = text;
+  pauseButton.textContent = running ? 'pause' : 'play';
+  picks.forEach((b, i) => { if (i === part) b.setAttribute('aria-current', 'true'); else b.removeAttribute('aria-current'); });
+};
+pauseButton.addEventListener('click', () => (running ? FILM.pause() : FILM.play()));
+picks.forEach((b, i) => b.addEventListener('click', () => { FILM.seek(i * LONG); FILM.play(); }));
+window.addEventListener('keydown', (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === ' ' && e.target === document.body) { e.preventDefault(); if (running) FILM.pause(); else FILM.play(); }
+  if (e.key >= '1' && e.key <= '3') { FILM.seek((e.key - 1) * LONG); FILM.play(); }
+  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') FILM.seek(now + (e.key === 'ArrowLeft' ? -1 : 1));
+});
+
+const tick = (at) => {
+  const dt = clamp((at - last) / 1000, 0, .25);
+  last = at;
+  if (running) { now = (now + dt) % DURATION; render(); controls(); }
+  requestAnimationFrame(tick);
+};
+measureGlyphs();
+fit();
+render();
+controls();
+new ResizeObserver(() => { fit(); render(); }).observe(screen.parentElement);
+requestAnimationFrame((at) => { last = at; tick(at); });
+</script>
+</body>
+</html>
