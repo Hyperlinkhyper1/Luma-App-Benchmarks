@@ -1,0 +1,1369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Night Drive — Cyberpunk Rain</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%;
+    background: #000;
+    overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    user-select: none;
+  }
+  #stage {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #000;
+  }
+  #canvas-wrap {
+    position: relative;
+    width: 100vw;
+    height: 56.25vw;
+    max-height: 100vh;
+    max-width: 177.78vh;
+    background: #000;
+    overflow: hidden;
+  }
+  canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  #controls {
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    padding: 14px 18px;
+    background: linear-gradient(transparent, rgba(0,0,0,0.82));
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    opacity: 0;
+    transition: opacity 0.25s ease;
+    pointer-events: none;
+    z-index: 10;
+  }
+  #controls.visible {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .btn {
+    background: rgba(255,255,255,0.12);
+    border: 1px solid rgba(255,255,255,0.22);
+    color: #fff;
+    padding: 6px 12px;
+    border-radius: 4px;
+    font-size: 12px;
+    letter-spacing: 0.04em;
+    cursor: pointer;
+    transition: background 0.15s;
+  }
+  .btn:hover { background: rgba(255,255,255,0.24); }
+  #scrubber {
+    flex: 1;
+    height: 4px;
+    -webkit-appearance: none;
+    appearance: none;
+    background: rgba(255,255,255,0.25);
+    border-radius: 2px;
+    outline: none;
+    cursor: pointer;
+  }
+  #scrubber::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 12px; height: 12px;
+    border-radius: 50%;
+    background: #fff;
+    cursor: pointer;
+  }
+  #time-display {
+    color: rgba(255,255,255,0.85);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    min-width: 78px;
+    text-align: right;
+  }
+  #replay-overlay {
+    position: absolute;
+    inset: 0;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    background: rgba(0,0,0,0.25);
+    z-index: 9;
+  }
+  #replay-overlay.visible { display: flex; }
+  #replay-btn {
+    background: rgba(15,18,22,0.85);
+    border: 1px solid rgba(255,255,255,0.4);
+    color: #fff;
+    padding: 12px 28px;
+    font-size: 14px;
+    letter-spacing: 0.15em;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: background 0.2s, transform 0.15s;
+  }
+  #replay-btn:hover { background: rgba(30,36,44,0.95); transform: scale(1.03); }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div id="canvas-wrap">
+    <canvas id="gl"></canvas>
+    <div id="replay-overlay">
+      <button id="replay-btn">REPLAY</button>
+    </div>
+    <div id="controls">
+      <button class="btn" id="play-btn">PAUSE</button>
+      <button class="btn" id="restart-btn">RESTART</button>
+      <input type="range" id="scrubber" min="0" max="26" step="0.01" value="0">
+      <span id="time-display">00.0 / 26.0</span>
+      <button class="btn" id="sound-btn">SOUND: OFF</button>
+    </div>
+  </div>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+
+// ============================================================================
+// DETERMINISTIC PRNG & MATH HELPERS
+// ============================================================================
+function mulberry32(a) {
+  return function() {
+    let t = a += 0x6D2B79F5;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const smoothstep = (e0, e1, x) => {
+  const t = clamp((x - e0) / (e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+};
+
+// ============================================================================
+// FILM TIMELINE & MOTION PROFILE
+// ============================================================================
+const DURATION = 26.0;
+const SHOTS = [
+  { start: 0.0,  end: 3.2,  name: 'Windscreen & Street Entry' },
+  { start: 3.2,  end: 5.5,  name: '24H Coin Laundry' },
+  { start: 5.5,  end: 7.8,  name: 'Hikari Pharmacy' },
+  { start: 7.8,  end: 10.2, name: 'Kuroda Cyber-Repair' },
+  { start: 10.2, end: 12.5, name: 'Analogue Vault Records' },
+  { start: 12.5, end: 17.5, name: 'Red Light Stop — Tatsumi Ramen' },
+  { start: 17.5, end: 21.0, name: 'Kaiju Salvage' },
+  { start: 21.0, end: 26.0, name: 'Night Mart & Rainy Intersection' }
+];
+
+// Deterministic car position z(t) and speed v(t)
+// Car drives along -Z from z = 0 to z = -114
+function getCarMotion(t) {
+  t = clamp(t, 0, DURATION);
+  // Piecewise smooth velocity profile (m/s)
+  // 0..9.0s: ~6.6 m/s (23.8 km/h)
+  // 9.0..12.5s: decelerate smoothly to 0 at z = -68.0
+  // 12.5..17.5s: stopped at Tatsumi Ramen (z = -68.0)
+  // 17.5..26.0s: accelerate gently to ~6.0 m/s
+  let z = 0;
+  let v = 0;
+  let pitch = 0; // nose down < 0
+
+  if (t <= 9.0) {
+    v = 6.6;
+    z = -6.6 * t;
+  } else if (t <= 12.5) {
+    const u = (t - 9.0) / 3.5; // 0..1
+    const s = u * u * (3 - 2 * u);
+    v = 6.6 * (1 - s);
+    // Integral of 6.6*(1 - (3u^2 - 2u^3)) * 3.5 = 6.6 * 3.5 * (u - u^3 + 0.5*u^4)
+    const dist = 6.6 * 3.5 * (u - u*u*u + 0.5*u*u*u*u);
+    z = -59.4 - dist * 0.7445887; // scaled to hit -68.0 exactly at t=12.5
+    pitch = -0.016 * Math.sin(u * Math.PI);
+  } else if (t <= 17.5) {
+    v = 0;
+    z = -68.0;
+    // Slight settle bounce right after stopping
+    if (t < 13.2) {
+      const b = (t - 12.5) / 0.7;
+      pitch = 0.005 * Math.sin(b * Math.PI) * (1 - b);
+    }
+  } else {
+    const u = clamp((t - 17.5) / 3.5, 0, 1);
+    const s = u * u * (3 - 2 * u);
+    v = 6.0 * s;
+    if (t <= 21.0) {
+      const dist = 6.0 * 3.5 * (u*u*u - 0.5*u*u*u*u);
+      z = -68.0 - dist;
+      pitch = 0.014 * Math.sin(u * Math.PI);
+    } else {
+      z = -68.0 - 10.5 - 6.0 * (t - 21.0);
+    }
+  }
+  return { z, v, pitch };
+}
+
+// Lightning strikes at t = 4.2s, 15.0s, 22.8s
+function getLightningIntensity(t) {
+  const strikes = [4.2, 15.0, 22.8];
+  let intensity = 0;
+  for (const s of strikes) {
+    const dt = t - s;
+    if (dt >= 0 && dt < 0.75) {
+      // Double-flicker envelope (max 2 peaks in <1s)
+      const p1 = Math.exp(-dt * 14.0);
+      const p2 = dt > 0.14 ? 0.65 * Math.exp(-(dt - 0.14) * 10.0) : 0;
+      intensity = Math.max(intensity, p1 + p2);
+    }
+  }
+  return clamp(intensity, 0, 1.3);
+}
+
+// ============================================================================
+// PROCEDURAL TEXTURE GENERATORS
+// ============================================================================
+function makeSignTexture(text, bg, fg, subtext = '', seed = 1) {
+  const c = document.createElement('canvas');
+  c.width = 512; c.height = 128;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, 512, 128);
+
+  // Subtle grime/wear
+  const rng = mulberry32(seed);
+  for (let i = 0; i < 60; i++) {
+    ctx.fillStyle = `rgba(0,0,0,${rng() * 0.18})`;
+    ctx.fillRect(rng() * 512, rng() * 128, rng() * 40 + 4, rng() * 8 + 2);
+  }
+
+  ctx.strokeStyle = fg;
+  ctx.lineWidth = 4;
+  ctx.strokeRect(6, 6, 500, 116);
+
+  ctx.fillStyle = fg;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = 'bold 42px sans-serif';
+  ctx.fillText(text, 256, subtext ? 48 : 64);
+
+  if (subtext) {
+    ctx.font = '22px monospace';
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.fillText(subtext, 256, 94);
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function makeMenuTexture() {
+  const c = document.createElement('canvas');
+  c.width = 256; c.height = 256;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#221a12';
+  ctx.fillRect(0, 0, 256, 256);
+  ctx.strokeStyle = '#6b5335';
+  ctx.lineWidth = 6;
+  ctx.strokeRect(4, 4, 248, 248);
+
+  ctx.fillStyle = '#f2dec0';
+  ctx.font = 'bold 22px monospace';
+  ctx.fillText('TATSUMI MENU', 36, 38);
+  ctx.font = '18px monospace';
+  const items = [
+    'SHIO RAMEN    800',
+    'MISO RAMEN    950',
+    'TONKOTSU     1050',
+    'GYOZA (6)     500',
+    'CHASHU BOWL   650',
+    'COLD BEER     450'
+  ];
+  items.forEach((line, i) => {
+    ctx.fillText(line, 24, 80 + i * 28);
+  });
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function makeAsphaltTextures() {
+  const size = 512;
+  const cRough = document.createElement('canvas');
+  cRough.width = size; cRough.height = size;
+  const ctxR = cRough.getContext('2d');
+  const rng = mulberry32(42);
+
+  // Base wet asphalt roughness
+  ctxR.fillStyle = '#555';
+  ctxR.fillRect(0, 0, size, size);
+
+  // Puddles (dark = smooth/reflective)
+  for (let i = 0; i < 18; i++) {
+    const x = rng() * size;
+    const y = rng() * size;
+    const rx = 25 + rng() * 65;
+    const ry = 20 + rng() * 55;
+    const grad = ctxR.createRadialGradient(x, y, 2, x, y, Math.max(rx, ry));
+    grad.addColorStop(0, '#0a0a0a');
+    grad.addColorStop(0.65, '#181818');
+    grad.addColorStop(1, 'rgba(85,85,85,0)');
+    ctxR.fillStyle = grad;
+    ctxR.beginPath();
+    ctxR.ellipse(x, y, rx, ry, rng() * Math.PI, 0, Math.PI * 2);
+    ctxR.fill();
+  }
+
+  // Fine grain
+  for (let i = 0; i < 6000; i++) {
+    const v = Math.floor(40 + rng() * 90);
+    ctxR.fillStyle = `rgba(${v},${v},${v},0.25)`;
+    ctxR.fillRect(rng() * size, rng() * size, 2, 2);
+  }
+
+  const roughTex = new THREE.CanvasTexture(cRough);
+  roughTex.wrapS = THREE.RepeatWrapping;
+  roughTex.wrapT = THREE.RepeatWrapping;
+  roughTex.repeat.set(2, 24);
+  return roughTex;
+}
+
+function makeGrimeTexture(seed = 99) {
+  const c = document.createElement('canvas');
+  c.width = 256; c.height = 256;
+  const ctx = c.getContext('2d');
+  const rng = mulberry32(seed);
+  ctx.fillStyle = '#33363b';
+  ctx.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 300; i++) {
+    const v = Math.floor(30 + rng() * 45);
+    ctx.fillStyle = `rgba(${v},${v},${v},0.35)`;
+    ctx.fillRect(rng() * 256, rng() * 256, 4 + rng() * 24, 2 + rng() * 40);
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+// ============================================================================
+// RENDERER, SCENE, CAMERA & POST-PROCESSING
+// ============================================================================
+const canvas = document.getElementById('gl');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.12;
+renderer.shadowMap.enabled = false; // Performance + clean look with baked/point lights
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x04060a);
+scene.fog = new THREE.FogExp2(0x06090f, 0.022);
+
+const camera = new THREE.PerspectiveCamera(50, 16 / 9, 0.05, 160);
+
+const composer = new EffectComposer(renderer);
+const renderPass = new RenderPass(scene, camera);
+composer.addPass(renderPass);
+
+const bloomPass = new UnrealBloomPass(new THREE.Vector2(1280, 720), 0.38, 0.55, 0.82);
+composer.addPass(bloomPass);
+
+// Film grain + vignette + subtle edge softness shader
+const FilmShader = {
+  uniforms: {
+    tDiffuse: { value: null },
+    uTime: { value: 0 },
+    uLightning: { value: 0 }
+  },
+  vertexShader: `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform sampler2D tDiffuse;
+    uniform float uTime;
+    uniform float uLightning;
+    varying vec2 vUv;
+
+    float hash(vec2 p) {
+      return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+    }
+
+    void main() {
+      vec2 uv = vUv;
+      vec4 col = texture2D(tDiffuse, uv);
+
+      // Subtle vignette
+      float d = distance(uv, vec2(0.5));
+      col.rgb *= smoothstep(0.95, 0.35, d);
+
+      // Fine deterministic film grain
+      float grain = (hash(uv * 1000.0 + fract(uTime * 17.3)) - 0.5) * 0.032;
+      col.rgb += grain;
+
+      // Slight lightning exposure flash
+      col.rgb += vec3(0.08, 0.10, 0.14) * uLightning * 0.35;
+
+      gl_FragColor = vec4(col.rgb, 1.0);
+    }
+  `
+};
+const filmPass = new ShaderPass(FilmShader);
+composer.addPass(filmPass);
+
+function handleResize() {
+  const wrap = document.getElementById('canvas-wrap');
+  const w = wrap.clientWidth;
+  const h = wrap.clientHeight;
+  if (w > 0 && h > 0) {
+    renderer.setSize(w, h, false);
+    composer.setSize(w, h);
+    bloomPass.resolution.set(w, h);
+  }
+}
+window.addEventListener('resize', handleResize);
+handleResize();
+
+// ============================================================================
+// LIGHTING: AMBIENT, MOON/CLOUD, LIGHTNING
+// ============================================================================
+const ambientLight = new THREE.AmbientLight(0x161c28, 0.7);
+scene.add(ambientLight);
+
+const lightningLight = new THREE.DirectionalLight(0xb8d4ff, 0.0);
+lightningLight.position.set(-18, 45, -40);
+scene.add(lightningLight);
+
+// ============================================================================
+// ROAD, PAVEMENT & WET REFLECTIONS
+// ============================================================================
+const asphaltRough = makeAsphaltTextures();
+const roadMat = new THREE.MeshStandardMaterial({
+  color: 0x111317,
+  roughness: 0.75,
+  roughnessMap: asphaltRough,
+  metalness: 0.25
+});
+const road = new THREE.Mesh(new THREE.PlaneGeometry(11, 160), roadMat);
+road.rotation.x = -Math.PI / 2;
+road.position.set(0, 0, -65);
+scene.add(road);
+
+// Sidewalk (+X side, where shops are)
+const sidewalkMat = new THREE.MeshStandardMaterial({
+  color: 0x1a1d22,
+  roughness: 0.45,
+  roughnessMap: asphaltRough,
+  metalness: 0.15
+});
+const sidewalkRight = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.16, 160), sidewalkMat);
+sidewalkRight.position.set(5.4, 0.08, -65);
+scene.add(sidewalkRight);
+
+const sidewalkLeft = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.16, 160), sidewalkMat);
+sidewalkLeft.position.set(-5.4, 0.08, -65);
+scene.add(sidewalkLeft);
+
+// Road markings
+const lineMat = new THREE.MeshStandardMaterial({ color: 0x555860, roughness: 0.6 });
+for (let z = 5; z > -135; z -= 6) {
+  const dash = new THREE.Mesh(new THREE.PlaneGeometry(0.14, 2.4), lineMat);
+  dash.rotation.x = -Math.PI / 2;
+  dash.position.set(0, 0.01, z);
+  scene.add(dash);
+}
+
+// ============================================================================
+// HELPER: PROCEDURAL 3D PERSON
+// ============================================================================
+function createPerson(shirtColor, pantsColor, hasApron = false) {
+  const g = new THREE.Group();
+  const skinMat = new THREE.MeshStandardMaterial({ color: 0xd2a488, roughness: 0.7 });
+  const shirtMat = new THREE.MeshStandardMaterial({ color: shirtColor, roughness: 0.85 });
+  const pantsMat = new THREE.MeshStandardMaterial({ color: pantsColor, roughness: 0.9 });
+
+  // Legs
+  const legGeo = new THREE.BoxGeometry(0.16, 0.78, 0.18);
+  const legL = new THREE.Mesh(legGeo, pantsMat);
+  legL.position.set(-0.1, 0.39, 0);
+  const legR = new THREE.Mesh(legGeo, pantsMat);
+  legR.position.set(0.1, 0.39, 0);
+  g.add(legL, legR);
+
+  // Torso
+  const torso = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.56, 0.24), shirtMat);
+  torso.position.set(0, 1.06, 0);
+  g.add(torso);
+
+  if (hasApron) {
+    const apron = new THREE.Mesh(
+      new THREE.BoxGeometry(0.38, 0.58, 0.26),
+      new THREE.MeshStandardMaterial({ color: 0xe6e2d8, roughness: 0.9 })
+    );
+    apron.position.set(0, 0.98, 0.01);
+    g.add(apron);
+  }
+
+  // Head
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.125, 12, 10), skinMat);
+  head.position.set(0, 1.48, 0);
+  g.add(head);
+
+  // Arms
+  const armGeo = new THREE.BoxGeometry(0.12, 0.48, 0.12);
+  const armL = new THREE.Mesh(armGeo, shirtMat);
+  armL.position.set(-0.28, 1.06, 0);
+  const armR = new THREE.Mesh(armGeo, shirtMat);
+  armR.position.set(0.28, 1.06, 0);
+  g.add(armL, armR);
+
+  g.userData = { armL, armR, head, torso };
+  return g;
+}
+
+// ============================================================================
+// SHOPS: 7 DISTINCT 3D INTERIORS ALONG +X (x = 6.2 to 11.5)
+// ============================================================================
+const animatedActors = [];
+const grimeTex = makeGrimeTexture(77);
+const wallDarkMat = new THREE.MeshStandardMaterial({ map: grimeTex, roughness: 0.85 });
+
+function buildShopShell(zCenter, width, height, depth, wallColor, floorColor, lightColor, lightIntensity) {
+  const g = new THREE.Group();
+  g.position.set(6.2, 0.16, zCenter);
+
+  const backMat = new THREE.MeshStandardMaterial({ color: wallColor, roughness: 0.85 });
+  const floorMat = new THREE.MeshStandardMaterial({ color: floorColor, roughness: 0.7 });
+
+  // Floor
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(depth, width), floorMat);
+  floor.rotation.x = -Math.PI / 2;
+  floor.position.set(depth / 2, 0.01, 0);
+  g.add(floor);
+
+  // Ceiling
+  const ceil = new THREE.Mesh(new THREE.PlaneGeometry(depth, width), backMat);
+  ceil.rotation.x = Math.PI / 2;
+  ceil.position.set(depth / 2, height, 0);
+  g.add(ceil);
+
+  // Back wall
+  const back = new THREE.Mesh(new THREE.PlaneGeometry(width, height), backMat);
+  back.rotation.y = -Math.PI / 2;
+  back.position.set(depth, height / 2, 0);
+  g.add(back);
+
+  // Side walls
+  const sideGeo = new THREE.PlaneGeometry(depth, height);
+  const side1 = new THREE.Mesh(sideGeo, backMat);
+  side1.position.set(depth / 2, height / 2, -width / 2);
+  const side2 = new THREE.Mesh(sideGeo, backMat);
+  side2.rotation.y = Math.PI;
+  side2.position.set(depth / 2, height / 2, width / 2);
+  g.add(side1, side2);
+
+  // Interior Light
+  const pt = new THREE.PointLight(lightColor, lightIntensity, 14, 1.5);
+  pt.position.set(depth * 0.45, height - 0.4, 0);
+  g.add(pt);
+
+  // Ceiling lamp fixture
+  const lamp = new THREE.Mesh(
+    new THREE.BoxGeometry(0.4, 0.08, width * 0.55),
+    new THREE.MeshBasicMaterial({ color: lightColor })
+  );
+  lamp.position.set(depth * 0.45, height - 0.05, 0);
+  g.add(lamp);
+
+  // Front frame & awning
+  const awning = new THREE.Mesh(
+    new THREE.BoxGeometry(1.1, 0.22, width + 0.4),
+    wallDarkMat
+  );
+  awning.position.set(-0.4, height + 0.1, 0);
+  g.add(awning);
+
+  // Glass pane (subtle)
+  const glass = new THREE.Mesh(
+    new THREE.PlaneGeometry(width - 0.2, height - 0.2),
+    new THREE.MeshPhysicalMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.12,
+      roughness: 0.15,
+      metalness: 0.1
+    })
+  );
+  glass.rotation.y = -Math.PI / 2;
+  glass.position.set(0.02, height / 2, 0);
+  g.add(glass);
+
+  scene.add(g);
+  return g;
+}
+
+// 1. 24H COIN LAUNDRY (z = -14)
+{
+  const s = buildShopShell(-14, 7.0, 3.2, 4.8, 0x8ea4a8, 0x555b60, 0xbbe8ff, 9.0);
+  const sign = new THREE.Mesh(
+    new THREE.PlaneGeometry(4.6, 0.9),
+    new THREE.MeshBasicMaterial({ map: makeSignTexture('24H COIN LAUNDRY', '#0a1f28', '#7be3ff', 'WASH & DRY', 11) })
+  );
+  sign.rotation.y = -Math.PI / 2;
+  sign.position.set(-0.98, 3.45, 0);
+  s.add(sign);
+
+  // Row of washing machines
+  const machMat = new THREE.MeshStandardMaterial({ color: 0xd8dfe2, roughness: 0.4 });
+  const drumMat = new THREE.MeshStandardMaterial({ color: 0x1a2228, roughness: 0.2, metalness: 0.6 });
+  for (let i = -2.2; i <= 2.2; i += 1.1) {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(0.9, 1.1, 0.9), machMat);
+    m.position.set(4.1, 0.55, i);
+    s.add(m);
+    const drum = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.28, 0.08, 16), drumMat);
+    drum.rotation.z = Math.PI / 2;
+    drum.position.set(3.62, 0.6, i);
+    s.add(drum);
+  }
+  // Person sitting on bench
+  const p = createPerson(0x3a4a5e, 0x1f2228);
+  p.position.set(1.8, 0, -1.2);
+  p.rotation.y = -Math.PI / 2;
+  s.add(p);
+  animatedActors.push({ type: 'idle', obj: p, phase: 0.5 });
+}
+
+// 2. HIKARI PHARMACY (z = -28)
+{
+  const s = buildShopShell(-28, 6.5, 3.2, 4.5, 0xd8e8e6, 0x7a8584, 0xdff7f0, 10.0);
+  const sign = new THREE.Mesh(
+    new THREE.PlaneGeometry(4.4, 0.9),
+    new THREE.MeshBasicMaterial({ map: makeSignTexture('HIKARI PHARMACY', '#0d2b22', '#6affb8', '24H PRESCRIPTIONS', 22) })
+  );
+  sign.rotation.y = -Math.PI / 2;
+  sign.position.set(-0.98, 3.45, 0);
+  s.add(sign);
+
+  // Shelves
+  const shelfMat = new THREE.MeshStandardMaterial({ color: 0xe6ecea, roughness: 0.5 });
+  for (let y = 0.6; y <= 2.2; y += 0.6) {
+    const sh = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.06, 5.2), shelfMat);
+    sh.position.set(4.1, y, 0);
+    s.add(sh);
+  }
+  // Counter
+  const counter = new THREE.Mesh(new THREE.BoxGeometry(0.8, 1.0, 3.8), shelfMat);
+  counter.position.set(2.0, 0.5, 0);
+  s.add(counter);
+
+  const p = createPerson(0xf0f4f4, 0x2a3038);
+  p.position.set(2.9, 0, 0.4);
+  p.rotation.y = -Math.PI / 2;
+  s.add(p);
+  animatedActors.push({ type: 'idle', obj: p, phase: 1.7 });
+}
+
+// 3. KURODA CYBER-REPAIR (z = -41)
+{
+  const s = buildShopShell(-41, 6.5, 3.2, 4.8, 0x2b2826, 0x242220, 0xffaa44, 8.5);
+  const sign = new THREE.Mesh(
+    new THREE.PlaneGeometry(4.6, 0.9),
+    new THREE.MeshBasicMaterial({ map: makeSignTexture('KURODA CYBER-REPAIR', '#1c1208', '#ff9d2e', 'PROSTHETICS & OPTICS', 33) })
+  );
+  sign.rotation.y = -Math.PI / 2;
+  sign.position.set(-0.98, 3.45, 0);
+  s.add(sign);
+
+  // Workbench
+  const bench = new THREE.Mesh(
+    new THREE.BoxGeometry(1.1, 0.9, 4.0),
+    new THREE.MeshStandardMaterial({ color: 0x42352a, roughness: 0.85 })
+  );
+  bench.position.set(2.2, 0.45, 0);
+  s.add(bench);
+
+  // Glowing monitor
+  const mon = new THREE.Mesh(
+    new THREE.BoxGeometry(0.08, 0.5, 0.7),
+    new THREE.MeshBasicMaterial({ color: 0x33aaff })
+  );
+  mon.position.set(2.4, 1.2, -1.0);
+  s.add(mon);
+
+  // Prosthetic arm on bench
+  const armProp = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.06, 0.05, 0.55, 8),
+    new THREE.MeshStandardMaterial({ color: 0x9aa2aa, metalness: 0.8, roughness: 0.3 })
+  );
+  armProp.rotation.z = Math.PI / 2;
+  armProp.position.set(2.0, 0.96, 0.2);
+  s.add(armProp);
+
+  const tech = createPerson(0x3a322c, 0x1e2024);
+  tech.position.set(3.0, 0, 0.2);
+  tech.rotation.y = -Math.PI / 2;
+  s.add(tech);
+  animatedActors.push({ type: 'work', obj: tech, phase: 2.1 });
+}
+
+// 4. ANALOGUE VAULT RECORDS (z = -54)
+{
+  const s = buildShopShell(-54, 6.2, 3.2, 4.5, 0x382822, 0x2c201a, 0xffc87a, 8.0);
+  const sign = new THREE.Mesh(
+    new THREE.PlaneGeometry(4.4, 0.9),
+    new THREE.MeshBasicMaterial({ map: makeSignTexture('ANALOGUE VAULT', '#24140e', '#ffd27d', 'VINYL & TAPES', 44) })
+  );
+  sign.rotation.y = -Math.PI / 2;
+  sign.position.set(-0.98, 3.45, 0);
+  s.add(sign);
+
+  // Record bins
+  const binMat = new THREE.MeshStandardMaterial({ color: 0x5c402c, roughness: 0.8 });
+  for (let z = -1.6; z <= 1.6; z += 1.6) {
+    const bin = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.85, 1.1), binMat);
+    bin.position.set(2.0, 0.425, z);
+    s.add(bin);
+  }
+  const customer = createPerson(0x6b3a3a, 0x222630);
+  customer.position.set(1.2, 0, -0.8);
+  customer.rotation.y = Math.PI / 2;
+  s.add(customer);
+  animatedActors.push({ type: 'idle', obj: customer, phase: 0.9 });
+}
+
+// 5. HERO SHOP: TATSUMI RAMEN (z = -68) — Where the car stops!
+{
+  const s = buildShopShell(-68, 7.6, 3.4, 5.2, 0x3a2a1e, 0x29221c, 0xffb866, 13.0);
+  const sign = new THREE.Mesh(
+    new THREE.PlaneGeometry(5.4, 1.0),
+    new THREE.MeshBasicMaterial({ map: makeSignTexture('TATSUMI RAMEN', '#2b0d08', '#ffcf70', 'NOODLES  BROTH  GYOZA', 55) })
+  );
+  sign.rotation.y = -Math.PI / 2;
+  sign.position.set(-0.98, 3.55, 0);
+  s.add(sign);
+
+  // Red paper lanterns
+  for (const lz of [-2.0, 2.0]) {
+    const lantern = new THREE.Mesh(
+      new THREE.SphereGeometry(0.26, 12, 10),
+      new THREE.MeshBasicMaterial({ color: 0xff4422 })
+    );
+    lantern.scale.set(1, 1.35, 1);
+    lantern.position.set(-0.4, 2.75, lz);
+    s.add(lantern);
+  }
+
+  // Counter
+  const counterMat = new THREE.MeshStandardMaterial({ color: 0x6e4e32, roughness: 0.6 });
+  const counter = new THREE.Mesh(new THREE.BoxGeometry(0.85, 1.02, 5.4), counterMat);
+  counter.position.set(2.1, 0.51, 0);
+  s.add(counter);
+
+  // Stools
+  const stoolMat = new THREE.MeshStandardMaterial({ color: 0x222222, roughness: 0.5 });
+  for (let z = -1.8; z <= 1.8; z += 1.2) {
+    const stool = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 0.65, 12), stoolMat);
+    stool.position.set(1.25, 0.325, z);
+    s.add(stool);
+  }
+
+  // Bowls on counter
+  const bowlMat = new THREE.MeshStandardMaterial({ color: 0xd93829, roughness: 0.3 });
+  for (const bz of [-0.6, 0.7]) {
+    const bowl = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.08, 0.11, 12), bowlMat);
+    bowl.position.set(1.9, 1.07, bz);
+    s.add(bowl);
+  }
+
+  // Readable Menu on back wall
+  const menu = new THREE.Mesh(
+    new THREE.PlaneGeometry(1.5, 1.5),
+    new THREE.MeshBasicMaterial({ map: makeMenuTexture() })
+  );
+  menu.rotation.y = -Math.PI / 2;
+  menu.position.set(5.15, 2.0, -0.8);
+  s.add(menu);
+
+  // Broth pot
+  const pot = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.24, 0.24, 0.36, 14),
+    new THREE.MeshStandardMaterial({ color: 0xaaaaaa, metalness: 0.85, roughness: 0.25 })
+  );
+  pot.position.set(3.2, 1.1, 0.4);
+  s.add(pot);
+
+  // Chef ladling soup
+  const chef = createPerson(0x222222, 0x181818, true);
+  chef.position.set(3.3, 0, 0.0);
+  chef.rotation.y = -Math.PI / 2;
+  s.add(chef);
+  animatedActors.push({ type: 'ladle', obj: chef, phase: 0.0 });
+
+  // Customer eating
+  const diner = createPerson(0x3a4e68, 0x1c1e22);
+  diner.position.set(1.25, 0, -0.6);
+  diner.rotation.y = Math.PI / 2;
+  s.add(diner);
+  animatedActors.push({ type: 'idle', obj: diner, phase: 1.2 });
+}
+
+// 6. KAIJU SALVAGE (z = -83)
+{
+  const s = buildShopShell(-83, 6.4, 3.2, 4.5, 0x22262b, 0x1c1e22, 0x66ccff, 8.0);
+  const sign = new THREE.Mesh(
+    new THREE.PlaneGeometry(4.4, 0.9),
+    new THREE.MeshBasicMaterial({ map: makeSignTexture('KAIJU SALVAGE', '#0c1624', '#55bbff', 'PARTS & ELECTRONICS', 66) })
+  );
+  sign.rotation.y = -Math.PI / 2;
+  sign.position.set(-0.98, 3.45, 0);
+  s.add(sign);
+
+  const counter = new THREE.Mesh(
+    new THREE.BoxGeometry(0.9, 1.0, 3.6),
+    new THREE.MeshStandardMaterial({ color: 0x333840, roughness: 0.8 })
+  );
+  counter.position.set(2.0, 0.5, 0);
+  s.add(counter);
+
+  const clerk = createPerson(0x4a4238, 0x222428);
+  clerk.position.set(2.9, 0, 0);
+  clerk.rotation.y = -Math.PI / 2;
+  s.add(clerk);
+  animatedActors.push({ type: 'idle', obj: clerk, phase: 2.5 });
+}
+
+// 7. NIGHT MART (z = -98)
+{
+  const s = buildShopShell(-98, 7.2, 3.2, 5.0, 0xd4dce0, 0x80888c, 0xf2f8ff, 11.0);
+  const sign = new THREE.Mesh(
+    new THREE.PlaneGeometry(4.8, 0.9),
+    new THREE.MeshBasicMaterial({ map: makeSignTexture('NIGHT MART 24/7', '#0e2816', '#88ff99', 'DRINKS  SNACKS  ATM', 77) })
+  );
+  sign.rotation.y = -Math.PI / 2;
+  sign.position.set(-0.98, 3.45, 0);
+  s.add(sign);
+
+  // Glowing drink coolers at back
+  const coolerMat = new THREE.MeshBasicMaterial({ color: 0xc8eeff });
+  for (let z = -2.0; z <= 2.0; z += 1.35) {
+    const cooler = new THREE.Mesh(new THREE.BoxGeometry(0.3, 2.1, 1.1), coolerMat);
+    cooler.position.set(4.6, 1.1, z);
+    s.add(cooler);
+  }
+  const clerk = createPerson(0x285a3a, 0x1a1e22);
+  clerk.position.set(1.8, 0, -1.5);
+  clerk.rotation.y = -Math.PI / 2;
+  s.add(clerk);
+  animatedActors.push({ type: 'idle', obj: clerk, phase: 0.3 });
+}
+
+// ============================================================================
+// CYBERPUNK UPPER ARCHITECTURE, CABLES, OPPOSITE BUILDINGS & TOWERS
+// ============================================================================
+const towerMat = new THREE.MeshStandardMaterial({ color: 0x0c1016, roughness: 0.9 });
+const winLitMat = new THREE.MeshBasicMaterial({ color: 0xffd28a });
+const winCoolMat = new THREE.MeshBasicMaterial({ color: 0x88bbee });
+
+const cityRng = mulberry32(101);
+// Upper stories above shops (+X)
+for (let z = -8; z > -115; z -= 13) {
+  const h = 14 + cityRng() * 18;
+  const b = new THREE.Mesh(new THREE.BoxGeometry(8, h, 12.2), towerMat);
+  b.position.set(10.5, 3.6 + h / 2, z);
+  scene.add(b);
+
+  // AC units & pipes
+  const ac = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.5, 0.8), wallDarkMat);
+  ac.position.set(6.2, 4.6 + cityRng() * 2.5, z + (cityRng() - 0.5) * 6);
+  scene.add(ac);
+
+  // Scattered lit upper windows
+  for (let wy = 5.5; wy < 3.6 + h - 2; wy += 3.2) {
+    if (cityRng() > 0.45) {
+      const w = new THREE.Mesh(
+        new THREE.PlaneGeometry(1.1, 1.4),
+        cityRng() > 0.5 ? winLitMat : winCoolMat
+      );
+      w.rotation.y = -Math.PI / 2;
+      w.position.set(6.48, wy, z + (cityRng() - 0.5) * 7);
+      scene.add(w);
+    }
+  }
+}
+
+// Opposite side buildings (-X)
+for (let z = -5; z > -125; z -= 15) {
+  const h = 16 + cityRng() * 22;
+  const b = new THREE.Mesh(new THREE.BoxGeometry(8, h, 14), towerMat);
+  b.position.set(-10.5, h / 2, z);
+  scene.add(b);
+}
+
+// Distant skyscrapers vanishing in fog
+for (let i = 0; i < 16; i++) {
+  const h = 35 + cityRng() * 45;
+  const tw = new THREE.Mesh(new THREE.BoxGeometry(12, h, 12), towerMat);
+  tw.position.set((cityRng() > 0.5 ? 1 : -1) * (22 + cityRng() * 18), h / 2, -15 - i * 9);
+  scene.add(tw);
+}
+
+// Streetlamps along -X
+for (let z = -10; z > -120; z -= 22) {
+  const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.08, 5.2, 6), wallDarkMat);
+  pole.position.set(-4.2, 2.6, z);
+  scene.add(pole);
+  const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.14, 8, 8), new THREE.MeshBasicMaterial({ color: 0xffbb66 }));
+  bulb.position.set(-3.8, 5.1, z);
+  scene.add(bulb);
+  const sl = new THREE.PointLight(0xffaa44, 5.0, 16, 1.6);
+  sl.position.set(-3.8, 4.9, z);
+  scene.add(sl);
+}
+
+// Traffic: A car stopped ahead at the red light (z = -74.5)
+const aheadCar = new THREE.Group();
+const carBodyMat = new THREE.MeshStandardMaterial({ color: 0x1a1e24, roughness: 0.35, metalness: 0.6 });
+aheadCar.add(new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.75, 4.2), carBodyMat));
+const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.55, 2.1), carBodyMat);
+cabin.position.set(0, 0.6, -0.2);
+aheadCar.add(cabin);
+// Red tail lights
+const tailMat = new THREE.MeshBasicMaterial({ color: 0xff1a1a });
+for (const tx of [-0.68, 0.68]) {
+  const tl = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.12, 0.06), tailMat);
+  tl.position.set(tx, 0.12, 2.11);
+  aheadCar.add(tl);
+}
+aheadCar.position.set(1.8, 0.45, -74.5);
+scene.add(aheadCar);
+
+// ============================================================================
+// OUTSIDE RAIN STREAKS (INSTANCED)
+// ============================================================================
+const RAIN_COUNT = 900;
+const rainGeo = new THREE.PlaneGeometry(0.015, 0.55);
+const rainMat = new THREE.MeshBasicMaterial({
+  color: 0xaaccff,
+  transparent: true,
+  opacity: 0.24,
+  side: THREE.DoubleSide,
+  depthWrite: false
+});
+const rainMesh = new THREE.InstancedMesh(rainGeo, rainMat, RAIN_COUNT);
+const rainSeeds = [];
+const rainRng = mulberry32(303);
+for (let i = 0; i < RAIN_COUNT; i++) {
+  rainSeeds.push({
+    x: (rainRng() - 0.5) * 14 + 2.0,
+    y: rainRng() * 8,
+    zOff: (rainRng() - 0.5) * 32,
+    speed: 11 + rainRng() * 5
+  });
+}
+scene.add(rainMesh);
+const dummy = new THREE.Object3D();
+
+// ============================================================================
+// CAR INTERIOR & RAIN-ON-WINDOW SHADER
+// ============================================================================
+const carGroup = new THREE.Group();
+scene.add(carGroup);
+
+const interiorMat = new THREE.MeshStandardMaterial({ color: 0x090b0e, roughness: 0.85 });
+// A-pillar (front-right)
+const aPillar = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.85, 0.14), interiorMat);
+aPillar.position.set(0.58, 0.18, -0.58);
+aPillar.rotation.x = 0.48;
+carGroup.add(aPillar);
+
+// B-pillar (rear-right)
+const bPillar = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.9, 0.18), interiorMat);
+bPillar.position.set(0.62, 0.15, 0.38);
+carGroup.add(bPillar);
+
+// Roof edge
+const roofEdge = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.1, 1.4), interiorMat);
+roofEdge.position.set(0.2, 0.55, -0.1);
+carGroup.add(roofEdge);
+
+// Door sill
+const doorSill = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.35, 1.3), interiorMat);
+doorSill.position.set(0.62, -0.32, -0.1);
+carGroup.add(doorSill);
+
+// Side mirror housing outside
+const mirror = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.12, 0.12), interiorMat);
+mirror.position.set(0.75, -0.1, -0.52);
+carGroup.add(mirror);
+
+// Softly lit dashboard glow
+const dash = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.18, 0.3), interiorMat);
+dash.position.set(0.05, -0.34, -0.62);
+carGroup.add(dash);
+const dashScreen = new THREE.Mesh(
+  new THREE.PlaneGeometry(0.18, 0.09),
+  new THREE.MeshBasicMaterial({ color: 0x226688 })
+);
+dashScreen.position.set(0.02, -0.27, -0.46);
+dashScreen.rotation.x = -0.3;
+carGroup.add(dashScreen);
+
+// Rain-on-window shader on the right side window
+const windowUniforms = {
+  uTime: { value: 0 },
+  uSpeed: { value: 1.0 }
+};
+const windowGlassMat = new THREE.ShaderMaterial({
+  uniforms: windowUniforms,
+  transparent: true,
+  depthWrite: false,
+  vertexShader: `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform float uTime;
+    uniform float uSpeed;
+    varying vec2 vUv;
+
+    float hash21(vec2 p) {
+      p = fract(p * vec2(123.34, 456.21));
+      p += dot(p, p + 45.32);
+      return fract(p.x * p.y);
+    }
+
+    float rainLayer(vec2 uv, float scale, float t) {
+      vec2 st = uv * scale;
+      // Drops crawl backwards (+x in window UV) when moving, straight down when stopped
+      float driftX = uSpeed * 0.25;
+      st.y += t * (0.45 + 0.15 * (1.0 - clamp(uSpeed, 0.0, 1.0)));
+      st.x -= t * driftX;
+
+      vec2 id = floor(st);
+      vec2 gv = fract(st) - 0.5;
+      float n = hash21(id);
+      if (n < 0.42) return 0.0;
+
+      vec2 pos = vec2((n - 0.5) * 0.5, sin(t * 2.0 + n * 6.28) * 0.15);
+      float d = length(gv - pos);
+      float drop = smoothstep(0.22, 0.06, d);
+      return drop;
+    }
+
+    void main() {
+      float d1 = rainLayer(vUv, 14.0, uTime);
+      float d2 = rainLayer(vUv + vec2(0.37, 0.19), 24.0, uTime * 1.15);
+      float drops = clamp(d1 + d2 * 0.7, 0.0, 1.0);
+
+      // Subtle glass tint + bright specular highlights on drops
+      vec3 col = mix(vec3(0.05, 0.07, 0.10), vec3(0.75, 0.85, 0.95), drops * 0.65);
+      float alpha = 0.05 + drops * 0.34;
+      gl_FragColor = vec4(col, alpha);
+    }
+  `
+});
+
+const sideWindow = new THREE.Mesh(new THREE.PlaneGeometry(1.05, 0.72), windowGlassMat);
+sideWindow.rotation.y = -Math.PI / 2;
+sideWindow.position.set(0.58, 0.12, -0.1);
+carGroup.add(sideWindow);
+
+// ============================================================================
+// WEB AUDIO API (PROCEDURAL RAIN, TYRES, THUNDER, RADIO)
+// ============================================================================
+let audioCtx = null;
+let audioEnabled = false;
+let masterGain = null;
+let tyreGain = null;
+let lastThunderStrike = -1;
+
+function initAudio() {
+  if (audioCtx) return;
+  const AudioContext = window.AudioContext || window.webkitAudioContext;
+  audioCtx = new AudioContext();
+  masterGain = audioCtx.createGain();
+  masterGain.gain.value = 0.0;
+  masterGain.connect(audioCtx.destination);
+
+  // Pink-ish noise buffer for rain & tyres
+  const bufSize = audioCtx.sampleRate * 2;
+  const buf = audioCtx.createBuffer(1, bufSize, audioCtx.sampleRate);
+  const data = buf.getChannelData(0);
+  let b0 = 0, b1 = 0, b2 = 0;
+  for (let i = 0; i < bufSize; i++) {
+    const white = Math.random() * 2 - 1;
+    b0 = 0.997 * b0 + white * 0.029;
+    b1 = 0.985 * b1 + white * 0.032;
+    b2 = 0.950 * b2 + white * 0.048;
+    data[i] = (b0 + b1 + b2 + white * 0.08) * 0.4;
+  }
+
+  // Rain on roof
+  const rainSrc = audioCtx.createBufferSource();
+  rainSrc.buffer = buf;
+  rainSrc.loop = true;
+  const rainFilter = audioCtx.createBiquadFilter();
+  rainFilter.type = 'bandpass';
+  rainFilter.frequency.value = 1100;
+  const rainGain = audioCtx.createGain();
+  rainGain.gain.value = 0.25;
+  rainSrc.connect(rainFilter).connect(rainGain).connect(masterGain);
+  rainSrc.start();
+
+  // Tyre hiss on wet road
+  const tyreSrc = audioCtx.createBufferSource();
+  tyreSrc.buffer = buf;
+  tyreSrc.loop = true;
+  const tyreFilter = audioCtx.createBiquadFilter();
+  tyreFilter.type = 'lowpass';
+  tyreFilter.frequency.value = 420;
+  tyreGain = audioCtx.createGain();
+  tyreGain.gain.value = 0.15;
+  tyreSrc.connect(tyreFilter).connect(tyreGain).connect(masterGain);
+  tyreSrc.start();
+
+  // Quiet car radio ambient pad
+  const osc = audioCtx.createOscillator();
+  osc.type = 'sine';
+  osc.frequency.value = 110;
+  const padGain = audioCtx.createGain();
+  padGain.gain.value = 0.03;
+  osc.connect(padGain).connect(masterGain);
+  osc.start();
+}
+
+function triggerThunder() {
+  if (!audioCtx || !audioEnabled) return;
+  const now = audioCtx.currentTime;
+  const osc = audioCtx.createOscillator();
+  osc.type = 'sawtooth';
+  osc.frequency.setValueAtTime(65, now);
+  osc.frequency.exponentialRampToValueAtTime(28, now + 1.8);
+
+  const filter = audioCtx.createBiquadFilter();
+  filter.type = 'lowpass';
+  filter.frequency.value = 140;
+
+  const g = audioCtx.createGain();
+  g.gain.setValueAtTime(0.01, now);
+  g.gain.linearRampToValueAtTime(0.35, now + 0.15);
+  g.gain.exponentialRampToValueAtTime(0.001, now + 2.2);
+
+  osc.connect(filter).connect(g).connect(masterGain);
+  osc.start(now);
+  osc.stop(now + 2.3);
+}
+
+// ============================================================================
+// DETERMINISTIC FRAME EVALUATION
+// ============================================================================
+function renderAtTime(t) {
+  t = clamp(t, 0, DURATION);
+  const { z, v, pitch } = getCarMotion(t);
+
+  // Car position & suspension
+  const tremor = (v / 6.6) * (Math.sin(t * 28.0) * 0.0022 + Math.sin(t * 43.0) * 0.0015);
+  carGroup.position.set(1.8, 1.2 + tremor, z);
+  carGroup.rotation.set(pitch, 0, 0);
+
+  // Passenger gaze: starts slightly forward, then looks right into the shops
+  // Smoothly tracks each shop, holds on Tatsumi Ramen during stop
+  let yaw = -Math.PI / 2; // looking right (+X)
+  if (t < 2.8) {
+    // Start looking forward through windscreen, then turn right
+    const u = smoothstep(0.4, 2.8, t);
+    yaw = lerp(-0.18, -Math.PI / 2 + 0.12, u);
+  } else if (t < 12.5) {
+    yaw = -Math.PI / 2 + 0.08 * Math.sin(t * 0.7);
+  } else if (t <= 17.5) {
+    // Stopped beside Tatsumi Ramen: slight natural head drift
+    yaw = -Math.PI / 2 + 0.05 * Math.sin((t - 12.5) * 0.8);
+  } else {
+    yaw = -Math.PI / 2 - 0.12 * smoothstep(17.5, 22.0, t);
+  }
+
+  camera.position.set(carGroup.position.x + 0.05, carGroup.position.y + 0.02, carGroup.position.z - 0.05);
+  camera.rotation.order = 'YXZ';
+  camera.rotation.y = yaw;
+  camera.rotation.x = pitch * 0.7 - 0.02;
+
+  // Update rain on window
+  windowUniforms.uTime.value = t;
+  windowUniforms.uSpeed.value = v / 6.6;
+
+  // Update outside rain streaks deterministically
+  for (let i = 0; i < RAIN_COUNT; i++) {
+    const r = rainSeeds[i];
+    const ry = ((r.y - t * r.speed) % 8 + 8) % 8;
+    dummy.position.set(r.x, ry, z + r.zOff);
+    dummy.rotation.y = yaw + Math.PI / 2;
+    dummy.updateMatrix();
+    rainMesh.setMatrixAt(i, dummy.matrix);
+  }
+  rainMesh.instanceMatrix.needsUpdate = true;
+
+  // Animate people inside shops deterministically
+  for (const actor of animatedActors) {
+    const { armL, armR, head } = actor.obj.userData;
+    const p = t * 2.2 + actor.phase;
+    if (actor.type === 'ladle') {
+      armR.rotation.x = -0.6 + Math.sin(p * 1.4) * 0.35;
+      head.rotation.x = 0.15 + Math.sin(p * 0.7) * 0.08;
+    } else if (actor.type === 'work') {
+      armL.rotation.x = -0.5 + Math.sin(p) * 0.15;
+      armR.rotation.x = -0.5 + Math.cos(p) * 0.15;
+      head.rotation.x = 0.25;
+    } else {
+      head.rotation.y = Math.sin(p * 0.5) * 0.15;
+      armR.rotation.x = Math.sin(p * 0.6) * 0.08;
+    }
+  }
+
+  // Lightning
+  const lightVal = getLightningIntensity(t);
+  lightningLight.intensity = lightVal * 4.5;
+  filmPass.uniforms.uTime.value = t;
+  filmPass.uniforms.uLightning.value = lightVal;
+
+  // Audio sync
+  if (audioCtx && audioEnabled) {
+    tyreGain.gain.setTargetAtTime((v / 6.6) * 0.18, audioCtx.currentTime, 0.05);
+    const strikes = [4.2, 15.0, 22.8];
+    for (let i = 0; i < strikes.length; i++) {
+      if (t >= strikes[i] + 0.6 && t < strikes[i] + 0.75 && lastThunderStrike !== i) {
+        lastThunderStrike = i;
+        triggerThunder();
+      }
+    }
+  }
+
+  composer.render();
+}
+
+// ============================================================================
+// PLAYBACK LOOP, CONTROLS & window.FILM API
+// ============================================================================
+let currentTime = 0;
+let isPlaying = true;
+let lastRaf = performance.now();
+
+const playBtn = document.getElementById('play-btn');
+const restartBtn = document.getElementById('restart-btn');
+const scrubber = document.getElementById('scrubber');
+const timeDisplay = document.getElementById('time-display');
+const soundBtn = document.getElementById('sound-btn');
+const controls = document.getElementById('controls');
+const replayOverlay = document.getElementById('replay-overlay');
+const replayBtn = document.getElementById('replay-btn');
+
+function updateUI() {
+  scrubber.value = currentTime;
+  timeDisplay.textContent = `${currentTime.toFixed(1).padStart(4, '0')} / ${DURATION.toFixed(1)}`;
+  playBtn.textContent = isPlaying ? 'PAUSE' : 'PLAY';
+  replayOverlay.classList.toggle('visible', !isPlaying && currentTime >= DURATION - 0.01);
+}
+
+window.FILM = {
+  duration: DURATION,
+  get time() { return currentTime; },
+  shots: SHOTS,
+  play() {
+    if (currentTime >= DURATION) currentTime = 0;
+    isPlaying = true;
+    lastRaf = performance.now();
+    updateUI();
+  },
+  pause() {
+    isPlaying = false;
+    updateUI();
+  },
+  seek(seconds) {
+    currentTime = clamp(seconds, 0, DURATION);
+    lastThunderStrike = -1;
+    renderAtTime(currentTime);
+    updateUI();
+  }
+};
+
+function tick(now) {
+  requestAnimationFrame(tick);
+  const dt = Math.min((now - lastRaf) / 1000, 0.1);
+  lastRaf = now;
+  if (isPlaying) {
+    currentTime += dt;
+    if (currentTime >= DURATION) {
+      currentTime = DURATION;
+      isPlaying = false;
+    }
+    renderAtTime(currentTime);
+    updateUI();
+  }
+}
+
+playBtn.addEventListener('click', () => isPlaying ? window.FILM.pause() : window.FILM.play());
+restartBtn.addEventListener('click', () => { window.FILM.seek(0); window.FILM.play(); });
+replayBtn.addEventListener('click', () => { window.FILM.seek(0); window.FILM.play(); });
+scrubber.addEventListener('input', (e) => {
+  window.FILM.pause();
+  window.FILM.seek(parseFloat(e.target.value));
+});
+
+soundBtn.addEventListener('click', () => {
+  initAudio();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  audioEnabled = !audioEnabled;
+  masterGain.gain.setTargetAtTime(audioEnabled ? 0.8 : 0.0, audioCtx.currentTime, 0.08);
+  soundBtn.textContent = audioEnabled ? 'SOUND: ON' : 'SOUND: OFF';
+});
+
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space') {
+    e.preventDefault();
+    isPlaying ? window.FILM.pause() : window.FILM.play();
+  }
+});
+
+let hideTimer = null;
+window.addEventListener('pointermove', () => {
+  controls.classList.add('visible');
+  clearTimeout(hideTimer);
+  hideTimer = setTimeout(() => controls.classList.remove('visible'), 2200);
+});
+
+// Initial frame & start
+renderAtTime(0);
+updateUI();
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
