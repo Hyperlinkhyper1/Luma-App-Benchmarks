@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>3D Fluid Simulation Benchmark — Water in a Glass Tank</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html,body { width:100%; height:100%; overflow:hidden; background:#111; font-family: 'Segoe UI', system-ui, sans-serif; color:#e8e8e8; }
+  #scene { position:fixed; inset:0; }
+  #loading { position:fixed; inset:0; background:#101418; display:flex; flex-direction:column; align-items:center; justify-content:center; z-index:50; font-size:1.1em; }
+  #panel { position:fixed; top:12px; left:12px; background:rgba(16,20,26,0.82); border:1px solid rgba(255,255,255,0.14); border-radius:10px; padding:10px 12px; width:250px; max-height:calc(100% - 90px); overflow:auto; backdrop-filter:blur(6px); user-select:none; }
+  #panel h1 { font-size:0.85em; letter-spacing:.12em; text-transform:uppercase; opacity:.85; margin-bottom:6px; }
+  .grp { margin-bottom:9px; }
+  .grp label { display:block; font-size:.68em; opacity:.75; margin-bottom:2px; text-transform:uppercase; letter-spacing:.06em; }
+  .btns { display:flex; flex-wrap:wrap; gap:4px; }
+  .btns button { font-size:.68em; padding:3px 7px; border-radius:5px; border:1px solid rgba(255,255,255,0.25); background:rgba(255,255,255,0.07); color:#eee; cursor:pointer; }
+  .btns button:hover { background:rgba(255,255,255,0.16); }
+  .btns button.on { background:rgba(90,160,255,0.35); border-color:#6ab; }
+  input[type=range] { width:100%; }
+  .row { display:flex; justify-content:space-between; font-size:.62em; opacity:.8; }
+  #stats { position:fixed; bottom:10px; left:12px; background:rgba(16,20,26,0.8); border:1px solid rgba(255,255,255,0.14); border-radius:8px; padding:6px 10px; font-size:.68em; line-height:1.5; }
+  #hidebtn { position:fixed; top:12px; right:12px; background:rgba(16,20,26,0.8); border:1px solid rgba(255,255,255,0.2); border-radius:8px; color:#eee; padding:5px 10px; font-size:.7em; cursor:pointer; }
+  #msg { position:fixed; bottom:10px; right:12px; background:rgba(16,20,26,0.8); border:1px solid rgba(255,255,255,0.14); border-radius:8px; padding:6px 10px; font-size:.65em; opacity:.85; max-width:300px; }
+</style>
+</head>
+<body>
+<div id="loading"><div style="font-size:1.3em;margin-bottom:8px;">Initializing fluid simulation…</div><div id="loadsub">building GPU pipelines</div></div>
+<div id="scene"></div>
+<div id="panel">
+  <h1>Fluid Bench — GPU SPH</h1>
+  <div class="grp"><label>Scenario</label><div class="btns" id="scenBtns"></div></div>
+  <div class="grp"><label>Interaction</label><div class="btns"><button id="dropObjBtn">Drop Object</button><button id="partToggle">Particles: OFF</button><button id="pauseBtn">Pause</button><button id="stepBtn">Step</button><button id="resetBtn">Reset</button></div></div>
+  <div class="grp"><label>Viscosity <span id="vV">0.35</span></label><input type="range" id="visS" min="0" max="200" value="35"></div>
+  <div class="grp"><label>Particles <span id="pV">20000</span></label><input type="range" id="parS" min="5000" max="40000" step="1000" value="20000"></div>
+  <div class="grp"><label>Gravity <span id="gV">1.0</span></label><input type="range" id="grS" min="50" max="200" value="100"></div>
+  <div class="grp"><label>Time step <span id="tV">1.0</span></label><input type="range" id="dtS" min="10" max="200" value="100"></div>
+  <div class="grp"><label>Tilt angle <span id="tiltV">0°</span></label><input type="range" id="tiltS" min="-25" max="25" value="0"></div>
+  <div class="grp"><label>Object density <span id="dV">0.7</span></label><input type="range" id="densS" min="10" max="300" value="70"></div>
+</div>
+<div id="stats"></div>
+<div id="msg"></div>
+<button id="hidebtn">Hide UI</button>
+
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+/* ============================================================
+   WORLD / TANK PARAMETERS
+============================================================ */
+const TANK = {
+  xmin:-1.15, xmax: 1.15,
+  zmin:-0.75, zmax: 0.75,
+  floor: 0.0, ceil: 1.7
+};
+const G = 9.81;
+let tiltAngle = 0;          // radians driven by slider/keys
+let tiltTarget = 0;
+const SPH = {
+  h: 0.14,
+  rho0: 1000.0,
+  K: 2600.0,
+  mu: 0.35,
+  mass: 0.0
+};
+SPH.mass = SPH.rho0 * Math.pow(SPH.h/2.6, 3);
+const MAXNB = 64;
+
+/* ============================================================
+   RAW WEBGL2 SIM SETUP
+============================================================ */
+let gl, extFloat;
+let GPU = true;
+let simW = 256, simH = 160; // per-particle texture (fixed max)
+const NMAX = 40000;
+let N = 20000;
+
+function nextSize(n){ let p=1; while(p<n) p<<=1; return p; }
+
+let texPosA, texPosB, texVelA, texVelB, texDens, texAcc, texNbr;
+let fboA, fboB, fboD, fboAcc;
+let prgDens, prgForce, prgInteg;
+let curPos = 0, curVel = 0;
+
+function initGL(){
+  const c = document.createElement('canvas');
+  c.width = c.height = 4;
+  gl = c.getContext('webgl2', {antialias:false, depth:false});
+  if(!gl){ GPU=false; showMsg('WebGL2 unavailable — CPU fallback.'); return false; }
+  extFloat = gl.getExtension('EXT_color_buffer_float');
+  if(!extFloat){ GPU=false; showMsg('EXT_color_buffer_float missing — CPU fallback solver (fewer particles).'); return false; }
+  return true;
+}
+
+function makeFloatTex(w,h,data){
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, w, h, 0, gl.RGBA, gl.FLOAT, data);
+  return t;
+}
+function makeFBO(tex){
+  const f = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  return f;
+}
+</script>
+</body>
+</html>
