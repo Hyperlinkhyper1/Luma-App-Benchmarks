@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>night drive</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#000}
+  #stage{position:fixed;inset:0}
+  canvas{display:block}
+  #ui{position:fixed;inset:0;pointer-events:none;opacity:0;transition:opacity .4s}
+  #ui.show{opacity:1}
+  #bar{position:absolute;bottom:18px;left:50%;transform:translateX(-50%);display:flex;gap:10px;align-items:center;
+       background:rgba(14,14,18,.72);padding:8px 14px;border-radius:10px;pointer-events:auto;
+       box-shadow:0 4px 18px rgba(0,0,0,.5);backdrop-filter:blur(6px)}
+  #bar button{background:#22242c;color:#cfd6e4;border:1px solid #3a3f4c;border-radius:6px;padding:6px 12px;cursor:pointer;font:12px sans-serif}
+  #bar button:hover{background:#333844}
+  #timeline{width:240px;height:10px;background:#1b1d26;border-radius:5px;position:relative;cursor:pointer;overflow:hidden}
+  #tlfill{position:absolute;left:0;top:0;bottom:0;background:#7aa2ff;width:0%}
+  #tltime{color:#cfd6e4;font:11px sans-serif;min-width:44px;text-align:center}
+  #replay{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%) scale(1);background:rgba(10,10,14,.75);color:#dfe6f2;border:1px solid #3a3f4c;border-radius:12px;padding:14px 34px;font:15px sans-serif;cursor:pointer;display:none;pointer-events:auto}
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<div id="ui">
+  <div id="replay">REPLAY</div>
+  <div id="bar">
+    <button id="bplay">pause</button>
+    <button id="brestart">restart</button>
+    <button id="bsound">sound off</button>
+    <div id="timeline"><div id="tlfill"></div></div>
+    <div id="tltime">0:00</div>
+  </div>
+</div>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
+/* ---------------------------------------------------------------- utils */
+const clamp=(a,b,c)=>Math.max(a,Math.min(c,b));
+const lerp=(a,b,t)=>a+(b-a)*t;
+const smooth=(a,b,t)=>{t=clamp(0,1,t);return a+(b-a)*t*t*(3-2*t);};
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+function rnd(seed){const r=mulberry32(seed);return r;}
+
+const W=1280,H=720;
+const DUR=28;
+const ASP=16/9;
+
+/* ---------------------------------------------------------------- scene */
+const stage=document.getElementById('stage');
+const renderer=new THREE.WebGLRenderer({antialias:false,powerPreference:'high-performance'});
+renderer.setPixelRatio(1);
+renderer.setSize(window.innerWidth,window.innerHeight);
+renderer.setClearColor(0x050608);
+renderer.toneMapping=THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure=1.05;
+renderer.outputColorSpace=THREE.SRGBColorSpace;
+stage.appendChild(renderer.domElement);
+
+const scene=new THREE.Scene();
+scene.fog=new THREE.Fog(0x0a0c12,60,340);
+const camera=new THREE.PerspectiveCamera(50,ASP,0.05,800);
+
+/* RT chain */
+const rt=new THREE.WebGLRenderTarget(W,H,{minFilter:THREE.LinearFilter,magFilter:THREE.LinearFilter,format:THREE.RGBAFormat,type:THREE.HalfFloatType,depthTexture:new THREE.DepthTexture(W,H,THREE.UnsignedIntType)});
+rt.depthTexture.format=THREE.DepthFormat;
+const rtBloom=new THREE.WebGLRenderTarget(320,180,{minFilter:THREE.LinearFilter,magFilter:THREE.LinearFilter,format:THREE.RGBAFormat});
+const rtBloom2=new THREE.WebGLRenderTarget(320,180,{minFilter:THREE.LinearFilter,magFilter:THREE.LinearFilter,format:THREE.RGBAFormat});
+const rtDof=new THREE.WebGLRenderTarget(W,H,{minFilter:THREE.LinearFilter,magFilter:THREE.LinearFilter,format:THREE.RGBAFormat});
+const rtDof2=new THREE.WebGLRenderTarget(W,H,{minFilter:THREE.LinearFilter,magFilter:THREE.LinearFilter,format:THREE.RGBAFormat});
+const quad=new THREE.Mesh(new THREE.PlaneGeometry(2,2),new THREE.MeshBasicMaterial());
+const ortho=new THREE.OrthographicCamera(-1,1,1,-1,0,1);
+function pass(mat,rtTo){renderer.setRenderTarget(rtTo||null);quad.material=mat;renderer.render(quad,ortho);}
+
+/* simple fullscreen shader util */
+function fsShader(vert, frag, uniforms){
+  return new THREE.ShaderMaterial({uniforms:uniforms,vertexShader:vert||`varying vec2 vUv;void main(){vUv=uv;gl_Position=vec4(position.xy,0.,1.);}`,fragmentShader:frag,glslVersion:THREE.GLSL3?THREE.GLSL3:'100'});
+}
+
+/* ---------------------------------------------------------------- seeded city */
+const CITYSEED=20240617;
+let rg=mulberry32(CITYSEED);
+
+/* canvas textures */
+function txtSign(name,fg,bg,w=512,h=128){
+  const c=document.createElement('canvas');c.width=w;c.height=h;const g=c.getContext('2d');
+  g.fillStyle=bg;g.fillRect(0,0,w,h);
+  g.fillStyle=fg;g.font='700 56px sans-serif';g.textAlign='center';g.textBaseline='middle';
+  g.fillText(name,w/2,h/2-8);
+  g.font='300 20px sans-serif';g.fillStyle='rgba(255,255,255,.55)';g.fillText('OPEN LATE',w/2,h/2+34);
+  const t=new THREE.CanvasTexture(c);t.anisotropy=4;return t;
+}
+function txtLabel(lines,fg,bg,w=512,h=384){
+  const c=document.createElement('canvas');c.width=w;c.height=h;const g=c.getContext('2d');
+  g.fillStyle=bg;g.fillRect(0,0,w,h);g.fillStyle=fg;g.font='28px sans-serif';
+  lines.forEach((L,i)=>g.fillText(L,24,40+i*40));
+  const t=new THREE.CanvasTexture(c);t.anisotropy=4;return t;
+}
+function noiseCanvas(seed,w=256,h=256){
+  const c=document.createElement('canvas');c.width=w;c.height=h;const g=c.getContext('2d');
+  const r=mulberry32(seed);const d=g.createImageData(w,h);
+  for(let i=0;i<w*h;i++){const v=Math.floor(r()*255);d.data[i*4]=v;d.data[i*4+1]=v;d.data[i*4+2]=v;d.data[i*4+3]=255;}
+  g.putImageData(d,0,0);return new THREE.CanvasTexture(c);
+}
+function grimeCanvas(seed,w=256,h=256){
+  const c=document.createElement('canvas');c.width=w;c.height=h;const g=c.getContext('2d');
+  const r=mulberry32(seed);g.fillStyle='rgba(0,0,0,0)';g.fillRect(0,0,w,h);
+  for(let i=0;i<900;i++){g.fillStyle=`rgba(30,30,26,${r()*0.35})`;g.beginPath();g.ellipse(r()*w,r()*h,r()*14+2,r()*8+1,0,0,7);g.fill();}
+  return new THREE.CanvasTexture(c);
+}
+const TEX={};
+function buildTextures(){
+  TEX.asphalt=noiseCanvas(11);TEX.asphalt.wrapS=TEX.asphalt.wrapT=THREE.RepeatWrapping;
+  TEX.concrete=noiseCanvas(23);TEX.concrete.wrapS=TEX.concrete.wrapT=THREE.RepeatWrapping;
+  TEX.grime1=grimeCanvas(31);TEX.grime2=grimeCanvas(32);TEX.grime3=grimeCanvas(33);
+}
+
+/* ---------------------------------------------------------------- drive */
+const KNOTS=[[0,6],[17,6],[20,0],[24,0],[26.5,7],[28,7]];
+function speedAt(t){let v=6;for(let i=0;i<KNOTS.length-1;i++){const [a,va]=KNOTS[i],[b,vb]=KNOTS[i+1];if(t>=a&&t<b){v=va+(vb-va)*(t-a)/(b-a);}}return v;}
+function zAt(t){let z=0,prev=0,pv=KNOTS[0][1];for(let i=0;i<KNOTS.length-1;i++){const [a,va]=KNOTS[i],[b,vb]=KNOTS[i+1];const e=Math.min(t,b);if(e>a){const dt=e-a;z+=va*dt+0.5*(vb-va)*dt*dt/(b-a);}if(t<=b)break;}return z;}
+const ZSTOP=zAt(21);
+
+/* ---------------------------------------------------------------- shops data */
+const SHOPS=[
+ {name:'PHO REAL',type:'noodle',z0:26,w:14,seed:101},
+ {name:'HAND CLINIC',type:'hands',z0:44,w:13,seed:102},
+ {name:'SUDS 24H',type:'laundry',z0:61,w:15,seed:103},
+ {name:'MEDPOINT',type:'pharma',z0:80,w:13,seed:104},
+ {name:'WAX & WIRE',type:'records',z0:97,w:14,seed:105},
+ {name:'NEON NAILS',type:'nails',z0:115,w:12,seed:106},
+ {name:'AUGMENTICS',type:'cyberware',z0:131,w:15,seed:107},
+ {name:'MR LEES KEYS',type:'locks',z0:150,w:12,seed:108},
+];
+</script>
+</body>
+</html>
